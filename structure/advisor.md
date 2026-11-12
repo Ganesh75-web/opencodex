@@ -381,6 +381,14 @@ matches any path with an `auth` segment, never an `oauth` segment), and the plan
 instruction tells the planner to request
 the gate's advisor review when the final diff still touches those paths.
 
+Team advisors reuse the global advisor's switch and consent. The plan factory activates only
+when `advisor.enabled` is true and `advisor.model` is set, and every team consultation passes
+the same current context-sharing consent check as the single path, so a team only changes WHICH
+models answer. Timeout and context mode come from the global settings; a member's effort
+overrides the global effort. The budget counts one unit per consult call, whichever gate (plan
+review, repeated failure, risky final diff) the planner meant it for. Native protocol-lane combo
+children run no advisor sidecar, so team advisors apply to bridged combo children only.
+
 ## Observability
 
 Every consultation writes one structured `[advisor]` log line (trigger, worker model, advisor
