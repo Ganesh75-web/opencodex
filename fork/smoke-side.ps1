@@ -8,7 +8,8 @@
 $ErrorActionPreference = "Stop"
 
 $Port = 10130
-$Bun = "C:/Users/owner/.bun/bin/bun.exe"
+# Resolve bun from PATH; never hardcode a user home path (privacy:scan).
+$Bun = (Get-Command bun.exe -ErrorAction SilentlyContinue).Source
 $Repo = Split-Path -Parent $PSScriptRoot   # fork/ -> repo root
 $Version = (Get-Content (Join-Path $Repo "package.json") -Raw | ConvertFrom-Json).version
 $Sandbox = Join-Path $env:TEMP "ocx-fork-side"
