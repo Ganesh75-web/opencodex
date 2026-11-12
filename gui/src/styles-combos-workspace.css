@@ -817,3 +817,120 @@
 .pwi-remove-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .pwi-remove-confirm-danger { background: var(--red) !important; color: #fff !important; border-color: transparent !important; }
 .pwi-remove-confirm-danger:hover:not(:disabled) { filter: brightness(1.08); }
+
+/* Team section: role cards mirror the capabilities card language. */
+.cwi-team-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.cwi-team-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+
+.cwi-team-card-title {
+  font-size: var(--text-label);
+  font-weight: 650;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.cwi-team-gate-label {
+  font-size: var(--text-label);
+  font-weight: 600;
+  color: var(--muted);
+  margin: 4px 0 0;
+}
+
+.cwi-team-members {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cwi-team-member {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cwi-team-member-issue {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+/* Long ids truncate so the effort select and remove button stay on the chip's line. */
+.cwi-team-member > .chip {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cwi-team-picker {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.cwi-team-picker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cwi-team-picker-heading {
+  font-size: var(--text-label);
+  font-weight: 650;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.cwi-team-picker-provider {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cwi-team-picker-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cwi-team-picker-model {
+  cursor: pointer;
+}
+
+.cwi-team-picker-legacy > summary {
+  cursor: pointer;
+  font-size: var(--text-label);
+  font-weight: 650;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.cwi-team-picker-legacy[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
