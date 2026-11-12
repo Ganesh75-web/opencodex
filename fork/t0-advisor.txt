@@ -1,0 +1,536 @@
+[test] gui dependencies are missing or incomplete; installing them so tests importing gui/src can resolve React.
+bun test v1.4.4 (38afee6c8) 4x PARALLEL
+
+tests\advisor\advisor-plan.test.ts:
+[test] bare Bun worker 24512 is waiting for test run pid 21628 to release the user lock.
+
+tests\advisor\advisor-consult.test.ts:
+[test] bare Bun worker 7032 is waiting for test run pid 21628 to release the user lock.
+
+tests\advisor\advisor-plan.test.ts:
+[advisor] consultation ok trigger=manual worker=w advisor=expert/m durationMs=13 usage=in=10 out=5
+[advisor] consultation blocked trigger=manual reason=advisor_context_sharing_consent_required
+[advisor] consultation blocked trigger=manual reason=advisor_context_sharing_consent_required
+[advisor] consultation blocked trigger=preflight reason=advisor_context_sharing_consent_required
+[advisor] consultation blocked trigger=manual reason=advisor_context_sharing_consent_required
+[advisor] consultation ok trigger=manual worker=m advisor=expert/expert-model durationMs=5 usage=in=10 out=5
+[advisor] consultation ok trigger=manual worker=m advisor=expert/model-b durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/expert-model durationMs=8 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=2 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=3 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=15 usage=in=10 out=5
+[advisor] consultation failed trigger=preflight worker=m advisor=expert/expert-model durationMs=1 error=advisor HTTP 503
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=2
+[advisor] consultation cancelled trigger=preflight worker=m advisor=expert/expert-model durationMs=6
+[advisor] consultation ok trigger=preflight worker=m advisor=expert/expert-model durationMs=1
+[advisor] consultation failed trigger=preflight worker=deepseek-v4 advisor=expert/expert-model durationMs=1 error=advisor HTTP 502
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+[advisor] consultation ok trigger=manual worker=m advisor=expert/expert-model durationMs=1 usage=in=10 out=5
+
+tests\advisor\advisor-adaptive.test.ts:
+[test] bare Bun worker 7968 is waiting for test run pid 21628 to release the user lock.
+[advisor] consultation ok trigger=preflight worker=worker advisor=expert durationMs=6 usage=in=9 out=4
+[advisor] consultation ok trigger=repair_failure worker=worker advisor=expert durationMs=2 usage=in=9 out=4
+
+tests\advisor\advisor-responses-wiring.test.ts:
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=665 usage=in=21 out=7
+
+tests\advisor\advisor-caller-policy-jev.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=86 error=advisor HTTP 503
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 401,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+
+tests\advisor\advisor-adaptive.test.ts:
+[advisor] consultation ok trigger=repair_failure worker=worker advisor=expert durationMs=4 usage=in=9 out=4
+[advisor] consultation ok trigger=preflight worker=worker advisor=expert durationMs=2 usage=in=9 out=4
+[advisor] consultation ok trigger=manual worker=worker advisor=expert durationMs=2 usage=in=9 out=4
+[advisor] consultation ok trigger=manual worker=worker advisor=expert durationMs=2 usage=in=9 out=4
+[advisor] consultation ok trigger=manual worker=worker advisor=expert durationMs=1 usage=in=9 out=4
+[advisor] consultation ok trigger=manual worker=worker advisor=expert durationMs=1 usage=in=9 out=4
+[advisor] consultation blocked trigger=repair_failure reason=advisor_context_sharing_consent_required
+[advisor] consultation ok trigger=repair_failure worker=worker advisor=expert durationMs=2 usage=in=9 out=4
+[advisor] consultation cancelled trigger=repair_failure worker=worker advisor=expert durationMs=2
+[advisor] consultation ok trigger=repair_failure worker=worker advisor=expert durationMs=3 usage=in=9 out=4
+
+tests\advisor\advisor-caller-policy-jev.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=18 error=advisor HTTP 503
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 48,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+[combo] combo 2: target 1 (paid) failed with 404 after 50ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=443 error=advisor HTTP 404
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 474,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+[combo] combo 2: target 1 (paid) failed with 404 after 47ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=415 error=advisor HTTP 404
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 451,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+
+tests\advisor\advisor-caller-policy-replay.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=80 error=advisor HTTP 503
+
+tests\advisor\advisor-core-boundary.test.ts:
+(fail) src/server/management-api.ts cannot eagerly reach Advisor or directly load it [12334.11ms]
+  ^ this test timed out after 5000ms.
+
+tests\advisor\advisor-caller-policy-replay.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=24 error=advisor HTTP 503
+
+tests\advisor\advisor-caller-policy-routing.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=39 error=advisor HTTP 503
+
+tests\advisor\advisor-caller-policy-compact.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=61 error=advisor HTTP 503
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 324,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+
+tests\advisor\advisor-settings.test.ts:
+{
+  "settings": {
+    "enabled": true,
+    "contextSharingConsent": "v1"
+  },
+  "runnable": true
+}
+Error: --ack-context-sharing has no effect with `ocx advisor off`; it never records consent.
+Usage:
+  ocx advisor status [--json]
+  ocx advisor activity [--json]
+  ocx advisor on [--ack-context-sharing] [--json]
+  ocx advisor off [--json]
+  ocx advisor consent [--revoke] [--json]
+  ocx advisor set [--model <model>] [--effort <effort>] [--policy <manual|preflight|adaptive>] [--context-mode <context|question-only>] [--max-consultations <1-3>] [--timeout-ms <ms>] [--json]
+{
+  "settings": {
+    "enabled": true
+  },
+  "runnable": false
+}
+Advisor consultations may send this task's conversation to the configured Advisor provider, which may differ from the worker provider.
+The consultation prompt can include: the latest user task; user, assistant, and developer text visible in the parsed conversation; tool calls and tool arguments; tool results; the worker tool catalog and descriptions; the worker identity; the configured Advisor model; and an optional focus question on a manual call.
+OpenCodex does not insert provider API keys, authorization headers, OAuth tokens, backend-only config secrets, process environment, or hidden chain-of-thought into that prompt. It also does not decrypt or forward encrypted provider-private reasoning.
+Task content is not secret-redacted. A key pasted into the task, a secret in a file the tools read, or a token printed by a tool or log can be sent if it is in the parsed conversation. OpenCodex does not run general DLP.
+Consent version v1 is an operator action. Enabling Advisor, task text, and either model's output do not grant it.
+{
+  "settings": {
+    "contextSharingConsent": "v1"
+  },
+  "runnable": false
+}
+{
+  "settings": {
+    "contextSharingConsent": null
+  },
+  "runnable": false
+}
+{
+  "settings": {
+    "model": "expert/m"
+  },
+  "runnable": false
+}
+{
+  "settings": {
+    "model": ""
+  },
+  "runnable": false,
+  "warning": "advisor_enabled_without_model"
+}
+Error: --effort requires a value
+Usage:
+  ocx advisor status [--json]
+  ocx advisor activity [--json]
+  ocx advisor on [--ack-context-sharing] [--json]
+  ocx advisor off [--json]
+  ocx advisor consent [--revoke] [--json]
+  ocx advisor set [--model <model>] [--effort <effort>] [--policy <manual|preflight|adaptive>] [--context-mode <context|question-only>] [--max-consultations <1-3>] [--timeout-ms <ms>] [--json]
+Error: --model requires a value
+Usage:
+  ocx advisor status [--json]
+  ocx advisor activity [--json]
+  ocx advisor on [--ack-context-sharing] [--json]
+  ocx advisor off [--json]
+  ocx advisor consent [--revoke] [--json]
+  ocx advisor set [--model <model>] [--effort <effort>] [--policy <manual|preflight|adaptive>] [--context-mode <context|question-only>] [--max-consultations <1-3>] [--timeout-ms <ms>] [--json]
+Error: --timeout-ms requires a value
+Usage:
+  ocx advisor status [--json]
+  ocx advisor activity [--json]
+  ocx advisor on [--ack-context-sharing] [--json]
+  ocx advisor off [--json]
+  ocx advisor consent [--revoke] [--json]
+  ocx advisor set [--model <model>] [--effort <effort>] [--policy <manual|preflight|adaptive>] [--context-mode <context|question-only>] [--max-consultations <1-3>] [--timeout-ms <ms>] [--json]
+{
+  "entries": []
+}
+{
+  "entries": []
+}
+Error: --max-consultations must be an integer between 1 and 3
+Usage:
+  ocx advisor status [--json]
+  ocx advisor activity [--json]
+  ocx advisor on [--ack-context-sharing] [--json]
+  ocx advisor off [--json]
+  ocx advisor consent [--revoke] [--json]
+  ocx advisor set [--model <model>] [--effort <effort>] [--policy <manual|preflight|adaptive>] [--context-mode <context|question-only>] [--max-consultations <1-3>] [--timeout-ms <ms>] [--json]
+
+tests\advisor\advisor-caller-policy-compact.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=22 error=advisor HTTP 503
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 49,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+[combo] combo 2: target 1 (paid) failed with 404 after 60ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=387 error=advisor HTTP 404
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 426,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+[combo] combo 2: target 1 (paid) failed with 404 after 46ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=319 error=advisor HTTP 404
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (worker)",
+  effort: null,
+  gate: "apply",
+  latencyMs: 348,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+
+tests\advisor\advisor-web-search.test.ts:
+[web-search-loop] done — 1 search (1 failed), 4 iterations, 22ms
+[web-search-loop] cancelled — 1 real searches, 0 placeholders, 29ms
+[web-search-loop] unusable forced answer {"model":"fixture","recoveryAttempt":0,"searchCalls":0,"malformed":false,"eventTypes":["done"]}
+[web-search-loop] empty forced answer — retrying once with tool calls disabled
+[web-search-loop] done — 1 search (1 failed), 3 iterations, 6ms
+[web-search-loop] cancelled — 1 real searches, 0 placeholders, 6ms
+[web-search-loop] unusable forced answer {"model":"fixture","recoveryAttempt":0,"searchCalls":0,"malformed":false,"eventTypes":["done"]}
+[web-search-loop] empty forced answer — retrying once with tool calls disabled
+[web-search-loop] done — 1 search (1 failed), 3 iterations, 7ms
+[web-search-loop] cancelled — 1 real searches, 0 placeholders, 8ms
+
+tests\advisor\advisor-caller-policy-vision.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=59 error=advisor HTTP 503
+
+tests\advisor\advisor-caller-policy-host-key.test.ts:
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=30 error=advisor HTTP 403
+
+tests\advisor\advisor-caller-policy-vision.test.ts:
+[combo] combo 1: target 1 (paid) failed with 404 after 60ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=794 error=advisor HTTP 404
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=22 error=advisor HTTP 503
+[combo] combo 1: target 1 (paid) failed with 404 after 24ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=manual worker=m advisor=combo/inner durationMs=364 error=advisor HTTP 404
+
+tests\advisor\advisor-caller-policy-host-key.test.ts:
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=681 usage=in=3 out=2
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=9 error=advisor HTTP 403
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=465 usage=in=3 out=2
+
+tests\advisor\advisor-caller-policy.test.ts:
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=51 error=advisor HTTP 503
+
+tests\advisor\advisor-caller-policy-routing.test.ts:
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (free)",
+  effort: "low",
+  gate: "http",
+  latencyMs: 11,
+}
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/outer durationMs=560 usage=in=0 out=0
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=primary/m durationMs=48 error=advisor HTTP 503
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=18 error=advisor HTTP 503
+[combo] combo 1: target 1 (expert) failed with 404 after 31ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=450 error=advisor HTTP 404
+[combo] combo 1: target 1 (expert) failed with 404 after 31ms: model_unavailable
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (free)",
+  effort: "low",
+  gate: "http",
+  latencyMs: 390,
+}
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/outer durationMs=472 usage=in=0 out=0
+[combo] combo 1: target 1 (expert) failed with 404 after 41ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=397 error=advisor HTTP 404
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=11 error=advisor HTTP 503
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/inner durationMs=412 usage=in=0 out=0
+[combo] combo 1: target 1 (expert) failed with 404 after 25ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=310 error=advisor HTTP 404
+[combo] combo 1: target 1 (expert) failed with 404 after 25ms: model_unavailable
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/inner durationMs=440 usage=in=0 out=0
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/inner durationMs=459 usage=in=0 out=0
+
+tests\advisor\advisor-caller-policy-self-fetch.test.ts:
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=combo/inner durationMs=721 usage=in=0 out=0
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=combo/inner durationMs=35 error=advisor HTTP 503
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=combo/inner durationMs=17 error=advisor HTTP 503
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=combo/inner durationMs=16 error=advisor HTTP 503
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=497 usage=in=3 out=2
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=19 error=advisor HTTP 403
+
+tests\advisor\advisor-scope-transport.test.ts:
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=19 error=advisor HTTP 403
+
+tests\advisor\advisor-caller-policy-sidecar-authority.test.ts:
+[vision] routed describe connect_error (0ms)
+[vision] routed describe connect_error (1ms)
+
+tests\advisor\advisor-scope-transport.test.ts:
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=574 usage=in=21 out=7
+[advisor] consultation failed trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=11 error=advisor HTTP 403
+
+tests\advisor\advisor-caller-policy.test.ts:
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (free)",
+  effort: "low",
+  gate: "http",
+  latencyMs: 17,
+}
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/outer durationMs=783 usage=in=0 out=0
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=primary/m durationMs=65 error=advisor HTTP 503
+[combo] combo 1: target 1 (expert) failed with 404 after 35ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=445 error=advisor HTTP 404
+[combo] combo 1: target 1 (expert) failed with 404 after 39ms: model_unavailable
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (free)",
+  effort: "low",
+  gate: "http",
+  latencyMs: 364,
+}
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/outer durationMs=450 usage=in=0 out=0
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/inner durationMs=408 usage=in=0 out=0
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (free)",
+  effort: "high",
+  gate: "apply",
+  latencyMs: 508,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/outer durationMs=609 usage=in=0 out=0
+[advisor] consultation ok trigger=preflight worker=m advisor=primary/m durationMs=122 usage=in=0 out=0
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=25 error=advisor HTTP 503
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=16 error=advisor HTTP 503
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=18 error=advisor HTTP 503
+[combo] combo 1: target 1 (expert) failed with 404 after 31ms: model_unavailable
+[combo] combo 1: target 1 (expert) failed with 404 after 24ms: model_unavailable
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/inner durationMs=420 usage=in=0 out=0
+[combo] combo 1: target 1 (expert) failed with 404 after 30ms: model_unavailable
+[combo] JEV decision {
+  backend: "model",
+  target: "target 1 (free)",
+  effort: "high",
+  gate: "apply",
+  latencyMs: 558,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+  },
+}
+[advisor] consultation ok trigger=preflight worker=m advisor=combo/outer durationMs=633 usage=in=0 out=0
+[combo] combo 1: target 1 (expert) failed with 404 after 14ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=397 error=advisor HTTP 404
+[combo] combo 1: target 1 (expert) failed with 404 after 14ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=262 error=advisor HTTP 404
+[combo] combo 1: target 1 (expert) failed with 404 after 16ms: model_unavailable
+[opencodex] upstream failure
+[advisor] consultation failed trigger=preflight worker=m advisor=combo/inner durationMs=314 error=advisor HTTP 404
+[opencodex] upstream failure code=server_is_overloaded
+[opencodex] upstream failure type=server_error code=server_is_overloaded
+
+tests\advisor\advisor-responses-wiring.test.ts:
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=98 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=316 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=341 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=358 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=365 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=359 usage=in=21 out=7
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=246 usage=in=21 out=7
+[advisor] consultation ok trigger=repair_failure worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=14 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=254 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=319 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=236 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=231 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=288 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=244 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=294 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=627 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=282 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=271 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=346 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=330 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=267 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=275 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=372 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=416 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=344 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=358 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=316 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=338 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=395 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=367 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=495 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=382 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=384 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=331 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=362 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=312 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=489 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=313 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=222 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=268 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=355 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=346 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=299 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=318 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=319 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=305 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=244 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=253 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=221 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=233 usage=in=21 out=7
+[web-search-loop] done — 1 search, 2 iterations, 250ms
+[web-search-loop] cancelled — 1 real searches, 0 placeholders, 251ms
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=222 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=296 usage=in=21 out=7
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=233 usage=in=21 out=7
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=270 usage=in=21 out=7
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=233 usage=in=21 out=7
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=11 usage=in=21 out=7
+[advisor] consultation ok trigger=preflight worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=11 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=233 usage=in=21 out=7
+[advisor] consultation ok trigger=manual worker=deepseek-v4 advisor=expert/gpt-6-astra durationMs=304 usage=in=21 out=7
+
+ 385 pass
+ 1 fail
+ 2213 expect() calls
+Ran 386 tests across 28 files. [78.20s]
+[test] suite finished in 78.3s (exit 1).
+[recheck 2026-11-11] tests/advisor/advisor-core-boundary.test.ts run alone (OCX_TEST_RUNNER_BUN=bun 1.4.4 via scripts/test.ts): 5 pass / 0 fail - PASS
