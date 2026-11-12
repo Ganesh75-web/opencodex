@@ -376,11 +376,6 @@ export async function injectSystemEnv(
       const { injectClaudeAgentDefs } = await import("../claude/agents-inject");
       injectClaudeAgentDefs(config, windows);
     } catch { /* best-effort */ }
-    // Team worker roles for Codex (ocx Teams), the Codex half of the agent files above.
-    try {
-      const { syncCodexTeamRolesBestEffort } = await import("../codex/team-roles");
-      syncCodexTeamRolesBestEffort(config);
-    } catch { /* best-effort */ }
 
     writeTracking(port, injectedKeys, tracked);
   } catch (error) {

@@ -17,6 +17,7 @@ import { admitCodexWrite, type CodexAdmission } from "./admission";
 import type { CodexCatalogSyncOptions } from "./catalog/sync";
 import { resetCodexAppServerCatalogStateCache } from "./app-server-processes";
 import { providerUsesReasoningMetadata, refreshReasoningMetadata } from "../providers/reasoning-metadata";
+import { syncCodexTeamRolesBestEffort } from "./team-roles";
 
 export interface CodexSyncResult {
   /**
@@ -325,6 +326,8 @@ export async function syncModelsToCodex(
   }
   if (result.success) log?.log(result.message);
   else log?.error(result.message);
+  // Team worker roles ride on every applied Codex sync, so they land on every platform.
+  if (result.success) syncCodexTeamRolesBestEffort(config);
   // The config was written; only the relabel unit stood down. Carry that as a warning so a
   // caller reading the structured result sees it without parsing the display message.
   if (result.success && result.historyPreflightFailureReason) {

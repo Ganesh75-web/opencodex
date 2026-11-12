@@ -15,6 +15,7 @@ import { isDeclaredReasoningEffort } from "../reasoning-effort";
 import type { OcxComboConfig } from "../types";
 import { resolveCodexHomeDir } from "./home";
 import { encodeBasicString, findInvalidCharacter } from "./prompt-layers/encoding";
+import { siblingOfLivePort } from "./sibling-start";
 
 export const TEAM_ROLE_MARKER = "# generated-by: opencodex team roles. Edit the team combo instead; this file is rewritten.";
 
@@ -100,8 +101,12 @@ export function syncCodexTeamRoles(
   return result;
 }
 
-/** Best-effort wrapper for start-up and save paths: a role write failure never fails the caller. */
+/**
+ * Best-effort wrapper for start-up and save paths: a role write failure never fails the caller.
+ * A sibling instance shares CODEX_HOME with the live owner, so it leaves the roles alone.
+ */
 export function syncCodexTeamRolesBestEffort(config: { combos?: Record<string, OcxComboConfig> }): void {
+  if (siblingOfLivePort() !== null) return;
   try {
     syncCodexTeamRoles(config);
   } catch { /* best-effort */ }

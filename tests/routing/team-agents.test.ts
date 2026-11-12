@@ -8,7 +8,8 @@ import {
   teamWorkerAgentName,
   teamWorkerAgents,
 } from "../../src/combos";
-import { syncCodexTeamRoles, TEAM_ROLE_MARKER } from "../../src/codex/team-roles";
+import { markSiblingStart, resetSiblingStartForTests } from "../../src/codex/sibling-start";
+import { syncCodexTeamRoles, syncCodexTeamRolesBestEffort, TEAM_ROLE_MARKER } from "../../src/codex/team-roles";
 import type { OcxConfig } from "../../src/types";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
 
@@ -129,6 +130,21 @@ describe("Codex agent roles", () => {
   test("creates nothing when no combo is a team", () => {
     expect(syncCodexTeamRoles(config(false), home.codexHome)).toEqual({ written: [], removed: [] });
     expect(existsSync(join(home.codexHome, "agents"))).toBe(false);
+  });
+
+  test("a sibling instance leaves the shared Codex home alone", () => {
+    markSiblingStart(10100);
+    try {
+      syncCodexTeamRolesBestEffort(config());
+      expect(existsSync(join(home.codexHome, "agents"))).toBe(false);
+    } finally {
+      resetSiblingStartForTests();
+    }
+    syncCodexTeamRolesBestEffort(config());
+    expect(readdirSync(join(home.codexHome, "agents")).sort()).toEqual([
+      "ocx-team-team-alpha-worker-1.toml",
+      "ocx-team-team-alpha-worker-2.toml",
+    ]);
   });
 });
 
