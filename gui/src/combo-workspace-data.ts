@@ -6,6 +6,13 @@
 import { SUPPORTED_NATIVE_OPENAI_SLUGS } from "../../src/codex/catalog/native-models";
 import { PROVIDER_QUOTA_MAX_AGE_MS } from "../../src/providers/quota-types";
 import { normalizeJevSessionPin, type JevSessionPinConfig } from "../../src/combos/jev-session-pin-config";
+import {
+  type TeamConfig,
+  parseTeamBlock,
+  teamDraftFromConfig,
+  teamDraftIssues,
+  teamWireKey,
+} from "./combo-team-data";
 import type { TKey } from "./i18n/shared";
 import {
   CANONICAL_JEV_DECISION_PROVIDER,
@@ -174,6 +181,12 @@ export interface ComboItem {
   decisionTimeoutMs?: number | null;
   /** `jev` only: undefined preserves an omitted setting; null explicitly turns the pin off. */
   sessionPin?: JevSessionPinConfig | null;
+  /**
+   * Team block. undefined = the combo has no team (the wire body omits the key, which
+   * the server preserves); null = the operator removed the team (the wire body sends
+   * `team: null`, which the server stores as absent); a config = the team to save.
+   */
+  team?: TeamConfig | null;
   targets: ComboTarget[];
 }
 
@@ -304,6 +317,7 @@ export function parseComboList(payload: unknown): ComboItem[] {
     const decisionModel = normalizeAlias(r.decisionModel);
     const decisionTimeoutMs = normalizeDecisionTimeoutMs(r.decisionTimeoutMs);
     const sessionPin = r.sessionPin === null ? null : normalizeJevSessionPin(r.sessionPin);
+    const team = parseTeamBlock(r.team);
     out.push({
       id,
       model: typeof r.model === "string" && r.model.trim()
@@ -322,6 +336,7 @@ export function parseComboList(payload: unknown): ComboItem[] {
       ...(decisionModel !== null ? { decisionModel } : {}),
       ...(decisionTimeoutMs !== null ? { decisionTimeoutMs } : {}),
       ...(sessionPin !== undefined ? { sessionPin } : {}),
+      ...(team !== null ? { team } : {}),
       targets,
     });
   }
@@ -499,6 +514,7 @@ export function draftEquals(a: ComboItem, b: ComboItem): boolean {
       || (a.sessionPin === undefined) !== (b.sessionPin === undefined)
       || (a.sessionPin?.ttlMs ?? null) !== (b.sessionPin?.ttlMs ?? null)
     ))
+    || teamWireKey(a.team) !== teamWireKey(b.team)
   ) return false;
   if (a.targets.length !== b.targets.length) return false;
   return a.targets.every((t, i) => {
@@ -532,6 +548,7 @@ export function toPutBody(
     decisionModel?: string | null;
     decisionTimeoutMs?: number | null;
     sessionPin?: JevSessionPinConfig | null;
+    team?: TeamConfig | null;
   };
 } {
   const weighted = item.strategy === "round-robin" || item.strategy === "random";
@@ -574,6 +591,9 @@ export function toPutBody(
             ...(item.sessionPin !== undefined ? { sessionPin: item.sessionPin } : {}),
           }
         : {}),
+      // An explicit team (or null to clear it) rides on the wire; an omitted key makes
+      // the server keep the stored team, so a never-team combo must not send one.
+      ...(item.team !== undefined ? { team: item.team } : {}),
     },
   };
 }
@@ -603,7 +623,16 @@ export type ComboDraftError =
   | "invalidSessionPin"
   | "invalidDecisionProvider"
   | "invalidDecisionModel"
-  | "noEnabledTarget";
+  | "noEnabledTarget"
+  | "teamWorkersRange"
+  | "teamAdvisorsRange"
+  | "teamMemberIncomplete"
+  | "teamMemberProvider"
+  | "teamAdvisorCalls"
+  | "teamRiskyPathsMax"
+  | "teamRiskyPathLine"
+  | "teamPlannerTargets"
+  | "teamStrategy";
 
 export function validateComboDraft(
   item: ComboItem,
@@ -706,6 +735,13 @@ export function validateComboDraft(
 
   if (!item.targets.some((target) => options.providers[target.provider.trim()]?.disabled !== true)) {
     return "noEnabledTarget";
+  }
+  // Team bounds mirror teamComboIssues; cross-field rules need the whole combo.
+  if (item.team) {
+    if (item.targets.length !== 1) return "teamPlannerTargets";
+    if (item.strategy !== "failover") return "teamStrategy";
+    const issue = teamDraftIssues(teamDraftFromConfig(item.team), options.providers)[0];
+    if (issue) return issue.code;
   }
   return null;
 }

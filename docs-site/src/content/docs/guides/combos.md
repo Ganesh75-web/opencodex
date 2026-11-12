@@ -983,6 +983,13 @@ Each target also shows a live quota badge: **Available**, **Out of quota**, or *
 editor does not yet expose `cooldownMs` or `waitForCooldownMs`; use the configuration file or management
 API until the follow-up UI work lands.
 
+A combo with exactly one target also shows a **Team** section in the editor. The **Make this combo a
+team** toggle wraps that target — shown read-only as the planner — with worker and advisor role cards
+and a gates card (gate mode, max advisor calls, and risky path prefixes). The add-model picker lists
+each provider's current generation under **Latest** with older siblings collapsed under **Legacy**;
+turning the toggle off removes the team on the next save. Combos with several targets explain why the
+toggle is unavailable there.
+
 ### CLI
 
 The primary commands are:
