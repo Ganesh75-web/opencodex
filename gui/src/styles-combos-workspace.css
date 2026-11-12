@@ -870,6 +870,15 @@
   margin: 0;
 }
 
+/* Long ids truncate so the effort select and remove button stay on the chip's line. */
+.cwi-team-member > .chip {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .cwi-team-picker {
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);

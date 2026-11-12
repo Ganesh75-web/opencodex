@@ -245,6 +245,64 @@ test("add-model picker adds a worker; effort changes and removes round-trip", as
   container.remove();
 });
 
+test("re-adding a model after a remove keeps member rows distinct", async () => {
+  const { root, container, item } = await mount(sampleCombo());
+
+  // Add gpt-6.1, remove a different worker (list shrinks back), then add
+  // gpt-6.1 again: both rows must stay independent despite the reused model.
+  await act(async () => {
+    addButton(container, "workers").click();
+  });
+  const picker = container.querySelector("#cwi-team-workers-picker")!;
+  const firstPick = [...picker.querySelectorAll<HTMLButtonElement>(".cwi-team-picker-model")]
+    .find((el) => el.textContent === "gpt-6.1")!;
+  await act(async () => {
+    firstPick.click();
+  });
+  await act(async () => {
+    removeButton(container, "zai/glm-5.3").click();
+  });
+  await act(async () => {
+    addButton(container, "workers").click();
+  });
+  const secondPicker = container.querySelector("#cwi-team-workers-picker")!;
+  const secondPick = [...secondPicker.querySelectorAll<HTMLButtonElement>(".cwi-team-picker-model")]
+    .find((el) => el.textContent === "gpt-6.1")!;
+  await act(async () => {
+    secondPick.click();
+  });
+
+  expect(chipTexts(card(container, "workers"))).toEqual([
+    "openai/gpt-6.1-sol",
+    "openai/gpt-6.1",
+    "openai/gpt-6.1",
+  ]);
+  const saved = item();
+  expect(comboIsValid(saved)).toBe(true);
+  expect(toPutBody(saved).combo.team?.workers).toEqual([
+    { provider: "openai", model: "gpt-6.1-sol", effort: "medium" },
+    { provider: "openai", model: "gpt-6.1" },
+    { provider: "openai", model: "gpt-6.1" },
+  ]);
+
+  // The duplicated model keeps two independent effort selects: editing the
+  // second row must leave the first row untouched.
+  const triggers = [...container.querySelectorAll<HTMLButtonElement>("button.select-trigger")]
+    .filter((el) => el.getAttribute("aria-label") === "Effort for gpt-6.1");
+  expect(triggers).toHaveLength(2);
+  await pickOption(triggers[1]!, "low");
+  expect(toPutBody(item()).combo.team?.workers).toEqual([
+    { provider: "openai", model: "gpt-6.1-sol", effort: "medium" },
+    { provider: "openai", model: "gpt-6.1" },
+    { provider: "openai", model: "gpt-6.1", effort: "low" },
+  ]);
+
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
+
 test("gates edits flow into the saved team block", async () => {
   const { root, container, item } = await mount(sampleCombo());
 

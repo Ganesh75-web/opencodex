@@ -3638,7 +3638,7 @@ export const vi: Record<TKey, string> = {
   "cws.team.advisorsHint": "Các mô hình xem xét thay đổi rủi ro, tối đa 3.",
   "cws.team.gates": "Cổng",
   "cws.team.gates.mode": "Chế độ cổng",
-  "cws.team.gates.modeHint": "'Cả hai' yêu cầu mọi cố vấn duyệt; 'duyệt đầu tiên' chấp nhận lượt duyệt đầu.",
+  "cws.team.gates.modeHint": "'Cả hai' hỏi mọi cố vấn và gộp các phản hồi; 'duyệt đầu tiên' dừng ở cố vấn đầu tiên duyệt.",
   "cws.team.gates.modeBoth": "Cả hai",
   "cws.team.gates.modeFirstApprove": "Duyệt đầu tiên",
   "cws.team.gates.maxAdvisorCalls": "Gọi cố vấn tối đa",

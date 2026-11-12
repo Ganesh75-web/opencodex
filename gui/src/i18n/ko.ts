@@ -3647,7 +3647,7 @@ export const ko: Record<TKey, string> = {
   "cws.team.advisorsHint": "위험한 변경을 검토하는 모델, 최대 3개.",
   "cws.team.gates": "게이트",
   "cws.team.gates.mode": "게이트 모드",
-  "cws.team.gates.modeHint": "'둘 다'는 모든 어드바이저의 승인이 필요하고, '첫 승인'은 첫 승인으로 완료됩니다.",
+  "cws.team.gates.modeHint": "'둘 다'는 모든 어드바이저에게 묻고 답변을 합치며, '첫 승인'은 처음 승인한 어드바이저에서 멈춥니다.",
   "cws.team.gates.modeBoth": "둘 다",
   "cws.team.gates.modeFirstApprove": "첫 승인",
   "cws.team.gates.maxAdvisorCalls": "어드바이저 호출 상한",

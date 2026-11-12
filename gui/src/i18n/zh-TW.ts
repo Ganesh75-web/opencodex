@@ -2793,7 +2793,7 @@ export const zhTW: Record<TKey, string> = {
   "cws.team.advisorsHint": "審查高風險變更的模型，最多 3 個。",
   "cws.team.gates": "閘門",
   "cws.team.gates.mode": "閘門模式",
-  "cws.team.gates.modeHint": "「雙方」要求所有顧問都批准；「首個批准」接受第一個批准。",
+  "cws.team.gates.modeHint": "「雙方」會詢問所有顧問並合併回覆；「首個批准」在第一個批准的顧問處停止。",
   "cws.team.gates.modeBoth": "雙方",
   "cws.team.gates.modeFirstApprove": "首個批准",
   "cws.team.gates.maxAdvisorCalls": "顧問呼叫上限",

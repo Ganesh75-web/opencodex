@@ -3714,7 +3714,7 @@ export const en = {
   "cws.team.advisorsHint": "Models that review risky changes, up to 3.",
   "cws.team.gates": "Gates",
   "cws.team.gates.mode": "Gate mode",
-  "cws.team.gates.modeHint": "'Both' requires every advisor to approve; 'first approve' accepts the first approval.",
+  "cws.team.gates.modeHint": "'Both' asks every advisor and merges their replies; 'first approve' stops at the first advisor that approves.",
   "cws.team.gates.modeBoth": "Both",
   "cws.team.gates.modeFirstApprove": "First approve",
   "cws.team.gates.maxAdvisorCalls": "Max advisor calls",

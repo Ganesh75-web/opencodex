@@ -3725,7 +3725,7 @@ export const ja: Record<TKey, string> = {
   "cws.team.advisorsHint": "リスクの高い変更を審査するモデル、最大 3 個。",
   "cws.team.gates": "ゲート",
   "cws.team.gates.mode": "ゲートモード",
-  "cws.team.gates.modeHint": "「両方」は全アドバイザーの承認が必要、「最初の承認」は最初の承認で完了します。",
+  "cws.team.gates.modeHint": "「両方」は全アドバイザーに確認して回答をまとめ、「最初の承認」は最初に承認したアドバイザーで止まります。",
   "cws.team.gates.modeBoth": "両方",
   "cws.team.gates.modeFirstApprove": "最初の承認",
   "cws.team.gates.maxAdvisorCalls": "アドバイザー呼び出し上限",

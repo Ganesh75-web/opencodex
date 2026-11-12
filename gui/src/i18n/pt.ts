@@ -3670,7 +3670,7 @@ export const pt: Record<TKey, string> = {
   "cws.team.advisorsHint": "Modelos que revisam mudanças arriscadas, até 3.",
   "cws.team.gates": "Gates",
   "cws.team.gates.mode": "Modo do gate",
-  "cws.team.gates.modeHint": "'Ambos' exige a aprovação de todos os assessores; 'primeira aprovação' aceita a primeira.",
+  "cws.team.gates.modeHint": "'Ambos' consulta todos os assessores e combina as respostas; 'primeira aprovação' para no primeiro assessor que aprovar.",
   "cws.team.gates.modeBoth": "Ambos",
   "cws.team.gates.modeFirstApprove": "Primeira aprovação",
   "cws.team.gates.maxAdvisorCalls": "Máx. de chamadas de assessores",

@@ -12,6 +12,7 @@ import {
   TEAM_MAX_ADVISORS,
   TEAM_MAX_WORKERS,
   groupModelsLatestLegacy,
+  newMemberKey,
   seedTeamDraft,
   teamDraftFromConfig,
   teamDraftIssues,
@@ -146,7 +147,7 @@ export function ComboTeamSection({
             <p className="muted" style={ERROR_STYLE}>{errText("teamStrategy")}</p>
           )}
           <div className="cwi-team-grid">
-            <div className="cwi-team-card" aria-labelledby="cwi-team-planner-title">
+            <div className="cwi-team-card" role="group" aria-labelledby="cwi-team-planner-title">
               <span className="cwi-team-card-title" id="cwi-team-planner-title">{t("cws.team.planner")}</span>
               {planner && (planner.provider || planner.model) ? (
                 <span className="chip mono">{planner.provider}/{planner.model}</span>
@@ -185,7 +186,7 @@ export function ComboTeamSection({
               onChange={updateMembers}
             />
 
-            <div className="cwi-team-card" aria-labelledby="cwi-team-gates-title">
+            <div className="cwi-team-card" role="group" aria-labelledby="cwi-team-gates-title">
               <span className="cwi-team-card-title" id="cwi-team-gates-title">{t("cws.team.gates")}</span>
               <label className="cwi-team-gate-label" htmlFor="cwi-team-gates-mode">{t("cws.team.gates.mode")}</label>
               <Select
@@ -272,7 +273,7 @@ function TeamMembersCard({
     addButtonRef.current?.focus();
   };
   const addMember = (model: ModelRef) => {
-    onChange(role, [...members, { provider: model.provider, model: model.id, effort: null, clientKey: `tm-add-${role}-${members.length}-${model.id}` }]);
+    onChange(role, [...members, { provider: model.provider, model: model.id, effort: null, clientKey: newMemberKey() }]);
     setPickerOpen(false);
     addButtonRef.current?.focus();
   };
@@ -288,7 +289,7 @@ function TeamMembersCard({
   };
 
   return (
-    <div className="cwi-team-card" aria-labelledby={`cwi-team-${role}-title`}>
+    <div className="cwi-team-card" role="group" aria-labelledby={`cwi-team-${role}-title`}>
       <span className="cwi-team-card-title" id={`cwi-team-${role}-title`}>
         {t(role === "workers" ? "cws.team.workers" : "cws.team.advisors")}
       </span>
@@ -305,7 +306,7 @@ function TeamMembersCard({
           const id = `cwi-team-${role}-${index}-effort`;
           return (
             <div key={member.clientKey} className="cwi-team-member">
-              <span className="chip mono">{member.provider}/{member.model}</span>
+              <span className="chip mono" title={`${member.provider}/${member.model}`}>{member.provider}/{member.model}</span>
               <Select
                 id={id}
                 size="sm"

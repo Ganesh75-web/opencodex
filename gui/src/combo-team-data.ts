@@ -84,7 +84,7 @@ export interface TeamDraftIssue {
 
 let teamMemberKeySeq = 0;
 
-function newMemberKey(): string {
+export function newMemberKey(): string {
   return `tm-${++teamMemberKeySeq}`;
 }
 

@@ -3627,7 +3627,7 @@ export const fr: Record<TKey, string> = {
   "cws.team.advisorsHint": "Modèles qui examinent les changements risqués, jusqu'à 3.",
   "cws.team.gates": "Garde-fous",
   "cws.team.gates.mode": "Mode de garde-fou",
-  "cws.team.gates.modeHint": "« Les deux » exige l'accord de tous les conseillers ; « premier accord » accepte le premier.",
+  "cws.team.gates.modeHint": "« Les deux » consulte tous les conseillers et fusionne leurs réponses ; « premier accord » s'arrête au premier conseiller qui approuve.",
   "cws.team.gates.modeBoth": "Les deux",
   "cws.team.gates.modeFirstApprove": "Premier accord",
   "cws.team.gates.maxAdvisorCalls": "Appels conseillers max.",

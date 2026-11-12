@@ -3816,7 +3816,7 @@ export const ru: Record<TKey, string> = {
   "cws.team.advisorsHint": "Модели, проверяющие рискованные изменения, до 3.",
   "cws.team.gates": "Гейты",
   "cws.team.gates.mode": "Режим гейта",
-  "cws.team.gates.modeHint": "«Оба» требует одобрения всех советников; «первое одобрение» принимает первое.",
+  "cws.team.gates.modeHint": "«Оба» опрашивает всех советников и объединяет ответы; «первое одобрение» останавливается на первом одобрившем советнике.",
   "cws.team.gates.modeBoth": "Оба",
   "cws.team.gates.modeFirstApprove": "Первое одобрение",
   "cws.team.gates.maxAdvisorCalls": "Макс. вызовов советников",

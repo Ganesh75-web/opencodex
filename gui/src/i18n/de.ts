@@ -3600,7 +3600,7 @@ export const de: Record<TKey, string> = {
   "cws.team.advisorsHint": "Modelle, die riskante Änderungen prüfen, bis zu 3.",
   "cws.team.gates": "Gates",
   "cws.team.gates.mode": "Gate-Modus",
-  "cws.team.gates.modeHint": "„Beide“ erfordert die Zustimmung aller Berater; „Erste Zustimmung“ akzeptiert die erste.",
+  "cws.team.gates.modeHint": "„Beide“ fragt alle Berater und führt ihre Antworten zusammen; „Erste Zustimmung“ stoppt beim ersten zustimmenden Berater.",
   "cws.team.gates.modeBoth": "Beide",
   "cws.team.gates.modeFirstApprove": "Erste Zustimmung",
   "cws.team.gates.maxAdvisorCalls": "Maximale Berateraufrufe",

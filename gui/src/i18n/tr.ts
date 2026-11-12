@@ -3650,7 +3650,7 @@ export const tr: Record<TKey, string> = {
   "cws.team.advisorsHint": "Riskli değişiklikleri inceleyen modeller, en fazla 3.",
   "cws.team.gates": "Kapılar",
   "cws.team.gates.mode": "Kapı modu",
-  "cws.team.gates.modeHint": "'İkisi de' tüm danışmanların onayını ister; 'ilk onay' ilk onayı kabul eder.",
+  "cws.team.gates.modeHint": "'İkisi de' tüm danışmanlara sorar ve yanıtları birleştirir; 'ilk onay' onaylayan ilk danışmanda durur.",
   "cws.team.gates.modeBoth": "İkisi de",
   "cws.team.gates.modeFirstApprove": "İlk onay",
   "cws.team.gates.maxAdvisorCalls": "En fazla danışman çağrısı",
