@@ -449,7 +449,9 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
       return jsonResponse({ error: CODEX_ACCOUNT_NAMESPACE_COMBO_ALIAS_COLLISION_ERROR }, 409);
     }
     nextCombos[id] = stored;
-    let shouldSyncClaudeAgentDefs = false;
+    // A team combo's workers are agent files in Claude Code and agent roles in Codex.
+    const teamChanged = previous?.team !== undefined || stored.team !== undefined;
+    let shouldSyncClaudeAgentDefs = teamChanged;
     const migratedModels = new Map<string, string>();
     if (oldPublicModel && oldPublicModel !== newPublicModel && previous?.nativeAlias !== true) {
       migratedModels.set(oldPublicModel, newPublicModel);
@@ -555,6 +557,10 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
     }
     const catalogRefresh = await convergeCodexCatalog();
     if (shouldSyncClaudeAgentDefs) await syncClaudeAgentDefsBestEffort();
+    if (teamChanged) {
+      const { syncCodexTeamRolesBestEffort } = await import("../../codex/team-roles");
+      syncCodexTeamRolesBestEffort(config);
+    }
     // Wire shape matches persistence: omit default imageInput "auto".
     return jsonResponse({ success: true, id, model: newPublicModel, combo: sparseComboConfig(stored), catalogRefresh });
   }
@@ -574,6 +580,7 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
         code: "combo_has_dependent_combos", combos: dependents }, 409);
     }
     const { clearComboSelectionState, clearComboTargetCooldowns } = await import("../../combos");
+    const hadTeam = config.combos![id]?.team !== undefined;
     delete config.combos![id];
     if (Object.keys(config.combos!).length === 0) deleteConfigTopLevelKey(config, "combos");
     try {
@@ -586,6 +593,11 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
     clearComboSelectionState(id);
     clearComboTargetCooldowns(id);
     const catalogRefresh = await convergeCodexCatalog();
+    if (hadTeam) {
+      await syncClaudeAgentDefsBestEffort();
+      const { syncCodexTeamRolesBestEffort } = await import("../../codex/team-roles");
+      syncCodexTeamRolesBestEffort(config);
+    }
     return jsonResponse({ success: true, id, catalogRefresh });
   }
   return null;

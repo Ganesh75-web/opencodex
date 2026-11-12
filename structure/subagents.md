@@ -302,11 +302,11 @@ the requested model id only; effort remains owned by the caps described under
 
 Codex overrides a child's spawn-time model with the root `model` key of
 `$CODEX_HOME/agents/<role>.toml`, so that pin decides which model a role runs on.
-`src/codex/agent-role-models.ts` is opencodex's only writer into those files, and it writes only
+`src/codex/agent-role-models.ts` is opencodex's only writer into user role files, and it writes only
 the root `model` and `model_reasoning_effort` keys, each only when the request carries it, only when a user saves a role in the dashboard's omo (Codex / LazyCodex)
 section on the omo tab (`PUT /api/codex-agent-roles/{role}`) or with `ocx agent roles set`,
 and only while LazyCodex is detected. No sync, startup, or
-catalog path calls it, and opencodex never creates, repairs, or removes a role file.
+catalog path calls it, and opencodex never creates, repairs, or removes a user role file. Team worker roles (`ocx-team-*.toml`) are separate: `src/codex/team-roles.ts` writes and prunes only files whose first line is its marker.
 
 - The key is located by the same TOML-aware scan the pin reader uses
   (`locateTomlModelKey` in `src/codex/subagent-model-fallback.ts`), so a `model =` line inside

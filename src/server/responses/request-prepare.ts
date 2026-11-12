@@ -24,7 +24,7 @@ import {
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
 import { parseSyntheticRowId } from "../fast-row";
-import { resolveComboId, comboIdFromRawBody, comboExclusionReasons, NoAvailableComboTargetsError, pickComboTarget } from "../../combos";
+import { resolveComboId, comboIdFromRawBody, comboExclusionReasons, NoAvailableComboTargetsError, pickComboTarget, applyTeamPlannerInstructions, teamForComboId } from "../../combos";
 import { INTERCEPT_TARGET_UNAVAILABLE_CODE, interceptTargetUnavailableResponse, resolveChosenTarget, resolveShadowCallTarget } from "./shadow-target-availability";
 import {
   MEMORY_MODEL_TARGET_UNAVAILABLE_CODE,
@@ -409,6 +409,11 @@ export async function prepareResponsesRequest(
   }
   if (comboId && Object.hasOwn(config.combos ?? {}, comboId)) {
     options.onRequestBodyRead?.();
+    // A team combo's planner learns its workers here. Decision calls and memory phases are
+    // helper turns with their own prompt, so they stay unchanged.
+    if (!options.internalDecisionCall && !memoryModelApplies) {
+      applyTeamPlannerInstructions(body, teamForComboId(config, comboId));
+    }
     // The Antigravity direct lane is decided for one concrete route; a body that reached a combo
     // goes through the combo's own child loop with the full bridge conversation.
     restoreDirectRequestConversation(options, body, logCtx);

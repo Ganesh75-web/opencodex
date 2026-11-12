@@ -1,0 +1,134 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildClaudeAgentDefs } from "../../src/claude/agents-inject";
+import {
+  applyTeamPlannerInstructions,
+  teamForComboId,
+  teamWorkerAgentName,
+  teamWorkerAgents,
+} from "../../src/combos";
+import { syncCodexTeamRoles, TEAM_ROLE_MARKER } from "../../src/codex/team-roles";
+import type { OcxConfig } from "../../src/types";
+import { createTempHome, type TempHome } from "../helpers/temp-home";
+
+let home: TempHome;
+beforeEach(() => { home = createTempHome("ocx-team-agents-"); });
+afterEach(() => { home.remove(); });
+
+function config(withTeam = true): OcxConfig {
+  return {
+    port: 10100,
+    defaultProvider: "zai",
+    providers: {
+      zai: { adapter: "openai-chat", baseUrl: "https://zai.example/v1", apiKey: "kz", models: ["glm-5.3"], liveModels: false },
+      openai: { adapter: "openai-chat", baseUrl: "https://openai.example/v1", apiKey: "ko", models: ["gpt-6-sol"], liveModels: false },
+    },
+    combos: {
+      plain: { targets: [{ provider: "zai", model: "glm-5.3" }] },
+      ...(withTeam ? {
+        "Team Alpha": {
+          targets: [{ provider: "zai", model: "glm-5.3" }],
+          team: {
+            workers: [
+              { provider: "zai", model: "glm-5.3", effort: "medium" },
+              { provider: "openai", model: "gpt-6-sol", effort: "high" },
+            ],
+            gates: { riskyPaths: ["auth/"] },
+          },
+        },
+      } : {}),
+    },
+  } as OcxConfig;
+}
+
+describe("team worker agents", () => {
+  test("names are slugged, one-based and prefixed", () => {
+    expect(teamWorkerAgentName("Team Alpha", 0)).toBe("ocx-team-team-alpha-worker-1");
+    expect(teamWorkerAgentName("!!!", 1)).toBe("ocx-team-team-worker-2");
+  });
+
+  test("lists every worker of team combos and skips plain combos", () => {
+    const agents = teamWorkerAgents(config());
+    expect(agents.map(a => [a.name, a.provider, a.model, a.effort])).toEqual([
+      ["ocx-team-team-alpha-worker-1", "zai", "glm-5.3", "medium"],
+      ["ocx-team-team-alpha-worker-2", "openai", "gpt-6-sol", "high"],
+    ]);
+    expect(teamWorkerAgents(config(false))).toEqual([]);
+  });
+});
+
+describe("planner instructions", () => {
+  test("appends the worker list once and keeps the caller's instructions first", () => {
+    const team = teamForComboId(config(), "Team Alpha");
+    const body: Record<string, unknown> = { model: "combo/Team Alpha", instructions: "Base prompt." };
+    expect(applyTeamPlannerInstructions(body, team)).toBe(true);
+    const first = body.instructions as string;
+    expect(first.startsWith("Base prompt.\n\n")).toBe(true);
+    expect(first).toContain("- ocx-team-team-alpha-worker-1: zai/glm-5.3 (effort medium)");
+    expect(first).toContain("subagent_type");
+    expect(first).toContain("spawn_agent");
+    expect(first).toContain("Risky paths: auth/");
+    expect(applyTeamPlannerInstructions(body, team)).toBe(false);
+    expect(body.instructions).toBe(first);
+  });
+
+  test("leaves a plain combo and non-string instructions unchanged", () => {
+    const plain: Record<string, unknown> = { instructions: "x" };
+    expect(applyTeamPlannerInstructions(plain, teamForComboId(config(), "plain"))).toBe(false);
+    expect(plain.instructions).toBe("x");
+    const odd: Record<string, unknown> = { instructions: [{ type: "text" }] };
+    expect(applyTeamPlannerInstructions(odd, teamForComboId(config(), "Team Alpha"))).toBe(false);
+    expect(odd.instructions).toEqual([{ type: "text" }]);
+    const empty: Record<string, unknown> = {};
+    expect(applyTeamPlannerInstructions(empty, teamForComboId(config(), "Team Alpha"))).toBe(true);
+    expect(String(empty.instructions).startsWith("<!-- ocx-team-planner: Team Alpha -->")).toBe(true);
+  });
+});
+
+describe("Claude Code agent files", () => {
+  test("adds one ocx-prefixed agent file per team worker with the worker's effort", () => {
+    const claudeDir = home.path("claude");
+    mkdirSync(claudeDir, { recursive: true });
+    const defs = buildClaudeAgentDefs(config(), {}, claudeDir);
+    const team = defs.filter(d => d.team === "Team Alpha");
+    expect(team.map(d => d.file)).toEqual(["ocx-team-team-alpha-worker-1.md", "ocx-team-team-alpha-worker-2.md"]);
+    expect(team[0]!.model).toContain("glm-5.3");
+    expect(team[0]!.effort).toBe("medium");
+    expect(team[1]!.model).toContain("gpt-6-sol");
+    expect(team[1]!.effort).toBe("high");
+    expect(buildClaudeAgentDefs(config(false), {}, claudeDir).some(d => d.team !== undefined)).toBe(false);
+  });
+});
+
+describe("Codex agent roles", () => {
+  test("writes generated roles, prunes stale ones and never touches user roles", () => {
+    const agents = join(home.codexHome, "agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "fixer.toml"), 'name = "fixer"\n');
+    // A user's own file under a team agent name is theirs, so it stays as written.
+    writeFileSync(join(agents, "ocx-team-team-alpha-worker-2.toml"), 'name = "mine"\n');
+    writeFileSync(join(agents, "ocx-team-old-worker-1.toml"), TEAM_ROLE_MARKER + '\nname = "old"\n');
+
+    const result = syncCodexTeamRoles(config(), home.codexHome);
+    expect(result).toEqual({ written: ["ocx-team-team-alpha-worker-1.toml"], removed: ["ocx-team-old-worker-1.toml"] });
+    const role = readFileSync(join(agents, "ocx-team-team-alpha-worker-1.toml"), "utf8");
+    expect(role.startsWith(TEAM_ROLE_MARKER + "\n")).toBe(true);
+    expect(role).toContain('name = "ocx-team-team-alpha-worker-1"');
+    expect(role).toContain('model = "zai/glm-5.3"');
+    expect(role).toContain('model_reasoning_effort = "medium"');
+    expect(readFileSync(join(agents, "ocx-team-team-alpha-worker-2.toml"), "utf8")).toBe('name = "mine"\n');
+    expect(readFileSync(join(agents, "fixer.toml"), "utf8")).toBe('name = "fixer"\n');
+
+    expect(syncCodexTeamRoles(config(), home.codexHome)).toEqual({ written: [], removed: [] });
+
+    expect(syncCodexTeamRoles(config(false), home.codexHome).removed).toEqual(["ocx-team-team-alpha-worker-1.toml"]);
+    expect(readdirSync(agents).sort()).toEqual(["fixer.toml", "ocx-team-team-alpha-worker-2.toml"]);
+  });
+
+  test("creates nothing when no combo is a team", () => {
+    expect(syncCodexTeamRoles(config(false), home.codexHome)).toEqual({ written: [], removed: [] });
+    expect(existsSync(join(home.codexHome, "agents"))).toBe(false);
+  });
+});
+

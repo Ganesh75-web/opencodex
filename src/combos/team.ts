@@ -183,8 +183,17 @@ export function resolveTeam(
 ): ResolvedTeam | null {
   const comboId = resolveComboId(config, modelId);
   if (!comboId) return null;
+  return teamForComboId(config, comboId);
+}
+
+/** The team of a stored combo by its id, or null when that combo has no team block. */
+export function teamForComboId(
+  config: { combos?: Record<string, OcxComboConfig> },
+  comboId: string,
+): ResolvedTeam | null {
+  if (!Object.hasOwn(config.combos ?? {}, comboId)) return null;
   const combo = config.combos?.[comboId];
-  if (!combo?.team) return null;
+  if (!combo?.team || !Array.isArray(combo.team.workers) || !combo.targets?.[0]) return null;
   const planner = combo.targets[0]!;
   const gates = combo.team.gates ?? {};
   return {

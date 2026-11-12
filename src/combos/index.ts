@@ -94,6 +94,7 @@ export {
   isTeamCombo,
   resolveTeam,
   teamComboIssues,
+  teamForComboId,
   TEAM_DEFAULT_GATE_MODE,
   TEAM_DEFAULT_MAX_ADVISOR_CALLS,
   TEAM_MAX_ADVISOR_CALLS,
@@ -105,3 +106,11 @@ export {
   type ResolvedTeam,
   type ResolvedTeamGates,
 } from "./team";
+export {
+  applyTeamPlannerInstructions,
+  TEAM_AGENT_PREFIX,
+  teamPlannerInstructions,
+  teamWorkerAgentName,
+  teamWorkerAgents,
+  type TeamWorkerAgent,
+} from "./team-agents";
