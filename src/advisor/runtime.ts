@@ -38,6 +38,7 @@ import { formatAdvisorAdvice, advisorPreflightMessages, formatAdvisorUnavailable
 import { advisorActivityStore, type AdvisorActivityStore, type AdvisorTrigger } from "./activity";
 import { createAdvisorTaskBudget, type AdvisorTaskBudget } from "./budget";
 import { collectAdvisorRepairEvidence, type AdvisorRepairEvidence } from "./evidence";
+import { advisorReplyApproves, resolveTeamAdvisorPlan, type TeamAdvisorPlan } from "./team";
 import type { AdmissionModelScope } from "../server/admission-model-scope";
 
 /**
@@ -50,10 +51,12 @@ const sharedPreflightLedger = createAdvisorPreflightLedger();
 export const ADVISOR_SHARED_LEDGER = sharedPreflightLedger;
 
 export interface AdvisorRuntimeDeps {
-  config: Pick<OcxConfig, "advisor" | "port" | "hostname" | "apiKeys" | "unauthenticatedLoopbackListener">;
+  config: Pick<OcxConfig, "advisor" | "combos" | "port" | "hostname" | "apiKeys" | "unauthenticatedLoopbackListener">;
   /** Routed worker identity for logs and the advisor payload, e.g. "deepseek-chat (provider deepseek)". */
   workerIdentity: string;
   workerModelId: string;
+  /** Team combo id carried by a combo child dispatched from a combo with a team block. */
+  teamComboId?: string;
   admissionScope?: AdmissionModelScope;
   admissionPolicy?: import("../types/admission-policy").CapturedAdmissionPolicy;
   abortSignal?: AbortSignal;
@@ -99,6 +102,9 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
   // Management PUT mutates this same config object (`config.advisor = ...`). Re-resolving
   // at dispatch is what makes a mid-request consent revocation stop outbound transfer.
   const liveSettings = () => resolveAdvisorSettings(deps.config);
+  // A team combo swaps the single configured advisor for the team's advisor list, resolved once
+  // per request from the combo id the combo child carried in. Null keeps the ordinary path.
+  const team = resolveTeamAdvisorPlan(deps.config, deps.teamComboId);
 
   // Request-scoped state: born here, dies with the request. Never global.
   const fingerprints = new Set<string>();
@@ -133,6 +139,101 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
       `[advisor] consultation ${status} trigger=${trigger} worker=${deps.workerModelId}`
       + ` advisor=${advisorModel} durationMs=${outcome.durationMs}${usage}${errorNote}`,
     );
+  };
+
+  // Team path: consult every advisor of the team in order and merge the replies into ONE
+  // advisor result, each reply labelled with its model so the worker can see who said what.
+  // mode "both" consults all; "first-approve" stops at the first clearly approving reply. A
+  // failing advisor is reported inside the merged result and never aborts the others; only a
+  // cancellation stops the loop, because the caller is gone.
+  const runTeamConsultation = async (
+    parsed: OcxParsedRequest,
+    teamPlan: TeamAdvisorPlan,
+    current: ReturnType<typeof resolveAdvisorSettings>,
+    reason: AdvisorTrigger,
+    question: string | undefined,
+    evidence: AdvisorRepairEvidence | undefined,
+    consultationSignal: AbortSignal | undefined,
+  ): Promise<AdvisorConsultOutcome> => {
+    const sections: string[] = [];
+    const failures: string[] = [];
+    let anyOk = false;
+    let cancelled = false;
+    for (const advisor of teamPlan.advisors) {
+      const advisorModel = `${advisor.provider}/${advisor.model}`;
+      const effort = advisor.effort ?? current.effort;
+      const startedAt = now();
+      const activityId = activities.start({ trigger: reason, workerModel: deps.workerModelId, advisorModel, requestedEffort: effort }, startedAt);
+      let one: Awaited<ReturnType<typeof consultAdvisor>>;
+      try {
+        one = await consultAdvisor(
+          {
+            parsed,
+            workerIdentity: deps.workerIdentity,
+            advisorModel,
+            reason,
+            contextMode: current.contextMode,
+            ...(evidence ? { evidence } : {}),
+            ...(question !== undefined ? { question } : {}),
+          },
+          deps.config,
+          effort,
+          current.timeoutMs,
+          consultationSignal,
+          deps.baseUrlOverride,
+          deps.admissionScope,
+          deps.admissionPolicy,
+        );
+      } catch (error) {
+        // consultAdvisor never throws by contract; a transport defect that still does is THIS
+        // advisor's failure, reported in the merge, and the gate continues with the others.
+        one = {
+          ok: false, advice: "", advisorModel, durationMs: Math.max(0, now() - startedAt),
+          error: `consultation transport failed: ${(error as Error | undefined)?.message ?? "unknown error"}`,
+        };
+      }
+      activities.finish(activityId, {
+        status: one.ok ? "ok" : one.cancelled ? "cancelled" : "failed",
+        durationMs: one.durationMs, effectiveEffort: one.effectiveEffort ?? null,
+        ...(one.usage ? { usage: one.usage } : {}),
+      });
+      logConsultation(reason, one, advisorModel);
+      if (one.ok) {
+        anyOk = true;
+        sections.push(`--- advisor ${advisorModel} ---\n${one.advice}`);
+        if (teamPlan.mode === "first-approve" && advisorReplyApproves(one.advice)) break;
+      } else if (one.cancelled) {
+        cancelled = true;
+        sections.push(`--- advisor ${advisorModel} ---\n(no advice: ${one.error ?? "cancelled"})`);
+        break;
+      } else {
+        sections.push(`--- advisor ${advisorModel} ---\n(no advice: ${one.error ?? "unavailable"})`);
+        failures.push(`${advisorModel}: ${one.error ?? "unavailable"}`);
+      }
+    }
+    if (anyOk) {
+      // Same settlement contract as the single path: one genuine merged result advises the task.
+      if (reason === "manual") {
+        const key = taskKey(parsed);
+        if (key) ledger.markAdvised(key, now());
+      }
+      return {
+        ok: true,
+        isError: false,
+        content: formatAdvisorAdvice({
+          advisorModel: `team:${teamPlan.comboId}`,
+          reason,
+          advice: sections.join("\n\n"),
+          channel: reason === "manual" ? "manual" : "preflight",
+        }),
+      };
+    }
+    return {
+      ok: false,
+      isError: true,
+      ...(cancelled ? { cancelled: true } : {}),
+      content: formatAdvisorUnavailable(reason === "manual" ? "manual" : "preflight", cancelled ? "advisor cancelled" : failures.join("; ") || "no advisor replied"),
+    };
   };
 
   const runConsultation = async (
@@ -208,17 +309,35 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
     if (consultationSignal?.aborted) return { ok: false, isError: true, cancelled: true, content: "" };
     const budgetKey = identify(parsed).budget;
     const requestCapped = consultations >= MAX_ADVISOR_CONSULTATIONS_PER_REQUEST;
-    if (requestCapped
-      || (current.policy === "adaptive" && budgetKey && !budget.reserve(budgetKey, current.maxConsultationsPerTask, now()).ok)) {
-      const id = activities.start({ trigger: reason, workerModel: deps.workerModelId, advisorModel: current.model, requestedEffort: current.effort }, now());
+    const blockedOutcome = (): AdvisorConsultOutcome => {
+      const id = activities.start({ trigger: reason, workerModel: deps.workerModelId, advisorModel: team ? `team:${team.comboId}` : current.model, requestedEffort: current.effort }, now());
       const blocked = requestCapped ? "limit" : "budget";
       activities.finish(id, { status: "blocked", durationMs: 0, blockReason: blocked });
       return { ok: false, isError: true, blocked, content: formatAdvisorUnavailable(blocked, requestCapped
         ? "per-request consultation limit reached; no consultation sent"
         : "task budget exhausted or unavailable; no consultation sent") };
+    };
+    if (requestCapped) return blockedOutcome();
+    if (team) {
+      // One TEAM gate = one durable reservation of 1 unit, no matter how many advisors answer,
+      // under a team-scoped key on the same per-task digest. Team gates reserve for manual AND
+      // automatic consults, unlike the single path whose durable cap is adaptive-only. A cap of
+      // 0 disables team advice outright — checked BEFORE reserve, because a fresh key would
+      // otherwise insert and succeed. Identity-less requests keep no durable team cap (the same
+      // fail-open contract as the single path); the request cap still bounds them.
+      const teamBudgetKey = budgetKey ? `${budgetKey}:team:${team.comboId}` : undefined;
+      const reservation = team.maxAdvisorCalls <= 0
+        ? { ok: false as const }
+        : teamBudgetKey
+          ? budget.reserve(teamBudgetKey, team.maxAdvisorCalls, now())
+          : { ok: true as const, used: 0 };
+      if (!reservation.ok) return blockedOutcome();
+    } else if (current.policy === "adaptive" && budgetKey && !budget.reserve(budgetKey, current.maxConsultationsPerTask, now()).ok) {
+      return blockedOutcome();
     }
     consultations += 1;
     fingerprints.add(fingerprint);
+    if (team) return runTeamConsultation(parsed, team, current, reason, question, evidence, consultationSignal);
     const startedAt = now();
     const activityId = activities.start({ trigger: reason, workerModel: deps.workerModelId, advisorModel: current.model, requestedEffort: current.effort }, startedAt);
     try {

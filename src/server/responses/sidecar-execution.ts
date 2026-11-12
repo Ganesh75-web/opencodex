@@ -201,6 +201,7 @@ export async function executeResponsesSidecars(
       admissionScope,
       admissionPolicy: requestState.advisorAdmissionPolicy,
       abortSignal: options.abortSignal,
+      teamComboId: options.teamComboId,
     });
   // Preflight only on real worker turns: a routed-compaction turn is a summarization request,
   // and injecting advice into it would pollute the summary Codex replaces its history with.

@@ -11,6 +11,8 @@ export interface AdvisorPlanInput {
   admissionScope?: AdmissionModelScope;
   admissionPolicy?: import("../../types/admission-policy").CapturedAdmissionPolicy;
   abortSignal?: AbortSignal;
+  /** Team combo id when the request was dispatched from a combo carrying a team block. */
+  teamComboId?: string;
 }
 
 export interface RegisteredAdvisorPlan {

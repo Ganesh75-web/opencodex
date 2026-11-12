@@ -72,6 +72,7 @@ export function teamPlannerInstructions(team: ResolvedTeam): string {
     ? [
       `4. Risky paths: ${team.gates.riskyPaths.join(", ")}. Give a task that touches them to`,
       `   ${teamWorkerAgentName(team.comboId, 0)} and review its diff yourself before you report it done.`,
+      `   When the final diff still touches one of them, request a Gate 3 advisor review before done.`,
     ]
     : [];
   return [

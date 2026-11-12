@@ -51,6 +51,7 @@ import {
   comboFailureDecision,
   advanceComboAfterFailure,
   comboFailureCooldownScope,
+  isTeamCombo,
   JEV_PROVIDER_ID,
   jevDecisionBackendFor,
   resolveJevComboDecision,
@@ -1234,6 +1235,9 @@ export async function executeComboResponses(
         // parent arrived with.
         sendBudget: targetSendBudget,
         comboAttempt: true,
+        // Team children carry their combo id so the advisor gate can resolve the team's
+        // advisors; non-team children leave it unset and keep the single-advisor path.
+        ...(isTeamCombo(combo) ? { teamComboId: comboId } : {}),
         comboInitialSend: initialSend,
         comboDispatchPermit: hopDecision?.allowed ? hopDecision.permit : undefined,
         comboReplaySnapshot,

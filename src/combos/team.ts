@@ -208,3 +208,31 @@ export function teamForComboId(
     },
   };
 }
+
+function normalizeTeamPath(value: string): string {
+  return value.trim().replaceAll("\\", "/").replace(/\/{2,}/g, "/").replace(/^\.\//, "");
+}
+
+function teamPathTouches(path: string, normalizedPattern: string): boolean {
+  const normalizedPath = normalizeTeamPath(path);
+  const prefix = normalizedPattern.endsWith("/") ? normalizedPattern : `${normalizedPattern}/`;
+  return normalizedPath === normalizedPattern.replace(/\/$/, "")
+    || normalizedPath.startsWith(prefix)
+    || normalizedPath.includes(`/${prefix}`);
+}
+
+/**
+ * Which risky-path patterns a diff's changed paths touch, in riskyPaths order. Matching works
+ * on normalized forward-slash paths at SEGMENT boundaries: "auth/" matches "src/auth/x.ts" and
+ * "auth/y.ts" but never "oauth/z.ts"; a bare "auth" behaves as the "auth/" directory; an exact
+ * file path matches itself and anything beneath it. Windows separators are normalized first.
+ */
+export function riskyPathsTouched(changedPaths: string[], riskyPaths: string[]): string[] {
+  const touched: string[] = [];
+  for (const pattern of riskyPaths) {
+    const normalized = normalizeTeamPath(pattern);
+    if (!normalized || touched.includes(pattern)) continue;
+    if (changedPaths.some(path => teamPathTouches(path, normalized))) touched.push(pattern);
+  }
+  return touched;
+}

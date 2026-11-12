@@ -359,6 +359,28 @@ Activity and worker results distinguish a request consultation `limit` from a du
   `maxConsultationsPerTask` allowance (integer 1–3, default 3). The worker's three-consultation
   request cap and four-continuation cap remain hard bounds.
 
+## Team advisor gates
+
+A request dispatched from a team combo (`teamComboId` on `HandleResponsesOptions`, set by the
+combo child and threaded through `AdvisorPlanInput`) consults every advisor member of the team
+instead of the single configured advisor. `src/advisor/team.ts` holds the pure resolution:
+`resolveTeamAdvisorPlan` returns the advisor list with gate mode and cap, or null for a non-team
+request, which keeps the single-advisor path byte-identical. Each reply is labelled with its
+`provider/model` and merged into one `advisor_result` whose model is `team:<comboId>`. Gate mode
+`both` consults all advisors; `first-approve` stops at the first reply whose verdict clearly
+approves, parsed conservatively by `advisorReplyApproves` (first non-empty line, markdown and an
+optional verdict label stripped; anything hesitant counts as not-approve and consulting
+continues). A failing or cancelled advisor is reported inside the merged result and never aborts
+the others; the merged gate counts as advice when at least one advisor replied. One gate reserves
+ONE durable budget unit against `team.gates.maxAdvisorCalls` (0-10, 0 disables team advice
+entirely, checked before reserve) under a team-scoped key on the same per-task digest, so every
+gate is one unit however many advisors answer; the single-path request cap still applies.
+`riskyPathsTouched` in `src/combos/team.ts` matches changed diff paths against
+`team.gates.riskyPaths` on normalized forward-slash segment boundaries (an `auth/` prefix
+matches any path with an `auth` segment, never an `oauth` segment), and the planner
+instruction tells the planner to request
+the gate's advisor review when the final diff still touches those paths.
+
 ## Observability
 
 Every consultation writes one structured `[advisor]` log line (trigger, worker model, advisor
