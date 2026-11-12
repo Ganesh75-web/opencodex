@@ -90,3 +90,18 @@ export {
   type JevModelInvokeResult,
 } from "./jev-model-backend";
 export { resolveJevComboDecision, type ResolveJevComboDecisionOptions } from "./jev-dispatch";
+export {
+  isTeamCombo,
+  resolveTeam,
+  teamComboIssues,
+  TEAM_DEFAULT_GATE_MODE,
+  TEAM_DEFAULT_MAX_ADVISOR_CALLS,
+  TEAM_MAX_ADVISOR_CALLS,
+  TEAM_MAX_ADVISORS,
+  TEAM_MAX_RISKY_PATH_CHARS,
+  TEAM_MAX_RISKY_PATHS,
+  TEAM_MAX_WORKERS,
+  TEAM_MIN_WORKERS,
+  type ResolvedTeam,
+  type ResolvedTeamGates,
+} from "./team";

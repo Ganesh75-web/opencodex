@@ -7,8 +7,9 @@ import {
 } from "./jev-session-pin-config";
 import { isCodexReasoningEffort, isDeclaredReasoningEffort } from "../reasoning-effort";
 import { SUPPORTED_NATIVE_OPENAI_SLUGS } from "../codex/catalog/native-models";
-import type { OcxComboConfig, OcxComboCooldownWaitPolicy, OcxComboDefaultEffort, OcxComboDefaultEffortMode, OcxComboJevEffortMode, OcxComboReasoningEffortMode, OcxComboStrategy, OcxComboTarget, OcxProviderConfig } from "../types";
+import type { OcxComboConfig, OcxComboCooldownWaitPolicy, OcxComboDefaultEffort, OcxComboDefaultEffortMode, OcxComboJevEffortMode, OcxComboReasoningEffortMode, OcxComboStrategy, OcxComboTarget, OcxProviderConfig, OcxTeamConfig } from "../types";
 import { COMBO_NAMESPACE, isValidComboId, resolveComboId, targetKey } from "./identifiers";
+import { teamComboIssues } from "./team";
 import {
   CANONICAL_JEV_DECISION_PROVIDER,
   JEV_DECISION_TIMEOUT_MAX_MS,
@@ -98,6 +99,8 @@ export interface NormalizedComboConfig {
   decisionQuotaTiers?: ResolvedJevQuotaTiers;
   /** JEV only, opt-in: keep a session on the target JEV chose for it (#7525). */
   sessionPin?: JevSessionPinConfig;
+  /** Team block, carried through unchanged; absent on an ordinary combo. */
+  team?: OcxTeamConfig;
   targets: NormalizedComboTarget[];
 }
 
@@ -434,6 +437,10 @@ export function comboConfigIssues(
     }
   }
 
+  // Team-block checks run before the targets early-return so a team combo whose targets
+  // list is missing or empty still reports both its targets issue and its team issues.
+  issues.push(...teamComboIssues(body, providers));
+
   if (!Array.isArray(body.targets) || body.targets.length === 0) {
     issues.push({ path: ["targets"], message: "targets must be a non-empty array" });
     return issues;
@@ -596,6 +603,9 @@ export function normalizeComboConfig(raw: OcxComboConfig): NormalizedComboConfig
     ...(raw.strategy === "jev" && raw.decisionQuotaSignals === true ? { decisionQuotaSignals: true } : {}),
     ...(raw.strategy === "jev" && normalizeJevQuotaTiers(raw.decisionQuotaTiers) ? { decisionQuotaTiers: normalizeJevQuotaTiers(raw.decisionQuotaTiers)! } : {}),
     ...(raw.strategy === "jev" && normalizeJevSessionPin(raw.sessionPin) ? { sessionPin: normalizeJevSessionPin(raw.sessionPin)! } : {}),
+    // The team block is config data for later tickets; validation ran at load/save, so
+    // normalization only carries it, never derives defaults into the stored shape.
+    ...(raw.team ? { team: raw.team } : {}),
     targets: raw.targets.map(target => ({
       provider: target.provider.trim(),
       model: target.model.trim(),
@@ -628,11 +638,13 @@ export function lexicalDecisionModelBase(model: string, cursorEffortRows: boolea
 }
 
 /**
- * Whether removing `provider` would leave this stored combo invalid: a target uses it, or the
- * combo names it as its JEV decision service. The canonical `jev` id stays valid without a row.
+ * Whether removing `provider` would leave this stored combo invalid: a target uses it, a team
+ * member uses it, or the combo names it as its JEV decision service. The canonical `jev` id
+ * stays valid without a row.
  */
 export function comboDependsOnProvider(combo: OcxComboConfig, provider: string): boolean {
   if (combo.targets.some(target => target.provider === provider)) return true;
+  if (combo.team && [...combo.team.workers, ...(combo.team.advisors ?? [])].some(member => member.provider === provider)) return true;
   if (typeof combo.decisionModel === "string" && combo.decisionModel.trim().startsWith(`${provider}/`)) return true;
   const decisionProvider = typeof combo.decisionProvider === "string" ? combo.decisionProvider.trim() : "";
   return decisionProvider === provider && provider !== CANONICAL_JEV_DECISION_PROVIDER;

@@ -1578,6 +1578,43 @@ export interface OcxComboConfig {
    * `ttlMs` is the idle window after the last successful turn (60000..86400000). null clears.
    */
   sessionPin?: import("../combos/jev-session-pin-config").JevSessionPinConfig | null;
+  /**
+   * Team combo block. Present only on a team combo: the combo's single target is the planner,
+   * and this block names the worker and advisor members plus gate settings that later
+   * tickets will consume. Absent keeps the combo an ordinary one.
+   */
+  team?: OcxTeamConfig;
+}
+
+/**
+ * One named member of a team combo: a configured provider/model pair with an optional
+ * reasoning effort. Validation requires the provider to be a configured provider id.
+ */
+export interface OcxTeamMember {
+  provider: string;
+  model: string;
+  /** Effort sent for this member; omitted keeps the member's own default. */
+  effort?: OcxComboDefaultEffort;
+}
+
+/** Gate settings for a team combo; every field has a validated default. */
+export interface OcxTeamGates {
+  /** `"both"` (default) requires every configured advisor to approve a gate; `"first-approve"` passes on the first advisor approval. */
+  mode?: "both" | "first-approve";
+  /** Advisor call budget per gated decision. Default 3; integer 0..10. */
+  maxAdvisorCalls?: number;
+  /** Path prefixes whose touches always trigger the gate. Up to 32 non-empty strings, each at most 200 chars. */
+  riskyPaths?: string[];
+}
+
+/**
+ * The `team` block on a combo: workers (1..8) and optional advisors (0..3), plus gate
+ * settings. The combo's single target remains the planner model.
+ */
+export interface OcxTeamConfig {
+  workers: OcxTeamMember[];
+  advisors?: OcxTeamMember[];
+  gates?: OcxTeamGates;
 }
 
 export type OcxRoutingUnknownEvidenceMode = "allow" | "penalize" | "exclude";
