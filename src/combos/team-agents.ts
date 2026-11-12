@@ -54,7 +54,10 @@ export function teamWorkerAgents(config: { combos?: Record<string, OcxComboConfi
     if (!team) continue;
     team.workers.forEach((member, index) => {
       const agent = workerAgent(comboId, member, index);
-      if (seen.has(agent.name)) return;
+      if (seen.has(agent.name)) {
+        console.warn(`[teams] Skipped worker ${agent.name} for combo ${JSON.stringify(comboId)}: name collides with another team. Rename the combo to use a distinct slug.`);
+        return;
+      }
       seen.add(agent.name);
       agents.push(agent);
     });

@@ -277,10 +277,23 @@ describe("team config load and management persistence", () => {
     const listed = await (await api(cfg, "GET")).json();
     expect(listed.combos[0].team).toEqual(teamCombo().team);
 
-    // A GUI round-trip that omits `team` (the dashboard does not edit it) keeps it.
+    // A partial update that omits `team` keeps it.
     const roundTrip = await api(cfg, "PUT", { id: "alpha", combo: { targets: [planner] } });
     expect(roundTrip.status).toBe(200);
     expect(cfg.combos?.alpha?.team).toEqual(teamCombo().team);
+  });
+
+  test("management PUT team null clears the team in memory, on disk and in the catalog", async () => {
+    const cfg = config();
+    cfg.combos = { alpha: teamCombo() };
+    saveConfig(cfg);
+    const cleared = await api(cfg, "PUT", { id: "alpha", combo: { targets: [planner], team: null } });
+    expect(cleared.status).toBe(200);
+    expect(cfg.combos?.alpha).not.toHaveProperty("team");
+    expect(JSON.parse(readFileSync(getConfigPath(), "utf8")).combos.alpha).not.toHaveProperty("team");
+    const listed = await (await api(cfg, "GET")).json();
+    expect(listed.combos[0]).not.toHaveProperty("team");
+    expect(resolveTeam(cfg, "combo/alpha")).toBeNull();
   });
 
   test("management PUT rejects an invalid team with a 400 and a field label", async () => {

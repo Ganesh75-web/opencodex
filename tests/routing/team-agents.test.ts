@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildClaudeAgentDefs } from "../../src/claude/agents-inject";
@@ -57,6 +57,20 @@ describe("team worker agents", () => {
     ]);
     expect(teamWorkerAgents(config(false))).toEqual([]);
   });
+
+  test("warns when slug collisions skip another team's workers", () => {
+    const cfg = config();
+    cfg.combos!["Team--Alpha"] = structuredClone(cfg.combos!["Team Alpha"]!);
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(teamWorkerAgents(cfg)).toHaveLength(2);
+      expect(warn).toHaveBeenCalled();
+      expect(warn.mock.calls.flat().join(" ")).toContain("ocx-team-team-alpha-worker-1");
+      expect(warn.mock.calls.flat().join(" ")).toContain("Team--Alpha");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe("planner instructions", () => {
@@ -88,6 +102,15 @@ describe("planner instructions", () => {
 });
 
 describe("Claude Code agent files", () => {
+  test("maps a team worker's ultra effort to Claude max instead of the global fallback", () => {
+    const cfg = config();
+    cfg.claudeCode = { subagentEffort: "low" };
+    cfg.combos!["Team Alpha"]!.team!.workers[0]!.effort = "ultra";
+    const defs = buildClaudeAgentDefs(cfg, {}, home.path("claude"));
+    expect(defs.find(d => d.name === "ocx-team-team-alpha-worker-1")?.effort).toBe("max");
+    expect(defs.find(d => d.name === "ocx-team-team-alpha-worker-2")?.effort).toBe("high");
+  });
+
   test("adds one ocx-prefixed agent file per team worker with the worker's effort", () => {
     const claudeDir = home.path("claude");
     mkdirSync(claudeDir, { recursive: true });

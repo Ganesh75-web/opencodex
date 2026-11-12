@@ -990,6 +990,12 @@ each provider's current generation under **Latest** with older siblings collapse
 turning the toggle off removes the team on the next save. Combos with several targets explain why the
 toggle is unavailable there.
 
+Each worker and advisor can override its effort level. Claude Code maps a worker's **Ultra**
+selection to **Max**, its highest supported level. Team IDs that normalize to the same worker
+name (for example, `a-b` and `a--b`) keep the first team's agents and emit a warning; rename the
+other team to give it distinct agent names. Team planner instructions apply to the Responses
+path and bridged Claude Messages traffic; the managed native Messages lane does not add them.
+
 ### CLI
 
 The primary commands are:

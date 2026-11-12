@@ -149,7 +149,8 @@ export function buildClaudeAgentDefs(
       name: agent.name,
       model,
       description: `Team "${agent.comboId}" worker ${agent.index + 1} on ${agent.provider}/${agent.model}. Dispatch implementation tasks from the team planner here. ${NO_MODEL_ARG}`,
-      effort: isClaudeSubagentEffort(agent.effort) ? agent.effort : config.claudeCode?.subagentEffort,
+      effort: agent.effort === "ultra" ? "max"
+        : isClaudeSubagentEffort(agent.effort) ? agent.effort : config.claudeCode?.subagentEffort,
       blockedSkills: blockedSkillsFor(model),
       team: agent.comboId,
     });
