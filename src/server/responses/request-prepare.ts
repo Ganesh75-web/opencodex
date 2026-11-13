@@ -24,7 +24,7 @@ import {
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
 import { parseSyntheticRowId } from "../fast-row";
-import { resolveComboId, comboIdFromRawBody, comboExclusionReasons, NoAvailableComboTargetsError, pickComboTarget, applyTeamPlannerInstructions, teamForComboId } from "../../combos";
+import { resolveComboId, comboIdFromRawBody, comboExclusionReasons, NoAvailableComboTargetsError, pickComboTarget, applyTeamPlannerInstructions, teamForComboId, resolveTeamWorkerRoute } from "../../combos";
 import { INTERCEPT_TARGET_UNAVAILABLE_CODE, interceptTargetUnavailableResponse, resolveChosenTarget, resolveShadowCallTarget } from "./shadow-target-availability";
 import {
   MEMORY_MODEL_TARGET_UNAVAILABLE_CODE,
@@ -321,6 +321,42 @@ export async function prepareResponsesRequest(
       effort: comboEffortRow.effort,
     };
   }
+  // Team worker ingress (ocx Teams): a generated worker role pins `team-worker/<comboId>-w<n>`,
+  // an explicit selector derived from config, because a real spawned-agent request is a separate
+  // request that carries no internal teamComboId. Resolving HERE — before comboIdFromRawBody
+  // reads `model` — rewrites the turn to exactly the configured worker (provider/model/effort)
+  // and tags `options.teamComboId`, so the advisor sidecars resolve the worker's OWN team
+  // instead of the global single advisor, and the planner section is never appended. A stale
+  // selector (combo deleted, worker removed, provider gone) is refused, never silently rerouted.
+  const teamWorkerRouteResolution = !concreteSelection && !options.compactionRoutingOverride
+    && body && typeof body === "object" && !Array.isArray(body)
+    && typeof (body as { model?: unknown }).model === "string"
+    ? resolveTeamWorkerRoute(config, (body as { model: string }).model)
+    : null;
+  if (teamWorkerRouteResolution?.ok === false) {
+    return markProxyError(formatErrorResponse(
+      400,
+      "invalid_request_error",
+      `Unknown opencodex team worker model: ${teamWorkerRouteResolution.reason}`,
+    ));
+  }
+  const teamWorkerResolved = teamWorkerRouteResolution?.ok === true ? teamWorkerRouteResolution.route : null;
+  if (teamWorkerResolved) {
+    const raw = body as Record<string, unknown>;
+    raw.model = `${teamWorkerResolved.provider}/${teamWorkerResolved.model}`;
+    if (teamWorkerResolved.effort) {
+      // Same semantics as the effort row above: the configured worker effort is the pin, so it
+      // overrides whatever effort the caller's body carried.
+      const rawReasoning = raw.reasoning;
+      raw.reasoning = {
+        ...(rawReasoning && typeof rawReasoning === "object" && !Array.isArray(rawReasoning)
+          ? rawReasoning as Record<string, unknown>
+          : {}),
+        effort: teamWorkerResolved.effort,
+      };
+    }
+    options.teamComboId = teamWorkerResolved.comboId;
+  }
   const isCompactionTrigger = body !== null && typeof body === "object" && !Array.isArray(body)
     && Array.isArray((body as { input?: unknown }).input)
     && ((body as { input: unknown[] }).input).some((item: unknown) =>
@@ -388,7 +424,8 @@ export async function prepareResponsesRequest(
   // the same reason the shadow intercept leaves it alone. Like the sites above it, this
   // must run before comboIdFromRawBody reads `model`.
   if (!concreteSelection && !options.compactionRoutingOverride && !isCompactionTrigger && !options.internalDecisionCall
-    && !shadowCallIntercepted && !shadowCallMatches && !memoryModelApplies && !threadSpawn && inboundWire === "responses") {
+    && !shadowCallIntercepted && !shadowCallMatches && !memoryModelApplies && !threadSpawn
+    && !teamWorkerResolved && inboundWire === "responses") {
     try {
       options.mainHardLockFallbackOverride = await applyMainHardLockFallbackOverride(
         body, config, undefined, mainHardLockFallbackCallerCheck(req, config, options), options.admission,

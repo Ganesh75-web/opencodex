@@ -815,3 +815,180 @@ describe("advisor responses wiring (end-to-end)", () => {
     }
   });
 });
+
+describe("team worker ingress (ocx Teams)", () => {
+  /** One recording fetch per advisor provider: { model, reasoning_effort } of every dispatch. */
+  const advisorSeen: Record<string, { model: string; effort?: string }[]> = {
+    alphaA: [], alphaB: [], beta: [], global: [],
+  };
+  const advisorReply = (bucket: keyof typeof advisorSeen, reply: string): typeof fetch =>
+    (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { model: string; reasoning_effort?: string };
+      advisorSeen[bucket].push({ model: body.model, effort: body.reasoning_effort });
+      return chatCompletion(reply);
+    }) as typeof fetch;
+
+  /**
+   * Two teams share the SAME worker model (worker/deepseek-v4) but declare different advisors,
+   * so team identity can only come from the explicit route selector, never from the model.
+   */
+  function teamIngressConfig(workerFetch: typeof fetch): OcxConfig {
+    for (const bucket of Object.values(advisorSeen)) bucket.length = 0;
+    const config = {
+      port: 10100,
+      providers: {
+        worker: {
+          adapter: "openai-chat", baseUrl: "https://worker.test/v1", apiKey: "worker-key",
+          models: ["deepseek-v4"], fetch: workerFetch,
+        },
+        expert: {
+          adapter: "openai-chat", baseUrl: "https://expert.test/v1", apiKey: "expert-key",
+          models: ["gpt-6-astra"], fetch: advisorReply("global", "global single-advisor advice"),
+        },
+        experta: {
+          adapter: "openai-chat", baseUrl: "https://experta.test/v1", apiKey: "ea",
+          models: ["gpt-6-astra-a"], fetch: advisorReply("alphaA", "alpha advice one"),
+        },
+        expertb: {
+          adapter: "openai-chat", baseUrl: "https://expertb.test/v1", apiKey: "eb",
+          models: ["gpt-6-astra-b"], fetch: advisorReply("alphaB", "alpha advice two"),
+        },
+        expertc: {
+          adapter: "openai-chat", baseUrl: "https://expertc.test/v1", apiKey: "ec",
+          models: ["gpt-6-astra-c"], fetch: advisorReply("beta", "beta advice"),
+        },
+      },
+      advisor: { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual", effort: "max" },
+      combos: {
+        "Team Alpha": {
+          targets: [{ provider: "worker", model: "deepseek-v4" }],
+          team: {
+            workers: [{ provider: "worker", model: "deepseek-v4", effort: "high" }],
+            advisors: [
+              { provider: "experta", model: "gpt-6-astra-a", effort: "low" },
+              { provider: "expertb", model: "gpt-6-astra-b", effort: "high" },
+            ],
+            gates: { mode: "both", maxAdvisorCalls: 1 },
+          },
+        },
+        "Team Beta": {
+          targets: [{ provider: "worker", model: "deepseek-v4" }],
+          team: {
+            workers: [{ provider: "worker", model: "deepseek-v4" }],
+            advisors: [{ provider: "expertc", model: "gpt-6-astra-c", effort: "low" }],
+            gates: { mode: "both", maxAdvisorCalls: 3 },
+          },
+        },
+      },
+    } as OcxConfig;
+    activateAdvisor(config);
+    return config;
+  }
+
+  function teamWorkerRequest(model: string, input: unknown, threadId?: string) {
+    return new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        authorization: `Bearer ${fakeChatGptJwt({ chatgpt_account_id: "acct-advisor" })}`,
+        "chatgpt-account-id": "acct-advisor",
+        ...(threadId ? { "thread-id": threadId } : {}),
+      },
+      body: JSON.stringify({ model, input, stream: true }),
+    });
+  }
+
+  test("a generated worker route resolves its own team's advisors, efforts and cap", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const workerFetch = workerProviderFetch([
+      advisorCallFramesFor("Where do I start?"),
+      advisorCallFramesFor("Second question, over the cap"),
+      plainFrames("Done with alpha advice."),
+    ], workerBodies);
+    const config = teamIngressConfig(workerFetch);
+    loopbackInterceptor(config, { chatRequests });
+
+    const response = await handleResponses(
+      teamWorkerRequest("team-worker/Team Alpha-w1", "Fix the failing auth tests", "team-alpha-worker-thread"),
+      config, logCtx,
+    );
+    expect(response.status).toBe(200);
+    const frames = await collectSse(response.body!);
+
+    // The spawned worker dispatched to exactly its configured concrete model and effort...
+    expect(workerBodies).toHaveLength(3);
+    const firstDispatch = JSON.parse(workerBodies[0]!) as { model: string; reasoning_effort?: string };
+    expect(firstDispatch.model).toContain("deepseek-v4");
+    expect(firstDispatch.reasoning_effort).toBe("high");
+    // ...and never received the team planner instructions.
+    for (const body of workerBodies) expect(body).not.toContain("ocx-team-planner");
+
+    // Consult one reached BOTH alpha advisors with their per-member efforts; the global
+    // advisor and the other team stayed out entirely.
+    expect(advisorSeen.alphaA.map(seen => [seen.model, seen.effort])).toEqual([["gpt-6-astra-a", "low"]]);
+    expect(advisorSeen.alphaB.map(seen => [seen.model, seen.effort])).toEqual([["gpt-6-astra-b", "high"]]);
+    expect(advisorSeen.global).toHaveLength(0);
+    expect(advisorSeen.beta).toHaveLength(0);
+
+    // The second consult hit the team cap (maxAdvisorCalls 1): no further advisor traffic.
+    expect(advisorSeen.alphaA).toHaveLength(1);
+    expect(advisorSeen.alphaB).toHaveLength(1);
+    expect(chatRequests).toHaveLength(2);
+
+    // The client stream stays clean of the advisor machinery and the internal selectors.
+    const clientFrames = JSON.stringify(frames);
+    expect(clientFrames).toContain("Done with alpha advice.");
+    for (const marker of ["opencodex_advisor", "team-worker/", "ocx-team-planner"]) {
+      expect(clientFrames).not.toContain(marker);
+    }
+  });
+
+  test("two teams sharing one worker model stay separate; a direct model keeps the global advisor", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const workerFetch = workerProviderFetch([
+      advisorCallFramesFor("Beta question"),
+      plainFrames("Done with beta advice."),
+      advisorCallFramesFor("Direct question"),
+      plainFrames("Done with global advice."),
+    ], workerBodies);
+    const config = teamIngressConfig(workerFetch);
+    loopbackInterceptor(config, { chatRequests });
+
+    const beta = await handleResponses(
+      teamWorkerRequest("team-worker/Team Beta-w1", "Fix the failing auth tests", "team-beta-worker-thread"),
+      config, logCtx,
+    );
+    expect(beta.status).toBe(200);
+    await collectSse(beta.body!);
+    expect(advisorSeen.beta.map(seen => [seen.model, seen.effort])).toEqual([["gpt-6-astra-c", "low"]]);
+    expect(advisorSeen.alphaA).toHaveLength(0);
+    expect(advisorSeen.global).toHaveLength(0);
+
+    // The same model reached directly is an ordinary turn: the global single advisor answers.
+    const direct = await handleResponses(workerRequest("Direct task", "direct-model-thread"), config, logCtx);
+    expect(direct.status).toBe(200);
+    await collectSse(direct.body!);
+    expect(advisorSeen.global.map(seen => seen.model)).toEqual(["gpt-6-astra"]);
+    expect(advisorSeen.beta).toHaveLength(1);
+    expect(advisorSeen.alphaA).toHaveLength(0);
+    expect(advisorSeen.alphaB).toHaveLength(0);
+  });
+
+  test("invalid worker selectors are rejected with a clear 400", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const config = teamIngressConfig(workerProviderFetch([plainFrames("never reached")], workerBodies));
+    for (const model of ["team-worker/ghost-w1", "team-worker/Team Alpha-w9", "team-worker/plain-w1"]) {
+      const response = await handleResponses(teamWorkerRequest(model, "Task", `invalid-${model}`), config, logCtx);
+      expect(response.status).toBe(400);
+      const body = await response.text();
+      expect(body).toContain("team worker");
+    }
+    expect(workerBodies).toHaveLength(0);
+    expect(advisorSeen.global).toHaveLength(0);
+  });
+});

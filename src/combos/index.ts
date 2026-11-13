@@ -109,8 +109,15 @@ export {
 export {
   applyTeamPlannerInstructions,
   TEAM_AGENT_PREFIX,
+  TEAM_WORKER_ROUTE_PREFIX,
   teamPlannerInstructions,
   teamWorkerAgentName,
   teamWorkerAgents,
+  teamWorkerRouteModelId,
+  parseTeamWorkerRouteModelId,
+  resolveTeamWorkerRoute,
+  type ResolvedTeamWorkerRoute,
+  type TeamWorkerRouteResolution,
+  type TeamWorkerRouteSelector,
   type TeamWorkerAgent,
 } from "./team-agents";

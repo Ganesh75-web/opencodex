@@ -7,6 +7,9 @@ import {
   teamForComboId,
   teamWorkerAgentName,
   teamWorkerAgents,
+  parseTeamWorkerRouteModelId,
+  resolveTeamWorkerRoute,
+  teamWorkerRouteModelId,
 } from "../../src/combos";
 import { markSiblingStart, resetSiblingStartForTests } from "../../src/codex/sibling-start";
 import { syncCodexTeamRoles, syncCodexTeamRolesBestEffort, TEAM_ROLE_MARKER } from "../../src/codex/team-roles";
@@ -73,6 +76,42 @@ describe("team worker agents", () => {
   });
 });
 
+describe("team worker route selectors", () => {
+  test("round-trips, parses greedily and rejects non-routes", () => {
+    expect(teamWorkerRouteModelId("Team Alpha", 0)).toBe("team-worker/Team Alpha-w1");
+    expect(parseTeamWorkerRouteModelId("team-worker/Team Alpha-w1")).toEqual({ comboId: "Team Alpha", workerIndex: 0 });
+    // Greedy: a combo id that itself ends in -w<digits> still round-trips.
+    expect(parseTeamWorkerRouteModelId("team-worker/deep-w2-w3")).toEqual({ comboId: "deep-w2", workerIndex: 2 });
+    expect(parseTeamWorkerRouteModelId("zai/glm-5.3")).toBeNull();
+    expect(parseTeamWorkerRouteModelId("combo/Team Alpha")).toBeNull();
+    expect(parseTeamWorkerRouteModelId("team-worker/Team Alpha")).toBeNull();
+    expect(parseTeamWorkerRouteModelId("team-worker/Team Alpha-w0")).toBeNull();
+    expect(parseTeamWorkerRouteModelId("team-worker/Team Alpha-what")).toBeNull();
+  });
+
+  test("resolves a configured worker exactly and rejects missing teams, indexes and providers", () => {
+    const cfg = config();
+    expect(resolveTeamWorkerRoute(cfg, "team-worker/Team Alpha-w2")).toEqual({
+      ok: true,
+      route: { comboId: "Team Alpha", workerIndex: 1, provider: "openai", model: "gpt-6-sol", effort: "high" },
+    });
+    const ghost = resolveTeamWorkerRoute(cfg, "team-worker/ghost-w1");
+    expect(ghost?.ok).toBe(false);
+    if (ghost?.ok === false) expect(ghost.reason).toContain("ghost");
+    const range = resolveTeamWorkerRoute(cfg, "team-worker/Team Alpha-w9");
+    expect(range?.ok).toBe(false);
+    if (range?.ok === false) expect(range.reason).toContain("worker 9");
+    const deleted = structuredClone(cfg);
+    delete deleted.providers.openai;
+    const provider = resolveTeamWorkerRoute(deleted, "team-worker/Team Alpha-w2");
+    expect(provider?.ok).toBe(false);
+    if (provider?.ok === false) expect(provider.reason).toContain("openai");
+    // A plain combo is not a team, and anything else is not a worker selector at all.
+    expect(resolveTeamWorkerRoute(cfg, "team-worker/plain-w1")?.ok).toBe(false);
+    expect(resolveTeamWorkerRoute(cfg, "zai/glm-5.3")).toBeNull();
+  });
+});
+
 describe("planner instructions", () => {
   test("appends the worker list once and keeps the caller's instructions first", () => {
     const team = teamForComboId(config(), "Team Alpha");
@@ -117,9 +156,9 @@ describe("Claude Code agent files", () => {
     const defs = buildClaudeAgentDefs(config(), {}, claudeDir);
     const team = defs.filter(d => d.team === "Team Alpha");
     expect(team.map(d => d.file)).toEqual(["ocx-team-team-alpha-worker-1.md", "ocx-team-team-alpha-worker-2.md"]);
-    expect(team[0]!.model).toContain("glm-5.3");
+    expect(team[0]!.model).toBe("team-worker/Team Alpha-w1");
     expect(team[0]!.effort).toBe("medium");
-    expect(team[1]!.model).toContain("gpt-6-sol");
+    expect(team[1]!.model).toBe("team-worker/Team Alpha-w2");
     expect(team[1]!.effort).toBe("high");
     expect(buildClaudeAgentDefs(config(false), {}, claudeDir).some(d => d.team !== undefined)).toBe(false);
   });
@@ -139,7 +178,7 @@ describe("Codex agent roles", () => {
     const role = readFileSync(join(agents, "ocx-team-team-alpha-worker-1.toml"), "utf8");
     expect(role.startsWith(TEAM_ROLE_MARKER + "\n")).toBe(true);
     expect(role).toContain('name = "ocx-team-team-alpha-worker-1"');
-    expect(role).toContain('model = "zai/glm-5.3"');
+    expect(role).toContain('model = "team-worker/Team Alpha-w1"');
     expect(role).toContain('model_reasoning_effort = "medium"');
     expect(readFileSync(join(agents, "ocx-team-team-alpha-worker-2.toml"), "utf8")).toBe('name = "mine"\n');
     expect(readFileSync(join(agents, "fixer.toml"), "utf8")).toBe('name = "fixer"\n');

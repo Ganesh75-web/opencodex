@@ -7,7 +7,7 @@
  * whose model is the team combo gets a planner section appended to its instructions that names
  * those agents, so the planner model can split work onto them.
  */
-import type { OcxComboConfig, OcxTeamMember } from "../types";
+import type { OcxComboConfig, OcxProviderConfig, OcxTeamMember } from "../types";
 import { teamForComboId, type ResolvedTeam } from "./team";
 
 /** Every generated team agent name starts with this, in both clients. */
@@ -32,6 +32,97 @@ function slug(value: string): string {
 /** Agent name for worker `index` (zero-based) of a team combo. */
 export function teamWorkerAgentName(comboId: string, index: number): string {
   return `${TEAM_AGENT_PREFIX}${slug(comboId)}-worker-${index + 1}`;
+}
+
+/** Prefix of the ingress worker-route selector written into every generated worker role. */
+export const TEAM_WORKER_ROUTE_PREFIX = "team-worker/";
+
+/**
+ * The ingress selector of worker `index` (zero-based) of team combo `comboId`:
+ * `team-worker/<comboId>-w<index+1>`. Generated Codex roles and Claude Code agent defs pin
+ * exactly this id as their model, because a real spawned-agent request is a SEPARATE request
+ * that carries no internal teamComboId — the selector IS the worker's team identity, and
+ * ingress (src/server/responses/request-prepare.ts) resolves it back to the configured
+ * provider/model/effort plus the team id. It contains exactly one slash and no `--`, so it
+ * can never collide with a concrete provider/model or a fast/effort-row synthetic id.
+ */
+export function teamWorkerRouteModelId(comboId: string, index: number): string {
+  return `${TEAM_WORKER_ROUTE_PREFIX}${comboId}-w${index + 1}`;
+}
+
+/** A parsed worker-route selector; `workerIndex` is zero-based. */
+export interface TeamWorkerRouteSelector {
+  comboId: string;
+  workerIndex: number;
+}
+
+/**
+ * Parse a worker-route selector. The combo id is matched GREEDILY, so a combo id that itself
+ * ends in `-w<digits>` still round-trips. Any other model id returns null.
+ */
+export function parseTeamWorkerRouteModelId(modelId: string): TeamWorkerRouteSelector | null {
+  if (!modelId.startsWith(TEAM_WORKER_ROUTE_PREFIX)) return null;
+  const match = /^(.+)-w([0-9]+)$/.exec(modelId.slice(TEAM_WORKER_ROUTE_PREFIX.length));
+  if (!match) return null;
+  const oneBased = Number(match[2]);
+  if (!Number.isSafeInteger(oneBased) || oneBased < 1 || oneBased > 1_000_000) return null;
+  return { comboId: match[1]!, workerIndex: oneBased - 1 };
+}
+
+/** A resolved worker route: exactly one configured worker plus the team it belongs to. */
+export interface ResolvedTeamWorkerRoute {
+  comboId: string;
+  workerIndex: number;
+  provider: string;
+  model: string;
+  effort?: string;
+}
+
+/** Outcome of resolving a model id as a team worker route; null means "not a worker selector". */
+export type TeamWorkerRouteResolution =
+  | { ok: true; route: ResolvedTeamWorkerRoute }
+  | { ok: false; reason: string };
+
+/**
+ * Resolve a worker-route selector against the config. Returns null when `modelId` is not a
+ * worker-route selector at all (every ordinary model keeps its current path), `{ ok: true }`
+ * for exactly one configured worker, and `{ ok: false }` with a client-facing reason when the
+ * selector names a missing or non-team combo, a worker index the team no longer has, or a
+ * member whose provider is no longer configured — so ingress rejects stale selectors instead
+ * of routing a spawned worker somewhere unintended. Read-only: never mutates saved config.
+ */
+export function resolveTeamWorkerRoute(
+  config: { combos?: Record<string, OcxComboConfig>; providers?: Record<string, OcxProviderConfig> },
+  modelId: string,
+): TeamWorkerRouteResolution | null {
+  const selector = parseTeamWorkerRouteModelId(modelId);
+  if (!selector) return null;
+  const team = teamForComboId(config, selector.comboId);
+  if (!team) {
+    return { ok: false, reason: `no team combo "${selector.comboId}" is configured` };
+  }
+  const member = team.workers[selector.workerIndex];
+  if (!member) {
+    return { ok: false, reason: `team "${selector.comboId}" has no worker ${selector.workerIndex + 1}` };
+  }
+  const provider = member.provider.trim();
+  const model = member.model.trim();
+  if (!provider || !model || !Object.hasOwn(config.providers ?? {}, provider)) {
+    return {
+      ok: false,
+      reason: `worker ${selector.workerIndex + 1} of team "${selector.comboId}" names provider "${provider}", which is not configured`,
+    };
+  }
+  return {
+    ok: true,
+    route: {
+      comboId: selector.comboId,
+      workerIndex: selector.workerIndex,
+      provider,
+      model,
+      ...(member.effort ? { effort: member.effort } : {}),
+    },
+  };
 }
 
 function workerAgent(comboId: string, member: OcxTeamMember, index: number): TeamWorkerAgent {

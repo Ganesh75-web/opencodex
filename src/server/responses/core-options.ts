@@ -238,7 +238,12 @@ export interface HandleResponsesOptions {
   callerDirectAuth?: CallerDirectAuth | null;
   /** Internal recursion guard; callers outside this module must not set it. */
   comboAttempt?: boolean;
-  /** The team combo id when this child was dispatched from a combo carrying a team block. */
+  /**
+   * The team combo id when this child was dispatched from a combo carrying a team block, or
+   * when ingress resolved a team-worker/ route selector (a spawned team worker is a separate
+   * request with no other team identity). Threaded through AdvisorPlanInput so the advisor
+   * sidecars resolve the worker's own team instead of the global single advisor.
+   */
   teamComboId?: string;
   /**
    * Set by the combo loop for each child. A child logs into its own context, which the combo

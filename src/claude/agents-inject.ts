@@ -23,7 +23,7 @@ import { DEFAULT_SUBAGENT_MODELS } from "../config";
 import { effectiveBlockedSkillNames, resolveInboundModel } from "./inbound";
 import { AnthropicRequestError } from "./inbound-records";
 import { siblingOfLivePort } from "../codex/sibling-start";
-import { teamWorkerAgents } from "../combos/team-agents";
+import { teamWorkerAgents, teamWorkerRouteModelId } from "../combos/team-agents";
 import { isClaudeSubagentEffort } from "../config/load-degrade";
 
 export interface ClaudeAgentDef {
@@ -35,6 +35,8 @@ export interface ClaudeAgentDef {
   blockedSkills: readonly string[];
   /** Set for a team worker: the team combo id it belongs to (ocx Teams). */
   team?: string;
+  /** The concrete `provider/model` shown in identity prose when `model` is an internal route selector. */
+  underlyingModel?: string;
 }
 
 const OWNED_PREFIX = "ocx-";
@@ -136,14 +138,13 @@ export function buildClaudeAgentDefs(
   for (const agent of teamWorkerAgents(config)) {
     const file = `${agent.name}.md`;
     if (takenFiles.has(file)) continue;
-    let alias: string;
-    try {
-      alias = entryParts(`${agent.provider}/${agent.model}`, config).alias;
-    } catch {
-      continue; // a worker whose model no longer decodes is skipped, never fatal to the roster
-    }
     takenFiles.add(file);
-    const model = withSubagentContextMarker(alias, windows, accountsAt200k(config));
+    // The def pins the ingress worker-route selector, never the concrete provider/model: a
+    // dispatched team worker is a separate request with no teamComboId, so the selector is its
+    // team identity (resolved at ingress in request-prepare.ts). entryParts would reject a
+    // provider missing from the roster's alias table and the [1m] context marker would corrupt
+    // the selector; the concrete model rides the description and identity prose instead.
+    const model = teamWorkerRouteModelId(agent.comboId, agent.index);
     defs.push({
       file,
       name: agent.name,
@@ -153,6 +154,7 @@ export function buildClaudeAgentDefs(
         : isClaudeSubagentEffort(agent.effort) ? agent.effort : config.claudeCode?.subagentEffort,
       blockedSkills: blockedSkillsFor(model),
       team: agent.comboId,
+      underlyingModel: `${agent.provider}/${agent.model}`,
     });
   }
 
@@ -183,6 +185,7 @@ function skillNameLiteral(name: string): string {
 }
 
 function renderAgentDef(def: ClaudeAgentDef): string {
+  const identity = def.underlyingModel ?? def.model;
   const blockedSkillGuard = def.blockedSkills.length === 0 ? [] : [
     "",
     `Do not invoke blocked Claude Code skills: ${def.blockedSkills.map(skillNameLiteral).join(", ")}.`,
@@ -205,8 +208,8 @@ function renderAgentDef(def: ClaudeAgentDef): string {
     `<!-- ocx-route: ${def.model} -->`,
     ...(def.effort ? [`<!-- ocx-effort: ${def.effort} -->`] : []),
     "",
-    `You are a delegated worker running on \`${def.model}\` through the local opencodex proxy.`,
-    `IDENTITY: your ACTUAL underlying model is \`${def.model}\` — the opencodex proxy routes this`,
+    `You are a delegated worker running on \`${identity}\` through the local opencodex proxy.`,
+    `IDENTITY: your ACTUAL underlying model is \`${identity}\` — the opencodex proxy routes this`,
     "session there regardless of what model name the Claude Code harness displays or claims.",
     "If asked which model you are, answer with the id above; do not guess a Claude model name.",
     ...blockedSkillGuard,

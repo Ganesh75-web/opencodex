@@ -8,7 +8,7 @@
  */
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { TEAM_AGENT_PREFIX, teamWorkerAgents, type TeamWorkerAgent } from "../combos/team-agents";
+import { TEAM_AGENT_PREFIX, teamWorkerAgents, teamWorkerRouteModelId, type TeamWorkerAgent } from "../combos/team-agents";
 import { atomicWriteFileNoFollowUnclaimed } from "../config/atomic-write";
 import { assertNotRealCodexHomeUnderTest } from "../lib/test-home-guard";
 import { isDeclaredReasoningEffort } from "../reasoning-effort";
@@ -38,13 +38,18 @@ function safeValue(value: string): boolean {
 export function renderTeamRole(agent: TeamWorkerAgent): string | null {
   if (!safeValue(agent.provider) || !safeValue(agent.model)) return null;
   const model = agent.provider + "/" + agent.model;
+  // The role pins the ingress worker-route selector, never the concrete provider/model: a real
+  // spawn_agent request is separate from the planner turn and carries no teamComboId, so the
+  // selector IS the worker's identity (resolved at ingress; the concrete model stays in the
+  // description so a human reading the file still sees what the worker runs on).
+  const routeModel = teamWorkerRouteModelId(agent.comboId, agent.index);
   const description = "Worker " + (agent.index + 1) + " of opencodex team \"" + agent.comboId + "\" (" + model
     + "). The team planner dispatches tasks to it.";
   return [
     TEAM_ROLE_MARKER,
     "name = " + encodeBasicString(agent.name),
     "description = " + encodeBasicString(description),
-    "model = " + encodeBasicString(model),
+    "model = " + encodeBasicString(routeModel),
     ...(agent.effort && isDeclaredReasoningEffort(agent.effort)
       ? ["model_reasoning_effort = " + encodeBasicString(agent.effort)]
       : []),

@@ -57,3 +57,16 @@ This structural mechanism does not alter supplier bodies, reasoning effort, retr
 settlement or provider-opaque replay scope.
 
 The route-independent Claude bridge pool key agrees with final Codex selection; see [Claude affinity](../data-planes/inbound-compat.md#claude-affinity-at-final-go-dispatch).
+
+## Team worker ingress
+
+`src/server/responses/request-prepare.ts` also rewrites a team worker's model selector before
+`comboIdFromRawBody` reads it. Generated team roles pin `team-worker/<comboId>-w<n>` (see
+`src/combos/team-agents.ts`) because a real spawned-agent request is a separate request with no
+internal team identity. Ingress resolves the selector through `resolveTeamWorkerRoute`: the body
+is rewritten to the worker's exact configured provider/model (its effort forced when configured,
+same semantics as the effort-row rewrite), `options.teamComboId` is set so the advisor sidecars
+resolve the worker's own team, the planner section is never appended, and the main hard-lock
+fallback leaves the config-pinned destination alone. A stale selector - combo deleted, worker
+index gone, or provider removed - is refused with a 400 instead of being rerouted. Selectors are
+never inferred from a shared worker model: two teams may run the same model and stay separate.

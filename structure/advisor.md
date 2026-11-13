@@ -362,7 +362,9 @@ Activity and worker results distinguish a request consultation `limit` from a du
 ## Team advisor gates
 
 A request dispatched from a team combo (`teamComboId` on `HandleResponsesOptions`, set by the
-combo child and threaded through `AdvisorPlanInput`) consults every advisor member of the team
+combo child, or set by ingress when the model is a `team-worker/<comboId>-w<n>` route selector
+pinned by a generated worker role, and threaded through `AdvisorPlanInput`) consults every
+advisor member of the team
 instead of the single configured advisor. `src/advisor/team.ts` holds the pure resolution:
 `resolveTeamAdvisorPlan` returns the advisor list with gate mode and cap, or null for a non-team
 request, which keeps the single-advisor path byte-identical. Each reply is labelled with its
