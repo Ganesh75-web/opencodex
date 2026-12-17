@@ -164,6 +164,20 @@ async function effort(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   printData(result, wantsJson, ["Agent effort caps updated."]);
 }
 
+/**
+ * A comma list of model ids. No model id contains whitespace, but PowerShell turns an unquoted
+ * `a,b` into an array and passes ocx the single argument "a b", which would otherwise be saved
+ * as one model id that cannot resolve.
+ */
+function modelList(raw: string): string[] {
+  const models = csv(raw) ?? [];
+  const joined = models.find(model => /\s/.test(model));
+  if (joined !== undefined) {
+    throw new CliUsageError(`model ids cannot contain spaces: ${JSON.stringify(joined)}. In PowerShell, quote the comma list: 'a,b'`, USAGE);
+  }
+  return models;
+}
+
 async function subagents(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   const args = [...argv];
   const action = (args.shift() ?? "status").toLowerCase();
@@ -188,7 +202,7 @@ async function subagents(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   else if (action === "set") {
     const raw = args.shift();
     if (!raw) throw new CliUsageError("comma-separated subagent models are required", USAGE);
-    models = csv(raw) ?? [];
+    models = modelList(raw);
   } else throw new CliUsageError(`unknown subagents action ${action}`, USAGE);
   rejectArgs(args, USAGE);
   if (models.length > 5) throw new CliUsageError("at most 5 subagent models are allowed", USAGE);
@@ -210,7 +224,7 @@ async function fallback(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   if (action === "clear") body.models = [];
   else if (action === "set") {
     const raw = args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
-    if (raw) body.models = csv(raw) ?? [];
+    if (raw) body.models = modelList(raw);
   } else throw new CliUsageError(`unknown fallback action ${action}`, USAGE);
   const pollMs = takeIntegerOption(args, "--poll-ms", { min: 5_000 });
   if (pollMs !== undefined) {

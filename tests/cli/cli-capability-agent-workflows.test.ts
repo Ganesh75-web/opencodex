@@ -77,6 +77,14 @@ describe("declared agent and routing workflows", () => {
     expect(requests).toEqual([{ method: "PUT", path, body }]);
   });
 
+  // PowerShell turns an unquoted `a,b` into an array and hands ocx one "a b" argument.
+  test.each([["subagents", "set"], ["fallback", "set"]])("agent %s %s rejects a space-joined model list before any write", async (...action) => {
+    const { requests, deps } = runtime();
+    expect(await handleAgentCommand([...action, "gpt-6.3-astra zai/glm-5.3,gpt-6-luna", "--json"], deps)).toBe(2);
+    expect(requests).toEqual([]);
+    expect(String(errors.mock.calls[0][0])).toContain("quote the comma list");
+  });
+
   test("web sidecar candidates normalize the actual selected model before PUT", async () => {
     const { requests, deps } = runtime(() => ({ webSearchModels: [{ value: "slot/demo", model: "demo", backend: "anthropic" }] }));
     expect(leaf("agent sidecar web").flags.find(f => f.name === "--list")?.value).toBe("boolean");
