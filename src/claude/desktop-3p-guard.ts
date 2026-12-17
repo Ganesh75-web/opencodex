@@ -9,9 +9,9 @@
 import type { Desktop3pModelEntry } from "./desktop-3p";
 
 const NAME_PATTERN = /^claude-[a-z0-9-]+$/;
-const MAX_LABEL_CHARS = 80;
+export const MAX_LABEL_CHARS = 80;
 /** Bracket capability markers must already have been normalized away by displayModelId. */
-const FORBIDDEN_LABEL_CHARS = /[[\]]/;
+export const FORBIDDEN_LABEL_CHARS = /[[\]]/;
 
 export function assertDesktop3pModelsValid(models: readonly Desktop3pModelEntry[]): void {
   const seen = new Set<string>();

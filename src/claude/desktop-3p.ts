@@ -26,7 +26,9 @@ import {
 } from "./desktop-profile";
 import { nativeOpenAiContextWindow, type NativeContextLimitsInput } from "../codex/catalog";
 import { localAdmissionToken, localInferenceDestination } from "../lib/local-destinations";
-import { assertDesktop3pModelsValid } from "./desktop-3p-guard";
+import { assertDesktop3pModelsValid, FORBIDDEN_LABEL_CHARS, MAX_LABEL_CHARS } from "./desktop-3p-guard";
+import { configuredModelDisplayName } from "../codex/catalog/model-hints";
+import type { OcxConfig } from "../types";
 import { filterDesktopModelsByVisibility, readDesktopModelVisibility, type DesktopModelVisibility } from "./desktop-model-visibility";
 import { claudeSurfaceSupportsOneMillion, ONE_MILLION } from "./long-context";
 
@@ -152,18 +154,58 @@ export function legacyDesktop3pAlias(provider: string, modelId: string): string 
 }
 
 export function displayModelId(modelId: string): string {
-  return modelId
+  const parts = modelId
     // Capability markers like [1m] are not name text: strip the brackets so the label
     // reads "K3 1M", never "K3[1m]".
     .replace(/\[([^\]]+)\]/g, "-$1")
     .split(/[-_]+/)
-    .filter(Boolean)
-    .map(part => {
-      const lower = part.toLowerCase();
-      if (lower === "gpt" || lower === "glm" || lower === "ai" || lower === "1m") return lower.toUpperCase();
-      return part.charAt(0).toUpperCase() + part.slice(1);
-    })
-    .join(" ");
+    .filter(Boolean);
+  const words: string[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]!;
+    const next = parts[index + 1];
+    // Hyphenated versions are one number: `claude-sonnet-5-5` reads "Sonnet 5.5", not "5 5".
+    // Only short digit runs join, so a dated snapshot suffix stays a separate word.
+    if (/^\d{1,2}$/.test(part) && next !== undefined && /^\d{1,2}$/.test(next)) {
+      words.push(`${part}.${next}`);
+      index += 1;
+      continue;
+    }
+    const lower = part.toLowerCase();
+    if (lower === "gpt" || lower === "glm" || lower === "ai" || lower === "1m") words.push(lower.toUpperCase());
+    else words.push(part.charAt(0).toUpperCase() + part.slice(1));
+  }
+  return words.join(" ");
+}
+
+/** Config fields that name a routed model for people. */
+export type Desktop3pLabelSource = Partial<Pick<OcxConfig, "providers" | "combos" | "customModels">>;
+
+/**
+ * Operator label for a routed Desktop row: the provider's `modelDisplayNames` entry, a combo's
+ * `displayName`, or a custom model's `displayName` — the names the operator already gave these
+ * models for Codex. Undefined keeps the generated `<Model> (<provider>)` label. Native rows never
+ * consult it (same rule as `configuredRoutedDisplayName`). A name the write guard would reject
+ * (brackets, over-long) also falls back, so a display name can never block a Desktop apply.
+ */
+export function configuredDesktop3pLabel(source: Desktop3pLabelSource): (provider: string, modelId: string) => string | undefined {
+  return (provider, modelId) => {
+    const providerConfig = source.providers?.[provider];
+    const raw = provider === "combo"
+      ? source.combos?.[modelId]?.displayName
+      : (providerConfig ? configuredModelDisplayName(providerConfig, modelId) : undefined)
+        ?? source.customModels?.find(model => model.provider === provider && model.modelId === modelId)?.displayName;
+    const label = typeof raw === "string" ? raw.trim() : "";
+    return label && label.length <= MAX_LABEL_CHARS && !FORBIDDEN_LABEL_CHARS.test(label) ? label : undefined;
+  };
+}
+
+function desktop3pLabel(
+  provider: string,
+  modelId: string,
+  routedLabel?: (provider: string, modelId: string) => string | undefined,
+): string {
+  return (provider !== "native" ? routedLabel?.(provider, modelId) : undefined) ?? `${displayModelId(modelId)} (${provider})`;
 }
 
 function collectDesktop3pModels(
@@ -171,6 +213,7 @@ function collectDesktop3pModels(
   routedModels: Array<Desktop3pRoutedModel>,
   profile?: OcxClaudeDesktopProfile,
   nativeContextCap?: NativeContextLimitsInput,
+  routedLabel?: (provider: string, modelId: string) => string | undefined,
 ): { models: Desktop3pModelEntry[]; routes: string[]; registry: Map<string, string>; realAnthropicIds: Set<string> } {
   const registry = new Map<string, string>();
   const models: Desktop3pModelEntry[] = [];
@@ -193,7 +236,7 @@ function collectDesktop3pModels(
   if (profile) {
     const profileModels = candidates.map(({ provider, id, contextWindow }) => ({
       route: `${provider}/${id}`,
-      label: `${displayModelId(id)} (${provider})`,
+      label: desktop3pLabel(provider, id, routedLabel),
       ...(typeof contextWindow === "number" ? { contextWindow } : {}),
     } satisfies DesktopProfileModel));
     const reconciled = reconcileDesktopProfile(profile, profileModels);
@@ -270,7 +313,7 @@ function collectDesktop3pModels(
       if (emittedNames.has(alias)) continue;
       models.push({
         name: alias,
-        labelOverride: `${displayModelId(id)} (${provider})`,
+        labelOverride: desktop3pLabel(provider, id, routedLabel),
         anthropicFamilyTier: "opus",
         ...supports1m,
         ...(supports1m.supports1m ? { prefer1m: true as const } : {}),
@@ -300,7 +343,7 @@ function collectDesktop3pModels(
     }
     models.push({
       name: alias,
-      labelOverride: `${displayModelId(id)} (${provider})`,
+      labelOverride: desktop3pLabel(provider, id, routedLabel),
       anthropicFamilyTier: "opus",
       ...supports1m,
       ...(supports1m.supports1m ? { prefer1m: true as const } : {}),
@@ -339,6 +382,8 @@ export interface Desktop3pModelOptions {
    * route so a running session holding a just-hidden alias still routes.
    */
   visibility?: DesktopModelVisibility;
+  /** Operator label for a routed row (`configuredDesktop3pLabel`); undefined keeps the generated label. */
+  routedLabel?: (provider: string, modelId: string) => string | undefined;
 }
 
 export function generateDesktop3pModels(
@@ -348,7 +393,9 @@ export function generateDesktop3pModels(
   nativeContextCap?: NativeContextLimitsInput,
   options: Desktop3pModelOptions = {},
 ): Desktop3pModelEntry[] {
-  const { models: all, routes, registry, realAnthropicIds } = collectDesktop3pModels(nativeSlugs, routedModels, profile, nativeContextCap);
+  const { models: all, routes, registry, realAnthropicIds } = collectDesktop3pModels(
+    nativeSlugs, routedModels, profile, nativeContextCap, options.routedLabel,
+  );
   desktop3pRegistry = registry;
   desktop3pRealAnthropicIds = realAnthropicIds;
   let models = filterDesktopModelsByVisibility(all, routes, options.visibility);
@@ -364,9 +411,14 @@ export function generateDesktop3pModels(
 /** The Desktop model options a config asks for (one place, so writer and export agree). */
 export function desktop3pModelOptions(
   claudeCode: { contextAccounting?: string; desktopModelVisibility?: unknown } | undefined,
+  labelSource?: Desktop3pLabelSource,
 ): Desktop3pModelOptions {
   const visibility = readDesktopModelVisibility(claudeCode);
-  return { preferOneMillion: claudeCode?.contextAccounting !== "200k", ...(visibility ? { visibility } : {}) };
+  return {
+    preferOneMillion: claudeCode?.contextAccounting !== "200k",
+    ...(visibility ? { visibility } : {}),
+    ...(labelSource ? { routedLabel: configuredDesktop3pLabel(labelSource) } : {}),
+  };
 }
 
 /** Resolve an alias using the most recently generated Desktop model registry. */
@@ -783,7 +835,7 @@ export function writeDesktop3pConfig(
       }
       return writeDesktop3pConfigWithGenerator(() => (
         generateDesktop3pConfig(destination.origin, nativeSlugs, routedModels, gatewayKey, mode, profile, nativeContextCap,
-          desktop3pModelOptions(latest.config.claudeCode))
+          desktop3pModelOptions(latest.config.claudeCode, latest.config))
       ), requiredId && refreshOnly ? { requiredId, expectedFingerprint: refreshOnly.appliedFingerprint, admit: refreshOnly.admit } : undefined);
     }), lifecycleLockDeps);
   } catch { return { written: false, path: resolveDesktop3pConfigLibraryPath(), reason: "desktop_lifecycle_busy_or_unsafe" }; }
