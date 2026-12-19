@@ -55,5 +55,39 @@ while a newer draft has unsaved edits.
 A malformed hand-edited selection fails config validation at
 `claudeCode.desktopModelVisibility`. Salvage drops that one field, so the rest of the config loads.
 
+## Line following
+
+An `include` selection keeps up with new model releases through `claudeCode.desktopLineFollow`
+(`src/claude/desktop-line-follow.ts`). A line is a route with its version taken out:
+the native `gpt-6.2-astra` and `gpt-6.3-astra` routes are both line `native/gpt-*-astra`, and
+`anthropic/claude-opus-5-5` is `anthropic/claude-opus-*`. Dot and dash versions are read; a name
+with a date, a second number, or no name before the version has no line, and `combo/*` never
+follows. `glm-5.3-flash` is its own line, apart from `glm-5.3`.
+
+The state holds `known`, every route already seen, and `promoted`, the routes following brought in.
+A route outside `known` that is newer than every shown version of a shown line replaces all of
+them; the newest of several new releases wins. A new line that was never shown stays hidden, and a
+newer route that was already known stays hidden too, so removing a model by hand sticks. Absent
+state is on with no baseline: the first pass records every available route as `known` and changes
+nothing visible, so upgrading an install never reshuffles its picker. `enabled: false` turns it
+off. Exclude mode and an unset selection are left alone. `known` is capped at
+`MAX_DESKTOP_VISIBILITY_ROUTES`, forgetting routes no longer offered first.
+
+`followDesktopLinesAfterCatalogChange` (`src/server/desktop-line-follow-sync.ts`) runs from the
+catalog auto-refresh's client fan-out in `src/server/background-lifecycle.ts`, after a tick
+committed a changed model set and before `syncEnabledClientIntegrations` snapshots config. It
+computes the same candidates the writer lists (`desktopVisibleNativeSlugs` plus
+`filterCatalogVisibleModels`) and commits the plan in one `mutatePersistedConfig`, judged against
+the config being committed. The Desktop writer then reads the followed selection from disk in the
+same tick. Every import is dynamic and a failure leaves the selection unchanged; the log line
+carries a count only.
+
+`desktop3pModelOptions` passes `promoted` to `filterDesktopModelsByVisibility`, which lists those
+rows right after the family defaults, in order, and leaves every other row in place. A promoted
+route that is hidden or is a family default does not move. With following off, `promoted` is
+ignored. A malformed hand-edited state fails validation at `claudeCode.desktopLineFollow`; salvage
+drops that field, and the next pass records a fresh baseline.
+
 Tests: `tests/claude-integration/claude-desktop-model-visibility.test.ts`,
+`tests/claude-integration/claude-desktop-line-follow.test.ts`,
 `gui/tests/claude-desktop-visibility.test.ts`, and `gui/tests/claude-desktop-visibility-card.test.tsx`.

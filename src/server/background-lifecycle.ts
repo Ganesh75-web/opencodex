@@ -100,9 +100,18 @@ async function refreshConnectedClientsAfterCatalogChange(isCurrent: () => boolea
       import("./management/config-routes"),
     ]);
   const runtime = readRuntimePort(process.pid);
-  const config = loadConfig();
   // An explicit catalog tick on a hub is not permission to enroll its local clients.
-  if (!runtime || !current() || !localClientSyncAllowed(config)) return [];
+  if (!runtime || !current() || !localClientSyncAllowed(loadConfig())) return [];
+  // Before the client sync snapshots config: the Desktop writer then lists the followed lines.
+  try {
+    const { followDesktopLinesAfterCatalogChange } = await import("./desktop-line-follow-sync");
+    const followed = await followDesktopLinesAfterCatalogChange();
+    // Privacy scan: a count only, no model ids.
+    if (followed > 0) console.info(`[claude-desktop] ${followed} model line(s) moved to a newer release in the Desktop picker`);
+  } catch { /* optional: the selection stays as it was */ }
+  if (!current()) return [];
+  const config = loadConfig();
+  if (!localClientSyncAllowed(config)) return [];
   return syncEnabledClientIntegrations(runtime.port, config, {}, { unattended: { isCurrent: current } });
 }
 
