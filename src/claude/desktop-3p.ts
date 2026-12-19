@@ -28,6 +28,7 @@ import { nativeOpenAiContextWindow, type NativeContextLimitsInput } from "../cod
 import { localAdmissionToken, localInferenceDestination } from "../lib/local-destinations";
 import { assertDesktop3pModelsValid } from "./desktop-3p-guard";
 import { filterDesktopModelsByVisibility, readDesktopModelVisibility, type DesktopModelVisibility } from "./desktop-model-visibility";
+import { readDesktopLineFollow } from "./desktop-line-follow";
 import { claudeSurfaceSupportsOneMillion, ONE_MILLION } from "./long-context";
 
 export interface Desktop3pModelEntry {
@@ -339,6 +340,8 @@ export interface Desktop3pModelOptions {
    * route so a running session holding a just-hidden alias still routes.
    */
   visibility?: DesktopModelVisibility;
+  /** Routes line following brought in (desktop-line-follow), listed right after the family defaults. */
+  promoted?: readonly string[];
 }
 
 export function generateDesktop3pModels(
@@ -351,7 +354,7 @@ export function generateDesktop3pModels(
   const { models: all, routes, registry, realAnthropicIds } = collectDesktop3pModels(nativeSlugs, routedModels, profile, nativeContextCap);
   desktop3pRegistry = registry;
   desktop3pRealAnthropicIds = realAnthropicIds;
-  let models = filterDesktopModelsByVisibility(all, routes, options.visibility);
+  let models = filterDesktopModelsByVisibility(all, routes, options.visibility, options.promoted);
   if (models.length === 0 && all.length > 0) {
     // An empty static list leaves Desktop with no usable picker. The dashboard refuses to save
     // such a selection; this covers selections whose every model has since disappeared.
@@ -363,10 +366,16 @@ export function generateDesktop3pModels(
 
 /** The Desktop model options a config asks for (one place, so writer and export agree). */
 export function desktop3pModelOptions(
-  claudeCode: { contextAccounting?: string; desktopModelVisibility?: unknown } | undefined,
+  claudeCode: { contextAccounting?: string; desktopModelVisibility?: unknown; desktopLineFollow?: unknown } | undefined,
 ): Desktop3pModelOptions {
   const visibility = readDesktopModelVisibility(claudeCode);
-  return { preferOneMillion: claudeCode?.contextAccounting !== "200k", ...(visibility ? { visibility } : {}) };
+  const follow = visibility ? readDesktopLineFollow(claudeCode) : undefined;
+  const promoted = follow?.enabled !== false ? follow?.promoted : undefined;
+  return {
+    preferOneMillion: claudeCode?.contextAccounting !== "200k",
+    ...(visibility ? { visibility } : {}),
+    ...(promoted?.length ? { promoted } : {}),
+  };
 }
 
 /** Resolve an alias using the most recently generated Desktop model registry. */

@@ -5,9 +5,11 @@ import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { OcxFallbackConfig } from "./fallback";
 import type { OcxTelemetryConfig } from "./telemetry";
 import type { OcxClaudeCodeToolLoadingConfig } from "./claude-tool-loading";
+import type { OcxClaudeDesktopLineFollow, OcxClaudeDesktopModelVisibility, OcxClaudeDesktopProfile } from "./claude-desktop";
 export type { AnthropicAccountPoolConfig, AnthropicModelRoute, OcxAccountPoolRotationStrategy, OcxAccountPoolQuotaWindow } from "./anthropic-account-pool";
 export type { OcxFallbackConfig, OcxFallbackDeviceConfig, OcxFallbackKind, OcxFallbackSwitches } from "./fallback";
 export type { OcxClaudeCodeToolLoadingConfig } from "./claude-tool-loading";
+export type { OcxClaudeDesktopAssignment, OcxClaudeDesktopFamily, OcxClaudeDesktopLineFollow, OcxClaudeDesktopModelVisibility, OcxClaudeDesktopProfile } from "./claude-desktop";
 
 /** Public inference API exposure. Responses and Chat Completions are always served. */
 export interface OcxApiSurfacesConfig {
@@ -241,29 +243,11 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
    * provider-wide disabledModels; other clients are unaffected.
    */
   desktopModelVisibility?: OcxClaudeDesktopModelVisibility;
-}
-
-/** `include`: only `routes` (new models hidden). `exclude`: all but `routes` (new models listed). */
-export interface OcxClaudeDesktopModelVisibility {
-  mode: "include" | "exclude";
-  routes: string[];
-}
-
-export type OcxClaudeDesktopFamily = "opus" | "fable" | "sonnet" | "haiku";
-
-export interface OcxClaudeDesktopAssignment {
-  family: OcxClaudeDesktopFamily;
-  alias: string;
-}
-
-export interface OcxClaudeDesktopProfile {
-  version: 1;
-  assignments: Record<string, OcxClaudeDesktopAssignment>;
-  defaults: Record<OcxClaudeDesktopFamily, string | null>;
-  /** SHA-256 fingerprint of the last successfully applied 3P config content. */
-  appliedFingerprint?: string;
-  /** ISO timestamp of the last successful apply. */
-  appliedAt?: string;
+  /**
+   * Include-mode line following (src/claude/desktop-line-follow.ts): a newly released, newer
+   * version of a shown model line replaces the older versions and moves to the top. Default: on.
+   */
+  desktopLineFollow?: OcxClaudeDesktopLineFollow;
 }
 
 /**
