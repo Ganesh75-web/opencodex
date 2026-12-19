@@ -75,7 +75,11 @@ off. Exclude mode and an unset selection are left alone. `known` is capped at
 
 `followDesktopLinesAfterCatalogChange` (`src/server/desktop-line-follow-sync.ts`) runs from the
 catalog auto-refresh's client fan-out in `src/server/background-lifecycle.ts`, after a tick
-committed a changed model set and before `syncEnabledClientIntegrations` snapshots config. It
+committed a changed model set and before `syncEnabledClientIntegrations` snapshots config. The
+same path also runs once a minute after the process loops start, and re-applies clients only
+when a line moved. Without that run the baseline would be recorded by the very tick that brought
+the release, absorbing it, and a release that landed while the proxy was stopped would never
+count as new. The timer is unref'd and cleared with the loops. It
 computes the same candidates the writer lists (`desktopVisibleNativeSlugs` plus
 `filterCatalogVisibleModels`) and commits the plan in one `mutatePersistedConfig`, judged against
 the config being committed. The Desktop writer then reads the followed selection from disk in the

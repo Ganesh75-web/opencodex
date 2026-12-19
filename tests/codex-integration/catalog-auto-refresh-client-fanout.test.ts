@@ -9,7 +9,10 @@ import * as processes from "../../src/codex/app-server-processes";
 import * as runtime from "../../src/config/process-state";
 import * as routes from "../../src/server/management/config-routes";
 import { lastCatalogAutoRefreshOutcome, resetCatalogAutoRefreshStatusForTests } from "../../src/codex/catalog-refresh-status";
-import { acquireServerBackgroundLifecycle, type ServerBackgroundLifecycleLease } from "../../src/server/background-lifecycle";
+import {
+  acquireServerBackgroundLifecycle, setDesktopLineFollowStartupDelayMsForTests, type ServerBackgroundLifecycleLease,
+} from "../../src/server/background-lifecycle";
+import * as lineFollow from "../../src/server/desktop-line-follow-sync";
 import { getConfigPath, getDefaultConfig, loadConfig } from "../../src/config";
 import type { CatalogOnlyOutcome } from "../../src/codex/convergence-types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -161,6 +164,30 @@ test("lifecycle hook uses current runtime port and skips missing runtime, stale 
   expect(sync.mock.calls[1]?.[3]?.unattended?.isCurrent()).toBe(true);
   markSiblingStart(12344);
   expect(await hook(() => true)).toEqual([]); expect(sync).toHaveBeenCalledTimes(2);
+});
+
+test("startup follows Desktop lines once and re-applies clients only after a promotion", async () => {
+  const follow = spyOn(lineFollow, "followDesktopLinesAfterCatalogChange").mockResolvedValue(0); spies.push(follow);
+  spies.push(spyOn(runtime, "readRuntimePort").mockReturnValue({ pid: process.pid, port: 12345 }));
+  const sync = spyOn(routes, "syncEnabledClientIntegrations").mockResolvedValue([]); spies.push(sync);
+  const settle = async (done: () => boolean) => { for (let i = 0; i < 400 && !done(); i++) await Bun.sleep(5); };
+  try {
+    // Released before the timer fires: nothing runs.
+    setDesktopLineFollowStartupDelayMsForTests(50);
+    await acquireServerBackgroundLifecycle(() => {}, loadConfig()).release();
+    await Bun.sleep(120); expect(follow).not.toHaveBeenCalled();
+    // A baseline-only run (nothing moved) leaves clients alone, even with no catalog change.
+    setDesktopLineFollowStartupDelayMsForTests(0);
+    const first = acquireServerBackgroundLifecycle(() => {}, loadConfig());
+    await settle(() => follow.mock.calls.length > 0); await Bun.sleep(20);
+    expect(follow).toHaveBeenCalledTimes(1); expect(sync).not.toHaveBeenCalled();
+    await first.release();
+    // A promotion re-applies clients through the same guarded path.
+    follow.mockResolvedValue(1);
+    leases.push(acquireServerBackgroundLifecycle(() => {}, loadConfig()));
+    await settle(() => sync.mock.calls.length > 0);
+    expect(follow).toHaveBeenCalledTimes(2); expect(sync.mock.calls[0]?.[0]).toBe(12345);
+  } finally { setDesktopLineFollowStartupDelayMsForTests(null); }
 });
 
 test("a loop startup failure clears its registered hook", () => {

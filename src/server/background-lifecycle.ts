@@ -87,8 +87,38 @@ function setLivePolicyOwner(applyPolicy: PolicyApply | null): void {
   setStorageCleanupPolicyJobLiveApply(applyPolicy);
 }
 
-/** Resolve the current process owner at delivery time so lease hand-over cannot retain an old port. */
-async function refreshConnectedClientsAfterCatalogChange(isCurrent: () => boolean) {
+// Line following also runs once after start, not only on a changed catalog tick: otherwise the
+// baseline would be recorded by the very tick that brought the new release, absorbing it, and a
+// release that landed while the proxy was stopped would never count as new.
+const DESKTOP_LINE_FOLLOW_STARTUP_DELAY_MS = 60_000;
+let desktopLineFollowStartupDelayMsOverride: number | null = null;
+let desktopLineFollowStartup: ReturnType<typeof setTimeout> | null = null;
+
+export function setDesktopLineFollowStartupDelayMsForTests(ms: number | null): void {
+  desktopLineFollowStartupDelayMsOverride = ms;
+}
+
+function clearDesktopLineFollowStartup(): void {
+  if (desktopLineFollowStartup) clearTimeout(desktopLineFollowStartup);
+  desktopLineFollowStartup = null;
+}
+
+function scheduleDesktopLineFollowStartup(): void {
+  clearDesktopLineFollowStartup();
+  desktopLineFollowStartup = setTimeout(() => {
+    desktopLineFollowStartup = null;
+    void refreshConnectedClientsAfterCatalogChange(() => true, true).catch(() => {
+      // Optional: the next changed catalog tick follows instead.
+    });
+  }, desktopLineFollowStartupDelayMsOverride ?? DESKTOP_LINE_FOLLOW_STARTUP_DELAY_MS);
+  desktopLineFollowStartup.unref?.();
+}
+
+/**
+ * Resolve the current process owner at delivery time so lease hand-over cannot retain an old port.
+ * `onlyIfFollowed` is the startup run: it re-applies clients only when a line moved.
+ */
+async function refreshConnectedClientsAfterCatalogChange(isCurrent: () => boolean, onlyIfFollowed = false) {
   const captured = owners.findLast(owner => !owner.fanoutRevoked);
   if (!captured) return [];
   const current = () => isCurrent() && !captured.fanoutRevoked && owners.includes(captured);
@@ -103,13 +133,14 @@ async function refreshConnectedClientsAfterCatalogChange(isCurrent: () => boolea
   // An explicit catalog tick on a hub is not permission to enroll its local clients.
   if (!runtime || !current() || !localClientSyncAllowed(loadConfig())) return [];
   // Before the client sync snapshots config: the Desktop writer then lists the followed lines.
+  let followed = 0;
   try {
     const { followDesktopLinesAfterCatalogChange } = await import("./desktop-line-follow-sync");
-    const followed = await followDesktopLinesAfterCatalogChange();
+    followed = await followDesktopLinesAfterCatalogChange();
     // Privacy scan: a count only, no model ids.
     if (followed > 0) console.info(`[claude-desktop] ${followed} model line(s) moved to a newer release in the Desktop picker`);
   } catch { /* optional: the selection stays as it was */ }
-  if (!current()) return [];
+  if (!current() || (onlyIfFollowed && followed === 0)) return [];
   const config = loadConfig();
   if (!localClientSyncAllowed(config)) return [];
   return syncEnabledClientIntegrations(runtime.port, config, {}, { unattended: { isCurrent: current } });
@@ -139,6 +170,7 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
     // costs a module record and nothing else.
     setCatalogAutoRefreshClientFanout(refreshConnectedClientsAfterCatalogChange);
     startCatalogAutoRefresh();
+    scheduleDesktopLineFollowStartup();
     // The scheduler starts at its default cadence because resolving the operator's value
     // reads the config barrel. Fire-and-forget: startup must not await an optional
     // subsystem, and the next tick adopts the cadence anyway.
@@ -199,6 +231,7 @@ function startProcessLoops(applyPolicy: PolicyApply): ProcessLoops {
     stopStorageCleanupScheduler();
     stopQuotaResetPoller();
     stopCatalogAutoRefresh();
+    clearDesktopLineFollowStartup();
     setCatalogAutoRefreshClientFanout(null);
     setLivePolicyOwner(null);
     throw error;
@@ -225,6 +258,7 @@ function stopProcessLoops(): void {
   stopStorageCleanupScheduler();
   stopQuotaResetPoller();
   stopCatalogAutoRefresh();
+  clearDesktopLineFollowStartup();
   setCatalogAutoRefreshClientFanout(null);
   setLivePolicyOwner(null);
 }
