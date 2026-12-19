@@ -82,15 +82,23 @@ interface FamilyRow {
  * A hidden family default hands its role to the first remaining member of that family, and
  * the defaults are moved to the front so the written list keeps the shape
  * `renderDesktopProfile` produces: defaults first, in family order, then everything else.
+ * `promoted` routes (desktop-line-follow) lead "everything else", in their given order.
  */
 export function filterDesktopModelsByVisibility<T extends FamilyRow>(
   models: readonly T[],
   routes: readonly string[],
   visibility: DesktopModelVisibility | undefined,
+  promoted: readonly string[] = [],
 ): T[] {
   if (!visibility) return [...models];
-  const kept = models.filter((_, index) => desktopRouteVisible(visibility, routes[index] ?? ""));
-  if (kept.length === models.length) return kept;
+  const routeOf = new Map<T, string>();
+  const kept = models.filter((model, index) => {
+    routeOf.set(model, routes[index] ?? "");
+    return desktopRouteVisible(visibility, routes[index] ?? "");
+  });
+  const rank = new Map(promoted.map((route, index) => [route, index]));
+  const promotes = kept.some(model => !model.isFamilyDefault && rank.has(routeOf.get(model)!));
+  if (kept.length === models.length && !promotes) return kept;
   const families: string[] = [];
   for (const model of models) if (!families.includes(model.anthropicFamilyTier)) families.push(model.anthropicFamilyTier);
   const defaults: T[] = [];
@@ -100,9 +108,12 @@ export function filterDesktopModelsByVisibility<T extends FamilyRow>(
     if (chosen) defaults.push(chosen);
   }
   const defaultSet = new Set(defaults);
+  const order = (model: T) => rank.get(routeOf.get(model)!) ?? promoted.length;
   return [
     ...defaults.map(model => ({ ...model, isFamilyDefault: true })),
-    ...kept.filter(model => !defaultSet.has(model)).map(({ isFamilyDefault: _drop, ...model }) => model as T),
+    // Stable sort: promoted rows first in their order, every other row keeps its place.
+    ...kept.filter(model => !defaultSet.has(model)).sort((a, b) => order(a) - order(b))
+      .map(({ isFamilyDefault: _drop, ...model }) => model as T),
   ];
 }
 

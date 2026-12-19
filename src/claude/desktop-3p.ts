@@ -30,6 +30,7 @@ import { assertDesktop3pModelsValid, FORBIDDEN_LABEL_CHARS, MAX_LABEL_CHARS } fr
 import { configuredModelDisplayName } from "../codex/catalog/model-hints";
 import type { OcxConfig } from "../types";
 import { filterDesktopModelsByVisibility, readDesktopModelVisibility, type DesktopModelVisibility } from "./desktop-model-visibility";
+import { readDesktopLineFollow } from "./desktop-line-follow";
 import { claudeSurfaceSupportsOneMillion, ONE_MILLION } from "./long-context";
 
 export interface Desktop3pModelEntry {
@@ -384,6 +385,8 @@ export interface Desktop3pModelOptions {
   visibility?: DesktopModelVisibility;
   /** Operator label for a routed row (`configuredDesktop3pLabel`); undefined keeps the generated label. */
   routedLabel?: (provider: string, modelId: string) => string | undefined;
+  /** Routes line following brought in (desktop-line-follow), listed right after the family defaults. */
+  promoted?: readonly string[];
 }
 
 export function generateDesktop3pModels(
@@ -398,7 +401,7 @@ export function generateDesktop3pModels(
   );
   desktop3pRegistry = registry;
   desktop3pRealAnthropicIds = realAnthropicIds;
-  let models = filterDesktopModelsByVisibility(all, routes, options.visibility);
+  let models = filterDesktopModelsByVisibility(all, routes, options.visibility, options.promoted);
   if (models.length === 0 && all.length > 0) {
     // An empty static list leaves Desktop with no usable picker. The dashboard refuses to save
     // such a selection; this covers selections whose every model has since disappeared.
@@ -410,13 +413,16 @@ export function generateDesktop3pModels(
 
 /** The Desktop model options a config asks for (one place, so writer and export agree). */
 export function desktop3pModelOptions(
-  claudeCode: { contextAccounting?: string; desktopModelVisibility?: unknown } | undefined,
+  claudeCode: { contextAccounting?: string; desktopModelVisibility?: unknown; desktopLineFollow?: unknown } | undefined,
   labelSource?: Desktop3pLabelSource,
 ): Desktop3pModelOptions {
   const visibility = readDesktopModelVisibility(claudeCode);
+  const follow = visibility ? readDesktopLineFollow(claudeCode) : undefined;
+  const promoted = follow?.enabled !== false ? follow?.promoted : undefined;
   return {
     preferOneMillion: claudeCode?.contextAccounting !== "200k",
     ...(visibility ? { visibility } : {}),
+    ...(promoted?.length ? { promoted } : {}),
     ...(labelSource ? { routedLabel: configuredDesktop3pLabel(labelSource) } : {}),
   };
 }
