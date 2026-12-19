@@ -340,8 +340,9 @@ reapplies. Tier families under **Advanced** stay optional and do not affect whic
 With **Keep hidden until selected**, Desktop still keeps up with new releases of the models you
 show. When a newer version of a shown model appears (GPT 6.3 Astra after GPT 6.2 Astra, or Claude
 Opus 5.6 after Opus 5.5), it replaces the older versions and is listed right after the family
-defaults. This is checked after each catalog refresh that changes the model set, and Desktop is
-updated in the same pass. Models you never showed stay hidden, so a new, pricier line does not
+defaults. This is checked a minute after the proxy starts and after each catalog refresh that
+changes the model set, and Desktop is updated in the same pass. The first check only records the
+models that exist, so the picker does not change when you upgrade. Models you never showed stay hidden, so a new, pricier line does not
 appear on its own. A model that was already known when you saved the list is not added back, so
 removing a newer model by hand sticks. Combos keep their fixed targets. To turn this off, set
 `claudeCode.desktopLineFollow.enabled` to `false`.
