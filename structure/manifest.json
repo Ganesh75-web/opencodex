@@ -603,7 +603,7 @@
       "path": "providers/anthropic-progress.md",
       "tier": 4,
       "title": "Anthropic progress updates",
-      "scope": "Opus 5.5 progress display, visible commentary, and exact signed-block replay.",
+      "scope": "Opus 5.5/5.6 progress display, visible commentary, and exact signed-block replay.",
       "documents": ["src/adapters/", "src/bridge/", "src/responses/", "src/claude/", "src/types/", "src/server/", "src/web-search/", "src/images/"]
     },
     {

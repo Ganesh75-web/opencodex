@@ -156,6 +156,11 @@ const CLAUDE_OPUS_55: Cost4 = { input: 4, output: 20, cacheRead: 0.2, cacheWrite
 // Claude Sonnet 5.5 (claude-sonnet-5-5, released 2026-09-28): the Sonnet 5 tuple, 2 / 10, 5m cache
 // write 2.50; cache hits cut to 0.05x (0.10) on 2026-10-08. No fast mode or long-context tier.
 const CLAUDE_SONNET_55: Cost4 = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
+// Claude Opus 5.6 and Sonnet 5.6 (released 2026-12-21) keep their 5.5 predecessors' prices, including the
+// 0.05x cache-hit footnote; Opus 5.6 fast mode is Google Cloud only, so no Claude API fast rule.
+// Verified 2026-12-22 on the pricing page.
+const CLAUDE_OPUS_56: Cost4 = CLAUDE_OPUS_55;
+const CLAUDE_SONNET_56: Cost4 = CLAUDE_SONNET_55;
 // Haiku 5.5 (2026-10-07): <=100K prompt base tuple; every rate is 5x above 100K.
 const CLAUDE_HAIKU_55: Cost4 = { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 };
 const ANTHROPIC_PRICING = "https://platform.claude.com/docs/en/about-claude/pricing (official; 5m cache-write tier)";
@@ -164,6 +169,8 @@ const CLAUDE_OPUS_55_SOURCE = `anthropic official Claude Opus 5.5 ${ANTHROPIC_PR
 const CLAUDE_FABLE_52_SOURCE = `anthropic official Claude Fable 5.2 ${ANTHROPIC_PRICING}; cache hit = 0.025x base input`;
 const CURSOR_FABLE_52_PRICING = "https://cursor.com/docs/models/claude-fable-5-2 (same list rate as Anthropic: 8 / 40, cache write 10, cache read 0.20)";
 const CLAUDE_SONNET_55_SOURCE = `anthropic official Claude Sonnet 5.5 ${ANTHROPIC_PRICING}; cache hit = 0.05x base input (2026-10-08 cut)`;
+const CLAUDE_OPUS_56_SOURCE = `anthropic official Claude Opus 5.6 ${ANTHROPIC_PRICING}; cache hit = 0.05x base input`;
+const CLAUDE_SONNET_56_SOURCE = `anthropic official Claude Sonnet 5.6 ${ANTHROPIC_PRICING}; cache hit = 0.05x base input`;
 const CLAUDE_HAIKU_55_SOURCE = `anthropic official Claude Haiku 5.5 ${ANTHROPIC_PRICING}; >100K prompt prices every token category at 5x`;
 const CURSOR_HAIKU_55_PRICING = "https://cursor.com/docs/models/claude-haiku-5-5 (same base and >100K rates as Anthropic)";
 const DEVIN_HAIKU_55_SOURCE = `derived (preemptive): Devin live catalog and modelCostData do not list claude-haiku-5-5 yet; Anthropic reference price ${ANTHROPIC_PRICING}`;
@@ -350,6 +357,11 @@ export const EXPECTED_PRICE_OVERLAYS: readonly ExpectedPriceOverlay[] = [
   { provider: "cursor", modelId: "claude-opus-5", cost4: CLAUDE_OPUS_5, source: `${CLAUDE_OPUS_5_SOURCE}; vendor list price applied to the Cursor surface`, verifiedAt: "2026-09-23", status: "verified-derived" },
   { provider: "cursor", modelId: "claude-opus-4-8", cost4: CURSOR_OPUS_48, source: "https://cursor.com/docs/models/claude-opus-4-8", verifiedAt: "2026-09-24", status: "verified" },
   { provider: "kiro", modelId: "claude-opus-5", cost4: CLAUDE_OPUS_5, source: `${CLAUDE_OPUS_5_SOURCE}; vendor list price applied to the Kiro credit surface`, verifiedAt: "2026-09-23", status: "verified-derived" },
+  // Claude Opus 5.6 and Sonnet 5.6: same overlay role as the Opus 5.5 rows below.
+  { provider: "anthropic", modelId: "claude-opus-5-6", cost4: CLAUDE_OPUS_56, source: CLAUDE_OPUS_56_SOURCE, verifiedAt: "2026-12-22", status: "verified" },
+  { provider: "anthropic-apikey", modelId: "claude-opus-5-6", cost4: CLAUDE_OPUS_56, source: CLAUDE_OPUS_56_SOURCE, verifiedAt: "2026-12-22", status: "verified" },
+  { provider: "anthropic", modelId: "claude-sonnet-5-6", cost4: CLAUDE_SONNET_56, source: CLAUDE_SONNET_56_SOURCE, verifiedAt: "2026-12-22", status: "verified" },
+  { provider: "anthropic-apikey", modelId: "claude-sonnet-5-6", cost4: CLAUDE_SONNET_56, source: CLAUDE_SONNET_56_SOURCE, verifiedAt: "2026-12-22", status: "verified" },
   // Claude Opus 5.5. The anthropic bundle row wins for the bare provider id; these overlays
   // cover account-label namespaces. Cursor publishes the same list rate on its own model page.
   { provider: "anthropic", modelId: "claude-opus-5-5", cost4: CLAUDE_OPUS_55, source: CLAUDE_OPUS_55_SOURCE, verifiedAt: "2026-09-23", status: "verified" },
