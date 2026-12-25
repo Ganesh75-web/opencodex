@@ -140,6 +140,7 @@ import { anthropicBillingPhysicalFetch } from "../providers/anthropic-billing-ow
 import { rotateAnthropicBillingKeyOnResponse } from "../providers/anthropic-billing-recovery";
 import { linkAbortSignal } from "./responses/core-lifetime";
 import { attachRequestSpendTracker } from "./responses/request-spend";
+import { ambiguousResendAllowanceFor, ambiguousResendAuthorizer, selfContainedMessagesBody } from "./responses/reset-replay";
 import { carryWorkflowRefusal, workflowRefusalResponse, workflowSendCeilingRefusalResponse } from "./workflow-refusal";
 import { sseFieldValue } from "../lib/sse-decoder";
 import { admissionModelDeniedResponse, projectAdmissionModelDeniedLog, type AdmissionModelScope } from "./admission-model-scope";
@@ -641,6 +642,20 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       && nativeMessagesDeclineReason({ ...route, provider: routed }, body, config, selector) === undefined;
   };
 
+  // The operator's `retryOnReset` grant, as on native Chat: read per leg because the provider row
+  // rotates, and claimed from the combo's shared ledger when there is one.
+  let localAmbiguousResendSpent = false;
+  const claimAmbiguousResend = (limit: number): boolean => {
+    if (options.sendBudget?.claimAmbiguousResend) return options.sendBudget.claimAmbiguousResend(limit);
+    if (localAmbiguousResendSpent || limit <= 0) return false;
+    localAmbiguousResendSpent = true;
+    return true;
+  };
+  const authorizeAmbiguousResend = ambiguousResendAuthorizer(
+    () => ambiguousResendAllowanceFor(activeProvider, () => selfContainedMessagesBody(body), claimAmbiguousResend),
+    () => safeHostLabel(activeRequest.url),
+  );
+
   // Keep the actual failed wire identity if a later recovery is refused before sending.
   // A 429 remains eligible for explicit same-key retries until that ladder is finished.
   let pendingDistributedFailure: (() => void) | undefined;
@@ -807,6 +822,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       {
         abortSignal: upstream.signal,
         label: safeHostLabel(request.url),
+        claimAmbiguousResend: () => authorizeAmbiguousResend("pre-header"),
         ...(requestTransientPolicy
           ? {
             attempts: remaining,

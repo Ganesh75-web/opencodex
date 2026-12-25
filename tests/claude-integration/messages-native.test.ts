@@ -486,6 +486,28 @@ describe("managed native Messages", () => {
     expect(callerForwardSeen[0]!.headers.get("x-api-key")).toBe("sk-ant-fixture-caller");
   });
 
+  for (const { name, optIn, tools, sends, status } of [
+    { name: "is replaced once when the provider opts in", optIn: true, tools: SOURCE_BODY.tools, sends: 2, status: 200 },
+    { name: "is refused without the opt-in", optIn: false, tools: SOURCE_BODY.tools, sends: 1, status: 429 },
+    { name: "is refused when the origin runs a tool", optIn: true, tools: [{ type: "web_search_20250305", name: "web_search" }], sends: 1, status: 429 },
+  ]) test(`a connection reset before any response ${name}`, async () => {
+    const config = fixtureConfig(1);
+    if (optIn) config.providers.anth!.retryOnReset = {};
+    saveConfig(config);
+    let calls = 0;
+    const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (++calls === 1) throw Object.assign(new Error("The socket connection was closed unexpectedly"), { code: "ECONNRESET" });
+      return Response.json(MESSAGE_JSON);
+    });
+    let result: Awaited<ReturnType<typeof send>>;
+    try { result = await send(config, { ...SOURCE_BODY, tools, stream: false }); } finally { fetchMock.mockRestore(); }
+    expect(rowFor(result.requestId).protocolTrace?.mode).toBe("native");
+    expect(calls).toBe(sends);
+    expect(result.response.status).toBe(status);
+    if (status === 200) expect(result.text).toContain("fixture reply");
+    else expect(result.response.headers.get("x-should-retry")).toBe("false");
+  });
+
   test("a mid-stream upstream reset ends the relayed stream with an Anthropic error event and a failed row", async () => {
     const truncated = startTruncatedSseUpstream(sseText(SSE_FRAMES.slice(0, 3)));
     try {

@@ -52,6 +52,8 @@ import { analyzeClaudeCompatibility, isClaudeCompatibilityMode } from "../claude
 import { carriesMessageThread, messageThreadUnsupportedResponse } from "../claude/message-threads";
 import {
   applyReplayRefusalClientHeaders,
+  REPLAY_REFUSAL_NO_RETRY_HEADER,
+  REPLAY_REFUSAL_NO_RETRY_VALUE,
   carryReplayRefusal,
   isReplayRefusalResponse,
   isTransientUpstreamStatus,
@@ -60,6 +62,7 @@ import {
 } from "../lib/upstream-retry";
 import { isClientClosedMessage, recognizedUpstreamError, UNDECLARED_TOOL_CALL_ERROR_CODE } from "../lib/errors";
 import { formatClientRetryAfter, resolveClientRetryAfter } from "../lib/retry-after";
+import { usageLimitResetMessage, zaiUsageLimitReset } from "../lib/usage-limit-reset";
 import { anthropicRateLimitHeaders } from "./anthropic-rate-limit-headers";
 import { messagesSuccessContentType, upstreamMessagesRequestIdHeaders } from "./messages-response-headers";
 import {
@@ -1376,8 +1379,12 @@ async function handleClaudeMessagesWithBudget(
       }
     } catch { /* keep fallback message */ }
     const upstreamRetryAfter = response.headers.get("retry-after");
+    // A dated plan limit: say when it ends, and stop the client's own retry ladder until then.
+    const limitReset = replayRefusal || contextError || response.status !== 429
+      ? undefined : zaiUsageLimitReset(settledRoute?.provider.baseUrl, message);
     const retryAfter = replayRefusal || contextError
       ? undefined
+      : limitReset ? String(Math.ceil((limitReset.at - Date.now()) / 1000))
       : resolveClientRetryAfter({
           status: response.status,
           message,
@@ -1408,6 +1415,7 @@ async function handleClaudeMessagesWithBudget(
     if (clientRetryAfter) outHeaders.set("Retry-After", clientRetryAfter);
     else if (transient) outHeaders.set("Retry-After", "2");
     if (replayRefusal) applyReplayRefusalClientHeaders(outHeaders);
+    if (limitReset) outHeaders.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
     const decidedCode = replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : contextError ? "context_length_exceeded" : catalogRefusal ? UNDECLARED_TOOL_CALL_ERROR_CODE : undefined;
     const legacy = anthropicErrorBody(outStatus, message, undefined, decidedCode);
     const legacyBody = JSON.stringify(legacy);
@@ -1418,7 +1426,8 @@ async function handleClaudeMessagesWithBudget(
       overflow: messagesOverflowPresentation((legacy.error as Rec).message),
       ...(contextError && isThroughputLimitText(message) ? { condition: "rate_limited" as const } : {}),
       ...(replayRefusal ? { contract: "replay_refused" as const } : {}),
-      ...(isProxyError(response) ? { localError: carryProxyError(response, { message }) } : {}),
+      ...(limitReset ? { localError: markProxyError({ message: usageLimitResetMessage(limitReset) }) }
+        : isProxyError(response) ? { localError: carryProxyError(response, { message }) } : {}),
     })), {
       status: outStatus,
       headers: outHeaders,

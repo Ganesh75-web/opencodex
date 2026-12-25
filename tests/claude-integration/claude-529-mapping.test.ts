@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
+import { usageLimitResetMessage, zaiUsageLimitReset } from "../../src/lib/usage-limit-reset";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -114,4 +115,48 @@ test("non-transient upstream 400 stays 400 invalid_request_error; no retry", asy
   expect(response.status).toBe(400);
   const json = await response.json() as { error?: { type?: string } };
   expect(json.error?.type).toBe("invalid_request_error");
+});
+
+const ZAI = "https://api.z.ai";
+const beijing = (at: number) => new Date(at + 8 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
+
+test("a spent Z.AI window tells Claude Code when it resets and to stop retrying", async () => {
+  saveConfig({ ...nativeConfig(""), providers: { native: { adapter: "openai-responses", baseUrl: ZAI, authMode: "key", apiKey: "fixture" } } } as OcxConfig);
+  await proxy?.stop(true);
+  proxy = startServer(0);
+  const at = Math.floor(Date.now() / 1000) * 1000 + 4 * 3_600_000;
+  const real = globalThis.fetch;
+  let sends = 0;
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input instanceof Request ? input.url : input).startsWith(ZAI)) return real(input, init);
+    sends++;
+    return Promise.resolve(Response.json({ error: { code: "1308", message: `Usage limit reached for 5 hour. Your limit will reset at ${beijing(at)}` } }, { status: 429 }));
+  }) as typeof fetch);
+  try {
+    const response = await fetch(new URL("/v1/messages", proxy.url), { method: "POST", headers: { "content-type": "application/json" }, body: messagesBody() });
+    const json = await response.json() as { error?: { type?: string; message?: string } };
+    expect(sends).toBe(1);
+    expect(response.status).toBe(429);
+    expect(json.error?.type).toBe("rate_limit_error");
+    expect(json.error?.message).toMatch(/^The provider's 5-hour usage limit is used up\. It resets at .*\d{2}:\d{2} \(in (?:4h 0m|3h 60m|3h 59m)\); retrying before then will fail\.$/);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(14_000);
+  } finally { fetchMock.mockRestore(); }
+});
+
+test("only a dated limit from a Z.AI host is read as a reset", () => {
+  const now = Date.UTC(2026, 11, 25, 8, 30);
+  const text = "Usage limit reached for 5 hour. Your limit will reset at 2026-12-25 21:04:55";
+  const reset = zaiUsageLimitReset(ZAI, text, now);
+  expect(reset).toEqual({ window: "5-hour", at: Date.UTC(2026, 11, 25, 13, 4, 55) });
+  expect(usageLimitResetMessage(reset!, now)).toContain("(in 4h 35m)");
+  for (const [base, message] of [
+    ["https://example.com", text],
+    ["https://api.z.ai.example.com", text],
+    [ZAI, "Rate limit reached, please slow down"],
+    [ZAI, text.replace("12-25", "02-30")],
+    [ZAI, text.replace("21:04:55", "10:04:55")], // already past
+    [ZAI, text.replace("2026-12", "2999-12")],
+    [ZAI, `${text}Z`], // an explicit zone is not the format this reads
+  ] as const) expect(zaiUsageLimitReset(base, message, now)).toBeUndefined();
 });

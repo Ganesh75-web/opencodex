@@ -166,6 +166,24 @@ export function selfContainedChatBody(body: unknown): boolean {
   return body.tools === undefined || clientExecutedChatTools(body.tools, { remaining: MAX_TOOL_ENTRIES });
 }
 
+/** Anthropic-defined tools the CLIENT runs; every other typed tool (web search, code execution) runs on the origin. */
+const CLIENT_MESSAGES_TOOL = /^(?:bash|text_editor|computer|memory)_\d{8}$/;
+
+/**
+ * An Anthropic Messages body whose second send can only repeat the inference.
+ *
+ * The wire is stateless: `messages` is always the complete conversation. The hazards left are work
+ * the origin does during the turn -- a server tool, an MCP connector, a code-execution container.
+ */
+export function selfContainedMessagesBody(body: unknown): boolean {
+  if (!record(body) || !Array.isArray(body.messages)) return false;
+  if (body.mcp_servers !== undefined || body.container !== undefined) return false;
+  if (body.tools === undefined) return true;
+  return Array.isArray(body.tools) && body.tools.length <= MAX_TOOL_ENTRIES && body.tools.every(tool => record(tool)
+    && (tool.type === undefined || tool.type === "custom"
+      || (typeof tool.type === "string" && CLIENT_MESSAGES_TOOL.test(tool.type))));
+}
+
 /**
  * The allowance for ONE logical request, or nothing when the provider did not opt in.
  *
