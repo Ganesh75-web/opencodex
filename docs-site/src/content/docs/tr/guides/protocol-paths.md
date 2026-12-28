@@ -152,7 +152,7 @@ Aşağıdakiler iç Responses köprüsünü kullanmaya devam eder veya kapsam d�
   beta izin listesi geçerlidir. Kimlik eksik/geçersizse mevcut uyumluluk başlıkları
   kullanılır; uyumlu sunucular ve üretilen Responses mevcut davranışı korur.
   Başlıklar tek başına istek yetkisi veya resmi destek sağlamaz. TypeScript Agent
-  SDK'nın `sdk-ts` user-agent giriş noktası da aynı zorunlu kimlik başlıklarıyla
+  SDK'nın `sdk-ts` ve T3 Code'un `t3-code` user-agent giriş noktaları da aynı zorunlu kimlik başlıklarıyla
   tanınır; birinci taraf Anthropic isteklerinde izin listeli yerel betalarını korur.
 - OAuth üzerinden yerel Chat planlanmıyor. Anthropic OAuth ile yerel Messages,
   aynı uygunluk ve kimlik bilgisi kurallarıyla hesap havuzlarını da kapsar.
