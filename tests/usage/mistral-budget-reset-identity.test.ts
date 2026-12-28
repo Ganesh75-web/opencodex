@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,7 +52,10 @@ function serveBudget(percent: number, resetAt: string) {
   })) as typeof fetch;
 }
 
+// The fixture deadlines start at 2026-12-01 and must stay in the future: past one, a drop is a
+// "scheduled" reset instead of the "surprise" these tests pin.
 beforeEach(() => {
+  setSystemTime(new Date("2026-11-15T12:00:00Z"));
   home = mkdtempSync(join(tmpdir(), "ocx-mistral-reset-"));
   process.env.OPENCODEX_HOME = home;
   events = [];
@@ -61,6 +64,7 @@ beforeEach(() => {
   setQuotaResetSink(event => events.push(event));
 });
 afterEach(() => {
+  setSystemTime();
   globalThis.fetch = originalFetch;
   setProviderQuotaBeforePublishForTests(null);
   setQuotaResetSink(null);
