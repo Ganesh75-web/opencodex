@@ -2,7 +2,8 @@ import { observeAccountAutoPauseRevisions, snapshotAutoPauseFingerprints } from 
 import type { OcxConfig, OcxProviderConfig, ProviderCostOverlay } from "../types";
 import { configReasoningPinsConfigError } from "./provider-validation";
 import { carryPersistedTelemetry } from "./telemetry-carry";
-import { adoptCustomModelCatalogMigration, projectCustomModelCatalogMigration } from "../codex/custom-model-catalog-migration";
+import { adoptPersistedConfigMigrations, projectPersistedConfigMigrations } from "./persisted-projections";
+import { RESERVE_CAPABILITY_KEYS } from "./reserve-capability";
 import { refreshPreservedProviderOwner } from "../usage/user-cost-overlays";
 import { refreshConfigDerivedRegistries } from "./derived-registries";
 import {
@@ -13,12 +14,13 @@ import {
   clearConfigTopLevelDeletionIntent,
   configHasRebaseProvenance,
   configRebaseDeletionKeys,
+  hasPendingConfigTopLevelDeletion,
   CONFIG_REBASE_PROVENANCE_KEY,
   projectConfigRebaseProvenance,
 } from "./rebase-provenance";
 import { withConfigMutationLockSync, bumpGenerationForCooperatingConfigWrite } from "./mutation-lock";
 import { ConfigWritePublishedError, persistConfigUnlocked, readRawConfigJson } from "./persist-unlocked";
-import { configDiagnosticsFromRaw, readConfigDiagnostics, validateConfigCandidate } from "./diagnostics";
+import { configDiagnosticsFromRaw, openaiBatchConfigError, readConfigDiagnostics, validateConfigCandidate } from "./diagnostics";
 import { normalizePersistedClaudeCode } from "./load-degrade";
 import { reconcileApiKeys } from "./api-key-reconcile";
 import { captureLiveTopologyBaseline, LIVE_TOPOLOGY_KEYS, projectLiveTopology } from "./live-topology";
@@ -47,6 +49,21 @@ const claudeCodeBaseline = new WeakMap<OcxConfig, unknown>();
  */
 const liveConfigBaseline = new WeakMap<OcxConfig, OcxConfig>();
 
+// The legacy submission opt-in and the read-only key are alternatives. Treat them as
+// one value so disjoint edits cannot create a policy neither writer requested.
+const BATCH_ACCESS_KEYS = ["openaiBatch", "openaiBatchAccess"] as const;
+
+function hasPendingBatchPolicy(live: OcxConfig, baseline: OcxConfig): boolean {
+  return BATCH_ACCESS_KEYS.some(key => hasPendingConfigTopLevelDeletion(live, key) || !deepEqual(live[key], baseline[key]));
+}
+
+function copyBatchPolicy(target: OcxConfig, persisted: OcxConfig): void {
+  if (persisted.openaiBatch === undefined) delete target.openaiBatch;
+  else target.openaiBatch = structuredClone(persisted.openaiBatch);
+  if (persisted.openaiBatchAccess === undefined) delete target.openaiBatchAccess;
+  else target.openaiBatchAccess = persisted.openaiBatchAccess;
+}
+
 /** Adopt a committed manual selection without advancing unrelated live merge baselines. */
 export function adoptPersistedCodexAccountSelection(
   config: OcxConfig,
@@ -61,6 +78,19 @@ export function adoptPersistedCodexAccountSelection(
   }
   clearConfigTopLevelDeletionIntent(config, keys);
   if (baseline) clearConfigTopLevelDeletionIntent(baseline, keys);
+}
+
+/** A worker's durable receipt must not look like a pending edit at the next unrelated save. */
+export function adoptQuotaActivationBaseline(
+  config: OcxConfig, id: string, row: NonNullable<OcxConfig["codexQuotaAutoRefresh"]>[string],
+  holds?: NonNullable<OcxConfig["codexQuotaActivationHolds"]>[string],
+): void {
+  const baseline = liveConfigBaseline.get(config);
+  if (!baseline) return;
+  baseline.codexQuotaAutoRefresh = { ...baseline.codexQuotaAutoRefresh, [id]: { ...row } };
+  if (holds?.weekly || holds?.fiveHour) {
+    baseline.codexQuotaActivationHolds = { ...baseline.codexQuotaActivationHolds, [id]: { ...holds } };
+  }
 }
 
 type ModelCostReplacement = { provider: string; modelId: string; cost: ProviderCostOverlay | null };
@@ -90,6 +120,43 @@ function applyModelCostRowReplacement(config: OcxConfig): void {
   if (replacement.cost === null) delete costs[replacement.modelId];
   else costs[replacement.modelId] = structuredClone(replacement.cost);
   provider.modelCosts = costs;
+}
+
+type PriceMultiplierReplacement = { provider: string; multiplier: number | null };
+const priceMultiplierReplacements = new WeakMap<OcxConfig, PriceMultiplierReplacement>();
+
+/** Explicit multiplier PUT owns the field, even when it equals the baseline or is already absent. */
+export function withPriceMultiplierReplacement(
+  config: OcxConfig, provider: string, multiplier: number | null, save: () => void,
+): void {
+  const previous = priceMultiplierReplacements.get(config);
+  priceMultiplierReplacements.set(config, { provider, multiplier });
+  try { save(); }
+  finally {
+    if (previous) priceMultiplierReplacements.set(config, previous);
+    else priceMultiplierReplacements.delete(config);
+  }
+}
+
+function applyPriceMultiplierReplacement(config: OcxConfig): void {
+  const replacement = priceMultiplierReplacements.get(config);
+  if (!replacement) return;
+  if (!Object.hasOwn(config.providers, replacement.provider)) throw new Error("pricing provider was removed before persistence");
+  const provider = config.providers[replacement.provider]!;
+  if (replacement.multiplier === null) delete provider.priceMultiplier;
+  else provider.priceMultiplier = replacement.multiplier;
+}
+
+/** Only a retained snapshot whose picker still matches its baseline can absorb a competing disk edit. */
+export function canRefreshModelChoices(config: OcxConfig): boolean {
+  const base = liveConfigBaseline.get(config);
+  return base !== undefined
+    && !hasPendingConfigTopLevelDeletion(config, "modelDiscovery")
+    && !hasPendingConfigTopLevelDeletion(config, "disabledModels")
+    && deepEqual(config.modelDiscovery, base.modelDiscovery)
+    && deepEqual(config.disabledModels, base.disabledModels)
+    && Object.entries(config.providers).every(([name, provider]) =>
+      Object.hasOwn(base.providers, name) && deepEqual(provider.selectedModels, base.providers[name]?.selectedModels));
 }
 
 /**
@@ -127,6 +194,35 @@ export function adoptPersistedAdvisor(config: OcxConfig, persisted: OcxConfig["a
   if (baseline) baseline.advisor = structuredClone(persisted);
   clearConfigTopLevelDeletionIntent(config, ["advisor"]);
   if (baseline) clearConfigTopLevelDeletionIntent(baseline, ["advisor"]);
+}
+
+/** Rebase only the field read for a conditional recovery write under the config lock. */
+export function adoptPersistedCompactionRecovery(config: OcxConfig, persisted: OcxConfig["compactionRecovery"]): void {
+  const baseline = liveConfigBaseline.get(config);
+  for (const target of baseline ? [config, baseline] : [config]) {
+    // Keep a known absent key rebaseable when a cooperating writer adds it back.
+    target.compactionRecovery = structuredClone(persisted);
+    clearConfigTopLevelDeletionIntent(target, ["compactionRecovery"]);
+  }
+}
+
+/**
+ * Adopt stored combos into the live config and its rebase baseline together. Changing only the
+ * live rows would make a later save treat them as pending live edits and overwrite a newer disk edit.
+ */
+export function adoptPersistedCombos(
+  config: OcxConfig,
+  persisted: Readonly<Record<string, NonNullable<OcxConfig["combos"]>[string]>>,
+  ids: Iterable<string>,
+): void {
+  const baseline = liveConfigBaseline.get(config);
+  for (const id of ids) {
+    const stored = Object.hasOwn(persisted, id) ? persisted[id] : undefined;
+    for (const target of baseline ? [config, baseline] : [config]) {
+      if (stored !== undefined) (target.combos ??= {})[id] = structuredClone(stored);
+      else if (target.combos) delete target.combos[id];
+    }
+  }
 }
 
 /** Adopt the committed telemetry consent subtree without advancing unrelated pending live intent. */
@@ -488,8 +584,14 @@ export function reconcileLiveConfigFromDisk(config: OcxConfig, persistedBaseline
     config as unknown as Record<string, unknown>,
     persistedBaseline as unknown as Record<string, unknown>,
     persisted as unknown as Record<string, unknown>,
-    new Set([...LIVE_TOPOLOGY_KEYS, ...(claudeGuardArmed ? ["claudeCode"] : [])]),
+    new Set([...LIVE_TOPOLOGY_KEYS, ...BATCH_ACCESS_KEYS, ...(claudeGuardArmed ? ["claudeCode"] : [])]),
   );
+  // OAuth reads an already committed policy. Advance its baseline with the live value.
+  const armed = liveConfigBaseline.get(config);
+  if (!hasPendingBatchPolicy(config, armed ?? persistedBaseline)) {
+    copyBatchPolicy(config, persisted);
+    if (armed) copyBatchPolicy(armed, persisted);
+  }
   applyConfigObjectChildDeletions(config, childDeletions);
 
   if (claudeGuardArmed && !pendingLiveClaudeMutation) {
@@ -550,6 +652,8 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
   if (pinError) throw new Error(pinError);
   let published = false;
   const persist = (candidate: OcxConfig): void => {
+    const batchError = openaiBatchConfigError(candidate);
+    if (batchError) throw new Error(batchError);
     if (modelCostReplacements.has(config)) {
       const validation = validateConfigCandidate(candidate);
       if (!validation.ok) throw new Error(validation.error);
@@ -568,6 +672,7 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     const baseline = liveConfigBaseline.get(config);
     let diskDeletedKeys = new Set<string>();
     let persistedSnapshot: OcxConfig | undefined;
+    let batchFromDisk: OcxConfig | undefined;
     if (baseline && onDisk !== undefined) {
       const persistedDiagnostics = configDiagnosticsFromRaw(JSON.stringify(onDisk));
       if (persistedDiagnostics.source === "file") {
@@ -583,10 +688,14 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
             ownConfigValue(config as unknown as Record<string, unknown>, key),
             ownConfigValue(baseline as unknown as Record<string, unknown>, key))) diskDeletedKeys.delete(key);
         }
-        const deletedKeys = new Set([...diskDeletedKeys, ...configRebaseDeletionKeys(config)]);
         const skipped = detached
           ? new Set(["claudeCode"])
           : new Set([...LIVE_TOPOLOGY_KEYS, "claudeCode", CONFIG_REBASE_PROVENANCE_KEY]);
+        for (const key of BATCH_ACCESS_KEYS) skipped.add(key);
+        // Account and provider transactions can restore the entire live object on failure.
+        // Stage this policy on the projection so neither it nor its baseline advances alone.
+        if (!hasPendingBatchPolicy(config, baseline)) batchFromDisk = persistedDiagnostics.config;
+        const deletedKeys = new Set([...diskDeletedKeys, ...configRebaseDeletionKeys(config)]);
         if (!detached) {
           const provenanceExists = configHasRebaseProvenance(config) || configHasRebaseProvenance(persistedDiagnostics.config);
           // Without provenance, disk-only keys remain subject to the legacy whole-
@@ -598,6 +707,14 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
             ...(provenanceExists
               ? Object.keys(persistedDiagnostics.config as unknown as Record<string, unknown>)
               : []),
+            // An absent Reserve value reads as off, so a disk-only value is never left behind.
+            ...RESERVE_CAPABILITY_KEYS,
+            // The CLI can enable recovery while the server still has no recovery section.
+            "compactionRecovery",
+            // A cooperating worker can reserve the first idle window after server startup.
+            "codexQuotaActivationHolds",
+            // The CLI can opt in to Antigravity task delegation while the server still has no agyDelegation section.
+            "agyDelegation",
           ]);
           for (const key of Object.keys(persistedDiagnostics.config as unknown as Record<string, unknown>)) {
             if (!rebaseableKeys.has(key)) skipped.add(key);
@@ -610,6 +727,7 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
           skipped,
         );
         for (const key of deletedKeys) {
+          if (batchFromDisk && (key === "openaiBatch" || key === "openaiBatchAccess")) continue;
           if (!detached && LIVE_TOPOLOGY_KEYS.has(key)) continue;
           delete (config as unknown as Record<string, unknown>)[key];
         }
@@ -620,6 +738,7 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     // Recursive three-way merging preserves sibling rows; explicit PUT/reset
     // replaces only its model after merging, including absent policy fields.
     applyModelCostRowReplacement(config);
+    applyPriceMultiplierReplacement(config);
     if (claudeCodeBaseline.has(config)) {
       if (onDisk !== undefined) {
         const baseline = claudeCodeBaseline.get(config);
@@ -634,13 +753,14 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     const desired = persistedSnapshot && !detachedConfigSnapshots.has(config)
       ? projectLiveTopology(config, persistedSnapshot, reconcileConfigRecord) : config;
     const durableProjection = { ...desired, configRebaseProvenance: projectConfigRebaseProvenance(config).configRebaseProvenance };
+    if (batchFromDisk) copyBatchPolicy(durableProjection, batchFromDisk);
     for (const key of diskDeletedKeys) {
       delete (durableProjection as unknown as Record<string, unknown>)[key];
     }
     if (diskDeletedKeys.size) durableProjection.configRebaseProvenance = { version: 1,
       deletedTopLevelKeys: [...new Set([...configRebaseDeletionKeys(durableProjection), ...diskDeletedKeys])].sort() };
     const provenanceProjection = projectConfigRebaseProvenance(durableProjection);
-    const projectedConfig = projectCustomModelCatalogMigration(
+    const projectedConfig = projectPersistedConfigMigrations(
       onDisk,
       durableProjection,
     );
@@ -661,12 +781,13 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     } else {
       persist(projectedConfig);
     }
-    adoptCustomModelCatalogMigration(config, projectedConfig);
+    adoptPersistedConfigMigrations(config, projectedConfig);
     captureLiveTopologyBaseline(config);
     if (claudeCodeBaseline.has(config)) {
       claudeCodeBaseline.set(config, structuredClone(config.claudeCode));
     }
     if (liveConfigBaseline.has(config)) {
+      if (batchFromDisk) copyBatchPolicy(config, projectedConfig);
       if (projectedConfig.configRebaseProvenance === undefined) delete config.configRebaseProvenance;
       else config.configRebaseProvenance = structuredClone(projectedConfig.configRebaseProvenance);
       liveConfigBaseline.set(config, structuredClone(projectedConfig));

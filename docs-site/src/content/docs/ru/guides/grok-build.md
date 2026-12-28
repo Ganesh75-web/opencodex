@@ -112,6 +112,11 @@ admission token, а управляемый блок не может безопа
 `grok login` / `XAI_API_KEY` сохраняйте для нативных grok-моделей и любых harness-функций, которые
 напрямую обращаются к xAI.
 
+## xAI OAuth возвращает 403 в режиме конфиденциальности Legacy
+
+Если `ocx provider test xai` или запрос Grok сообщает, что аккаунт использует **Legacy (no storage)**, откройте настройки конфиденциальности xAI/Grok, выберите **Privacy Mode** и повторите `ocx provider test xai`. Этот режим также блокирует получение списка моделей и проверку квоты; журнал службы OpenCodex показывает ту же рекомендацию. Существующий вход OAuth можно сохранить.
+Если поток Grok Responses уже начался, а заменяющий запрос получает этот 403, поток завершается с `permission_denied` и той же рекомендацией включить Privacy Mode. Когда Grok входит в комбо Responses, комбо может попробовать другую подходящую модель. Если все подходящие модели исчерпаны, подтверждённая ошибка контекстного окна или применимый ответ о квоте имеет приоритет над рекомендацией Privacy Mode.
+
 ## Ручной рецепт без авторегистрации
 
 Если вы управляете `~/.grok/config.toml` сами — либо opencodex привязан не к loopback, —
@@ -129,12 +134,11 @@ model = "anthropic/claude-opus-4-8"
 model_provider = "opencodex"
 ```
 
-Для прокси, доступного по сети, укажите в `base_url` адрес, до которого `grok` реально может
-дозвониться, и используйте свой admission token:
+Перед передачей токена настройте TLS-фронтенд и используйте его HTTPS URL либо loopback-адрес локального туннеля. Grok сохраняет значение `api_key` в `~/.grok/config.toml`: ограничьте доступ к файлу и не включайте его в систему контроля версий или общие резервные копии.
 
 ```toml
 [model_providers.opencodex]
-base_url = "http://192.168.1.10:10100/v1"   # the reachable host, not 127.0.0.1
+base_url = "https://proxy.example.com/v1"   # configured TLS frontend
 api_backend = "responses"
 api_key = "your-OPENCODEX_API_AUTH_TOKEN"
 

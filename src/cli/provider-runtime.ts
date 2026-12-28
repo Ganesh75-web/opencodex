@@ -1,4 +1,6 @@
 import { contextTierRecordConfigError, modelCapabilitiesConfigError } from "../config/provider-validation";
+import { githubCopilotHostConfigError, normalizeGithubCopilotHost } from "../oauth/github-copilot-host";
+import { isConcreteCodexDaybreakModelId } from "../providers/model-discovery-limits";
 import {
   CliUsageError,
   csv,
@@ -47,11 +49,13 @@ const USAGE = `Usage:
       [--headers <json>] [--enabled <on|off>] [--live-models <on|off>]
       [--retain-models <id,id|->] [--model <id> --text-only]
       [--xai-chat <on|off>] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->]
-      [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--json]
+      [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>]
+      [--github-copilot-host <hostname|->] [--json]
   ocx provider test <name> [--model <id> [--yes]] [--json]
   ocx provider quota [--refresh] [--json]
   ocx provider resets [--limit <n>] [--json]
   ocx provider presets [--json]
+  ocx provider daybreak-models [--json]
   ocx provider account-mode <pool|direct> [--json]
   ocx provider selected <name> [--set <model,model...>] [--clear] [--json]
   ocx provider keychain <name> [status|store|restore] [--json]`;
@@ -78,6 +82,7 @@ async function edit(argv: string[], deps: RuntimeApiDeps): Promise<number> {
   const liveModels = takeBooleanOption(args, "--live-models");
   const allowPrivateNetwork = takeBooleanOption(args, "--allow-private-network");
   const xaiChat = takeBooleanOption(args, "--xai-chat");
+  const githubCopilotHostRaw = takeOption(args, "--github-copilot-host");
   const contextTierValues: string[] = [];
   for (;;) {
     const value = takeOption(args, "--model-context-tier");
@@ -112,6 +117,16 @@ async function edit(argv: string[], deps: RuntimeApiDeps): Promise<number> {
   if (xaiChat !== undefined) {
     if (name !== "xai") throw new CliUsageError("--xai-chat is valid only for provider xai", USAGE);
     patch.xaiResponsesOptIn = !xaiChat;
+  }
+  if (githubCopilotHostRaw !== undefined) {
+    if (name !== "github-copilot") throw new CliUsageError("--github-copilot-host is valid only for provider github-copilot", USAGE);
+    if (githubCopilotHostRaw === "-") {
+      patch.githubCopilotHost = null;
+    } else {
+      const hostError = githubCopilotHostConfigError(githubCopilotHostRaw);
+      if (hostError) throw new CliUsageError(hostError, USAGE);
+      patch.githubCopilotHost = normalizeGithubCopilotHost(githubCopilotHostRaw)!;
+    }
   }
   if (adapter !== undefined) patch.adapter = adapter;
   if (baseUrl !== undefined) patch.baseUrl = baseUrl;
@@ -298,6 +313,18 @@ async function resets(argv: string[], deps: RuntimeApiDeps): Promise<void> {
       : "quota-reset notifications are disabled (set quotaResetNotify.enabled)"];
   printData(result, wantsJson, lines);
 }
+async function daybreakModels(argv: string[], deps: RuntimeApiDeps): Promise<void> {
+  const args = [...argv];
+  const wantsJson = takeFlag(args, "--json");
+  rejectArgs(args, "Usage: ocx provider daybreak-models [--json]");
+  const result = await runtimeRequest<{ models?: unknown }>("/api/providers/daybreak-models", {}, deps);
+  if (!Array.isArray(result?.models) || !result.models.every(isConcreteCodexDaybreakModelId)) {
+    throw new Error("Invalid Daybreak model roster response");
+  }
+  const models = result.models;
+  printData({ models }, wantsJson, models.length ? models : ["No confirmed Daybreak Blue models."]);
+}
+
 async function presets(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   const args = [...argv];
   const wantsJson = takeFlag(args, "--json");
@@ -386,6 +413,7 @@ export async function handleProviderRuntimeCommand(sub: string, argv: string[], 
     quota,
     resets,
     presets,
+    "daybreak-models": daybreakModels,
     "account-mode": accountMode,
     selected,
     keychain,

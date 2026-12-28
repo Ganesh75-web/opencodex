@@ -1,6 +1,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { clearCodexAccountPin } from "../codex/account-priority";
+import { providerConfigSeed } from "../providers/derive";
+import { getProviderRegistryEntry } from "../providers/registry";
+import { markReasoningConfigWrite } from "../providers/user-reasoning-ladders";
 import { getConfigPath, mutatePersistedConfig, readConfigDiagnostics, sanitizeModelCostsForDisplay, saveConfig, validateConfigCandidate, withConfigMutationLockSync } from "../config";
+import { sanitizeModelPriceReferencesForDisplay } from "../config/schema/leaf-validators";
+import { MALFORMED_CODEX_AUTH_METHOD_WARNING } from "../config/load-degrade";
+import { resolveMultiAgentModeByModel } from "../config/multi-agent-surface";
 import { readClientConnectionState } from "../client/state";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
 import { readCliConfigForMutation } from "./config-mutation";
@@ -18,7 +24,8 @@ const USAGE = `Usage:
   ocx config unset <dot.path> [--json]
   ocx config validate [path|-] [--json]
   ocx config export <path|-> [--json]
-  ocx config import <path|-> --yes [--json]`;
+  ocx config import <path|-> --yes [--json]
+Entering v2-plaintext requires: ocx v2 mode v2-plaintext --acknowledge-plaintext-agent-messages`;
 
 /**
  * Keys whose VALUE is a credential and must never be printed by display commands.
@@ -129,6 +136,7 @@ function redact(value: unknown, key = ""): unknown {
   // modelCosts rows are keyed by model id; a pasted API key in a key position
   // must not be echoed back by config show/get (values are already redacted).
   if (key === "modelCosts") return sanitizeModelCostsForDisplay(value);
+  if (key === "modelPriceReferences") return sanitizeModelPriceReferencesForDisplay(value);
   if (Array.isArray(value)) return value.map(item => redact(item));
   if (value && typeof value === "object") {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([childKey, child]) => [childKey, redact(child, childKey)]));
@@ -148,7 +156,9 @@ function pathSegments(path: string): string[] {
  * management listener (`hub.managementIngress`)
  * (`LIVE_TOPOLOGY_KEYS`); `corsAllowOrigins` reaches the running config only when some later live
  * save adopts the file. Saying only "Set <path>." left an operator retrying a refused
- * `ocx hub invite` against the old list. Limited to these keys, so the note never claims a restart
+ * `ocx hub invite` against the old list. `codexAuthMethod` (#8082) is read from the running config by the
+ * Codex login route, so a device-only policy set here would not stop a browser login until a restart.
+ * Limited to these keys, so the note never claims a restart
  * that is not needed.
  */
 export function startupOnlyConfigNotes(path: string): string[] {
@@ -158,6 +168,12 @@ export function startupOnlyConfigNotes(path: string): string[] {
   }
   if (segments[0] === "hub" && (segments.length === 1 || segments[1] === "managementPublicOrigin" || segments[1] === "managementIngress")) {
     return [`A running OpenCodex applies ${segments.join(".")} only when it starts; restart it to use the new value.`];
+  }
+  if (segments[0] === "codexAuthMethod") {
+    return ["A running OpenCodex keeps its previous codexAuthMethod for Codex pool account logins until it restarts; restart it to apply the new value now."];
+  }
+  if (segments[0] === "responseStatePersistence") {
+    return ["A running OpenCodex applies responseStatePersistence only when it starts; restart it to use the new value."];
   }
   return [];
 }
@@ -216,8 +232,8 @@ function normalizeVisionConfig(config: OcxConfig): OcxConfig {
   const vision = config.visionSidecar;
   if (!vision || vision.reasoning === undefined) return config;
   // Keep CLI import/set semantics aligned with the execution path: an omitted or blank model means
-  // the bounded OpenAI vision default, gpt-5.6-luna, not the Dashboard's web-search default.
-  const model = vision.model || "gpt-5.6-luna";
+  // the bounded OpenAI vision default, gpt-6-luna, not the Dashboard's web-search default.
+  const model = vision.model || "gpt-6-luna";
   const normalized = normalizeVisionReasoningForModel(model, vision.reasoning);
   if (normalized === undefined) delete vision.reasoning;
   else vision.reasoning = normalized;
@@ -228,6 +244,18 @@ function validate(value: unknown): OcxConfig {
   const result = validateCandidate(value);
   if (!result.ok) throw new CliUsageError(result.error);
   return normalizeVisionConfig(result.config);
+}
+
+function requireDedicatedPlaintextTransition(current: OcxConfig, candidate: OcxConfig): void {
+  if (candidate.multiAgentMode === "v2-plaintext" && current.multiAgentMode !== "v2-plaintext") {
+    throw new CliUsageError("Entering v2-plaintext requires ocx v2 mode v2-plaintext --acknowledge-plaintext-agent-messages. Task text may remain in history, provider requests and debug state. Complete that transition before restoring a config with this mode.");
+  }
+  const stored = resolveMultiAgentModeByModel(current);
+  for (const [model, mode] of resolveMultiAgentModeByModel(candidate)) {
+    if (mode === "v2-plaintext" && stored.get(model) !== "v2-plaintext") {
+      throw new CliUsageError("A v2-plaintext model entry requires ocx v2 model-mode <model> v2-plaintext --acknowledge-plaintext-agent-messages. Task text may remain in history, provider requests and debug state. Complete that transition before restoring a config with this entry.");
+    }
+  }
 }
 
 export async function handleConfigCommand(argv: string[]): Promise<number> {
@@ -281,6 +309,9 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
       if (pathSegments(path)[0] === "telemetry") {
         throw new CliUsageError("telemetry cannot be modified via ocx config; use `ocx telemetry enable` or `ocx telemetry disable`", USAGE);
       }
+      if (pathSegments(path)[0] === "agyDelegation") {
+        throw new CliUsageError("agyDelegation cannot be modified via ocx config; use `ocx agy-task enable`, `ocx agy-task disable`, or `ocx agy-task config`", USAGE);
+      }
       // #1835/#1838: the read used to happen OUTSIDE the mutation lock, so a concurrent
       // edit landing between it and the save was reverted by this whole-snapshot write.
       // `mutatePersistedConfig` reruns this callback against the latest validated disk
@@ -292,7 +323,12 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
         const before = JSON.stringify(fresh);
         const candidate = structuredClone(fresh) as unknown as Record<string, unknown>;
         setPath(candidate, path, raw === undefined ? undefined : parseValue(raw), action === "unset");
+        markReasoningConfigWrite(candidate, pathSegments(path), action === "unset", fresh.providers, name => {
+          const preset = getProviderRegistryEntry(name);
+          return preset && providerConfigSeed(preset).modelReasoningEfforts;
+        });
         const config = validate(candidate);
+        requireDedicatedPlaintextTransition(fresh, config);
         savedValue = action === "unset" ? null : getPath(config, path);
         // Setting the order here is the operator restating it, exactly as through
         // `ocx account priority` or the management route, so it releases the manual pin
@@ -327,13 +363,20 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
     if (action === "validate") {
       const path = args.shift();
       rejectArgs(args, USAGE);
-      const result = path ? validateCandidate(loadInput(path)) : (() => {
-        const diagnostics = readConfigDiagnostics();
-        if (diagnostics.error) return { ok: false as const, error: diagnostics.error };
-        return validateCandidate(diagnostics.config);
-      })();
-      printData(result.ok ? { ok: true, source: path ?? getConfigPath() } : result, wantsJson,
-        [result.ok ? "Config is valid." : `Config is invalid: ${result.error}`]);
+      const diagnostics = path ? undefined : readConfigDiagnostics();
+      const result = diagnostics?.error
+        ? { ok: false as const, error: diagnostics.error }
+        : validateCandidate(path ? loadInput(path) : diagnostics?.config);
+      // General diagnostics can include file contents. Validate emits only the fixed policy warning.
+      const warnings = diagnostics?.warnings?.includes(MALFORMED_CODEX_AUTH_METHOD_WARNING)
+        ? [MALFORMED_CODEX_AUTH_METHOD_WARNING] : [];
+      printData({
+        ...(result.ok ? { ok: true, source: path ?? getConfigPath() } : result),
+        ...(warnings.length ? { warnings } : {}),
+      }, wantsJson, [
+        result.ok ? (warnings.length ? "Config is usable with warnings." : "Config is valid.") : `Config is invalid: ${result.error}`,
+        ...warnings.map(warning => `Warning: ${warning}`),
+      ]);
       if (!result.ok) outcome = 1;
       return;
     }
@@ -357,13 +400,21 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
       if (!yes) throw new CliUsageError("import requires --yes", USAGE);
       rejectArgs(args, USAGE);
       await withConfigDirHardeningSettled(getConfigDir(), () => {
+        // Reject invalid authority before lock preparation creates coordination files.
         const current = readCliConfigForMutation();
         const rawInput = loadInput(path);
         if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) && Object.hasOwn(rawInput, "telemetry")) {
           delete (rawInput as Record<string, unknown>).telemetry;
           console.warn("Note: ignored telemetry block during config import; use `ocx telemetry` to manage telemetry consent.");
         }
+        if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) && Object.hasOwn(rawInput, "agyDelegation")) {
+          delete (rawInput as Record<string, unknown>).agyDelegation;
+          console.warn("Note: ignored agyDelegation block during config import; use `ocx agy-task` to manage Antigravity task delegation consent.");
+        }
         const imported = validate(rawInput);
+        // Do not hold the shared lock while reading stdin. Recheck the live mode and
+        // the active client connection, then save in the same synchronous transaction;
+        // saveConfig reuses this transaction.
         withConfigMutationLockSync(() => {
           const client = readClientConnectionState();
           if (client.kind === "connected" && (imported.runtimeRole !== "client"
@@ -376,6 +427,13 @@ export async function handleConfigCommand(argv: string[]): Promise<number> {
           } else {
             delete imported.telemetry;
           }
+          const inLockCurrent = readCliConfigForMutation();
+          if (inLockCurrent.agyDelegation !== undefined) {
+            imported.agyDelegation = structuredClone(inLockCurrent.agyDelegation);
+          } else {
+            delete imported.agyDelegation;
+          }
+          requireDedicatedPlaintextTransition(inLockCurrent, imported);
           saveConfig(imported);
         });
       });

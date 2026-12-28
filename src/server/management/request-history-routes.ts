@@ -16,12 +16,14 @@ import {
   requestHistoryRowById,
   REQUEST_HISTORY_MAX_PAGE_SIZE,
 } from "../../routing/history/indexer";
-import { InvalidCursorError } from "../../routing/history/cursor";
+import { decodeHistoryCursor, InvalidCursorError } from "../../routing/history/cursor";
 import { requestLogEntryFromPersistedUsage } from "../request-log";
-import { requestLogDto } from "./shared";
+import { publicLogUsage, requestLogDto } from "./shared";
+import { historyResponse } from "./history-response";
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
 import type { PersistedUsageEntry } from "../../usage/log";
+import { parseClassifierStageFilter, type ClassifierStageFilter } from "../../usage/classifier-stage";
 
 function parseQueryInt(raw: string | null): number | undefined | "invalid" {
   if (raw === null) return undefined;
@@ -43,10 +45,20 @@ function finalAttemptTarget(entry: PersistedUsageEntry): { provider: string; mod
 }
 
 export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promise<Response | null> {
+  if (!ctx.url.pathname.startsWith("/api/request-history")) return null;
+  return historyResponse(ready => readRequestHistory(ctx, ready), ctx.req, ctx.config);
+}
+
+async function readRequestHistory(ctx: ManagementContext, ready: () => Promise<void>): Promise<Response | null> {
   const { url, req, config } = ctx;
-  if (!url.pathname.startsWith("/api/request-history")) return null;
 
   if (url.pathname === "/api/request-history" && req.method === "GET") {
+    let classifierStage: ClassifierStageFilter | undefined;
+    try {
+      classifierStage = parseClassifierStageFilter(url.searchParams.getAll("classifierStage"));
+    } catch {
+      return jsonResponse({ error: { code: "invalid_classifier_stage", message: "classifierStage must be specified once as all, stage1, or stage2" } }, 400, req, config);
+    }
     const statusRaw = parseQueryInt(url.searchParams.get("status"));
     if (statusRaw === "invalid") {
       return jsonResponse({ error: { code: "invalid_status", message: "status must be an integer from 100 to 599" } }, 400, req, config);
@@ -89,7 +101,10 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
     }
     const cursor = url.searchParams.get("cursor");
     try {
+      if (cursor !== null && decodeHistoryCursor(cursor) === null) throw new InvalidCursorError();
+      await ready();
       const page = await queryRequestHistory({
+        classifierStage,
         provider: url.searchParams.get("provider")?.trim() || undefined,
         model: url.searchParams.get("model")?.trim() || undefined,
         requestedModel: url.searchParams.get("requestedModel")?.trim() || undefined,
@@ -111,9 +126,11 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
         entries: page.rows.map(row => requestLogDto(requestLogEntryFromPersistedUsage(row), { includeDecodeRate: false })),
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         hasMore: page.hasMore,
+        ...(classifierStage !== undefined ? { classifierStage } : {}),
         index: {
           schemaVersion: page.meta.schemaVersion,
           indexedRows: page.meta.indexedRows,
+          indexedOffset: page.meta.indexedOffset,
           sourceSize: page.meta.sourceSize,
           sourceMtimeMs: page.meta.sourceMtimeMs,
           builtAtMs: page.meta.builtAtMs,
@@ -142,6 +159,7 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
       if (!requestId || requestId.includes("/")) {
         return jsonResponse({ error: { code: "not_found", message: "unknown request" } }, 404, req, config);
       }
+      await ready();
       const entry = await requestHistoryRowById(requestId);
       if (!entry) {
         return jsonResponse({ error: { code: "not_found", message: "unknown request" } }, 404, req, config);
@@ -156,7 +174,7 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
         affinity: entry.affinity
           ? { move: entry.affinity, reason: entry.affinityReason ?? null }
           : null,
-        attemptSequence: entry.attempts ?? [],
+        attemptSequence: entry.attempts?.map(attempt => ({ ...attempt, ...publicLogUsage(attempt.usage) })) ?? [],
         outcome: {
           status: entry.status,
           ...(entry.terminalStatus ? { terminalStatus: entry.terminalStatus } : {}),
@@ -187,6 +205,7 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
     if (!requestId || requestId.includes("/")) {
       return jsonResponse({ error: { code: "not_found", message: "unknown request" } }, 404, req, config);
     }
+    await ready();
     const entry = await requestHistoryRowById(requestId);
     if (!entry) {
       return jsonResponse({ error: { code: "not_found", message: "unknown request" } }, 404, req, config);

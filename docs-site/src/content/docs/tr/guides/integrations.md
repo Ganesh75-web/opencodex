@@ -119,6 +119,19 @@ opencodex bunları kendi ortamından okur. Ağ geçidiniz bir profil veya taşı
 bir ev dizini ile çalışıyorsa, opencodex'i aynı değişkenler ayarlanmış olarak
 başlatın; aksi takdirde doğru şekilde farklı bir kurulumu takip eder.
 
+## Orca
+
+Windows x64 üzerinde OpenCodex’i npm veya kaynak koddan çalıştırıyorsanız yönlendirme sayfasındaki **Orca** sekmesini veya Codex’in yanındaki **Orca** kartını açın. Çalışmanızı tamamlayıp Orca’yı tamamen kapatın. Vekil sunucu ayarını seçip **Orca’yı aç** düğmesine basın. Değişiklik, bu düğmeyle bir sonraki açılışta uygulanır. Açık oturumlar etkilenmez.
+
+Bu düğmeyle Orca’yı başlattığınızda OpenCodex kendi Bun sürümünü kullanarak `<OPENCODEX_HOME>/orca-launcher/` altında özel bir yardımcı program derler. Önceki sürümü değiştirmek için yaklaşık 350 MB boş alan ayırın. Bağımsız çalıştırılabilir OpenCodex sürümü Codex ayarlarını paylaşır.
+
+Kullanım menüsünde yerel bilgisayarı seçin. Uzak bilgisayar kendi kullanımını gösterir.
+
+- **Açık** konumunda Orca içindeki Codex sohbetleri OpenCodex üzerinden geçer. Varsayılan hesabın panelinde beş saatlik ve haftalık dönemler için kapasiteye göre ağırlıklandırılmış toplam GPT kullanımı gösterilir. Güncel toplam yoksa ilgili hesabın değeri korunur. Toplamın ortak sıfırlama saati yoktur. Plan, sıfırlama kredileri ve kısıtlar hesaba aittir.
+- **Kapalı** konumunda Codex yönlendirmesi açık olsa bile ChatGPT’ye doğrudan bağlanılır ve varsayılan hesabın kullanımı gösterilir.
+
+Yerel bağımsız panel, kullanıcıya özel standart Orca ve npm Codex kurulumları ve varsayılan ChatGPT sağlayıcısı gerekir. Normal açılışta Orca’nın seçtiği [Codex dizini](/tr/guides/codex-integration/) kullanılır. **Codex ile ortak** başlatıcının kullanılamadığını gösterir. Orca dosyaları, kısayollar ve genel ayarlar değişmez. Uzak makineler, WSL ve özel sağlayıcılar desteklenmez. Orca isteklerini kullanım ve günlükler sayfalarında görebilirsiniz.
+
 ## Diğer beş yüzey anahtar değildir
 
 **API Anahtarları (API Keys)** opencodex'in kendi kimlik bilgilerini yönetir ve
@@ -159,11 +172,11 @@ normalleştirilebilir. İstisna, JSON'un birebir yeniden yazamayacağı şeylerd
 büyük bir tam sayı ya da sıfıra çökecek kadar küçük bir sayı), `-0`, aynı
 nesnede iki kez yazılmış bir anahtar veya 1000 seviyeden derin iç içe geçme —
 bu durumda anahtar kilitlenir, böylece
-hiçbir şey sessizce değiştirilmez veya düşürülmez. **OMP** de yanındaki
-düzenlemelerden etkilenmez, ama başka bir nedenle: writer'ı yalnızca kendi
-`providers.opencodex` aralığını bayt bayt yamalar, dosyanın geri kalanı hiçbir
-zaman yeniden yazılmaz. Yorum taşıyabilen diğer biçimlerde (Hermes, OpenClaw,
-Kimi Code, gjc, MiniMax Code, Raycast — bütün belge olarak yazılan YAML, JSON5 ve TOML) veya
+hiçbir şey sessizce değiştirilmez veya düşürülmez. **OMP**, **DSH**, **Hermes** ve **Kimi Code** de yanındaki
+düzenlemelerden etkilenmez, ama başka bir nedenle: writer'ları yalnızca kendi
+yönetilen aralıklarını bayt bayt yamalar, dosyanın geri kalanı hiçbir
+zaman yeniden yazılmaz. Yorum taşıyabilen diğer biçimlerde (OpenClaw,
+gjc, MiniMax Code, Raycast — bütün belge olarak yazılan YAML ve JSON5) veya
 kendi girdilerimiz düzenlenmişse, anahtar kilitlenir ve hangi düzenlemelerin
 size ait olduğunu tahmin etmek yerine devre dışı bırakmayı reddeder.
 
@@ -193,16 +206,17 @@ sayfasında değiştirilir.
 ## Dürüstçe ne beklenmeli?
 
 **Biçimlendirme genellikle korunmaz.** Uygulama işlemi bir yapılandırmayı
-ayrıştırır ve geri yazar, bu nedenle JSON, JSON5 ve TOML yeniden
-biçimlendirilebilir ve JSON5 veya TOML içindeki yorumlar kaybolur. OMP ve DSH
-istisnadır: OMP YAML yazıcısı yalnızca `providers.opencodex` bölümünü yamalar.
+ayrıştırır ve geri yazar, bu nedenle JSON ve JSON5 yeniden
+biçimlendirilebilir ve JSON5 içindeki yorumlar kaybolur. OMP, DSH, Hermes ve Kimi Code
+istisnadır: OMP ve Hermes YAML yazıcıları yalnızca `providers.opencodex` bölümünü yamalar.
 DSH yazıcısı, Desktop profili varsa `$DSH_HOME/profiles/desktop/cordis.patch.yml` içindeki
 `[id=llm-pi-ai].config.providers.opencodex` satırını, profil yoksa
 `$DSH_HOME/settings.yaml` içindeki `llm-pi-ai.providers.opencodex` bölümünü yamalar;
 ilgisiz sağlayıcı yorumlarını ve biçimlendirmesini bayt bayt korur. Bu tam
 kaynak aralığı güvenli bir şekilde tanımlanamazsa işlem bunun yerine reddeder.
+Kimi Code yazıcısı `config.toml` içinde yalnızca kendi `[providers.opencodex]` ve `[models."opencodex/…"]` tablolarını değiştirir, yorumları ve `[[hooks]]` tablolarını korur; bu tablolar başka bir biçimde yazılmışsa reddeder.
 Diğer istemciler için önceki dosya baytlarına ihtiyacınız olduğunda Geri
-Yükle'yi kullanın: anlık görüntü birebir bir kopyadır.
+Yükle'yi kullanın: anlık görüntü birebir bir kopyadır. GitHub Copilot Desktop App bunun istisnasıdır: Geri Al yalnızca yönetilen sağlayıcı ve model satırlarını geri yükler. Veritabanının tamamını kurtarabilmek için ayrı bir SQLite yedeği alın.
 
 **Bir değer aslına sadık kalınarak yeniden yazılamıyorsa anahtar bunun yerine
 reddeder.** Gidiş-dönüş, bu formatların pratikte kullandığı değer türlerini

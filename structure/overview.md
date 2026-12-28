@@ -119,8 +119,8 @@ still cover the rule, which is a judgement only review makes.
 - **INV-OPENAI-01** — OpenAI has one `openai` Codex-login provider with Pool(default)/Direct modes
   and a separate `openai-apikey`; see [`openai-tiers.md`](providers/openai-tiers.md).
   Enforced by `tests/adapters/openai/openai-provider-option.test.ts`.
-- **INV-AGENT-01** — Codex `spawn_agent` visibility depends on the first five featured catalog
-  entries.
+- **INV-AGENT-01** — Codex `spawn_agent` visibility depends on the first sixteen featured catalog
+  entries (`MAX_SUBAGENT_MODELS`).
   Enforced by `tests/codex-integration/catalog-full-picker-order.test.ts`.
 - **INV-AUTH-01** — The management plane (`/api/*`) and the data plane (`/v1/*`) never share an
   admission credential.
@@ -146,6 +146,12 @@ still cover the rule, which is a judgement only review makes.
   unchanged. The service-stop and uninstall paths of the same promise are covered
   separately in `tests/cli/restore-completes-shared-teardown.test.ts` and are not bound to this id.
   Enforced by `tests/codex-integration/codex-catalog-restore.test.ts`.
+- **INV-RESTORE-02** — Restore never reverts a `config.toml` change made after injection: every
+  stop, recovery and disconnect path removes only OpenCodex's own keys, a whole saved original is
+  replayed only over the byte-identical injected file, and a write that lands before the final
+  pre-rename comparison is refused, never overwritten (one landing between that comparison and the
+  rename is not detectable); see [codex-home.md](codex-home.md#codex-home).
+  Enforced by `tests/codex-integration/codex-restore-later-edits.test.ts`.
 - **INV-TESTS-01** — `tests/` is organised by domain (`tests/<domain>/`, mirroring `src/`); the explicit map
   is `scripts/test-layout/layout.json` plus its `explicitShards` sibling maps, with regex seeds and migration state in
   `scripts/test-layout/seeds.json`, and `tests/test-layout.test.ts` rejects a test outside its
@@ -184,7 +190,7 @@ still cover the rule, which is a judgement only review makes.
   A proxy replay refusal is one such fact: the deferred HTTP logger in `src/server/relay.ts` and
   the client WebSocket handler in `src/server/index/websocket-handler.ts` read the in-process
   `isReplayRefusalResponse` marker and pass a synthetic `transport-ambiguous` cause
-  hint, so its 429 keeps the `upstream_reset_replay_refused` code but is never attributed as a
+  hint, so an `upstream_reset_replay_refused` response is never attributed as a
   provider rate limit. Combo failure rebuilds carry the marker and stamp the adopted child
   attempt before finalization; refusal-like provider text alone cannot establish it.
   Enforced by `tests/lib/failure-attribution.test.ts`.
@@ -256,7 +262,8 @@ processes are one logical runner, while each process still installs its own isol
 guards. The workflow contract and process bounds live in
 [`ops/cross-platform-ci.md`](ops/cross-platform-ci.md).
 
-`structure/manifest.json` declares both source-review coverage and cross-cutting contract authority.
+`structure/manifest.json`, with the per-tier doc files it lists, declares both source-review coverage
+and cross-cutting contract authority.
 `scripts/structure-ssot.ts` validates that topology, and generated `structure/INDEX.md` publishes it.
 The [structure rules](AGENTS.md#the-source-to-doc-map) define when review requires a content edit;
 contract authority never reduces the source map's many-to-many review fan-out.
@@ -322,3 +329,7 @@ manual and automatic triggers, while subsequent turns keep their conversation se
   Enforced by `tests/clients/link-ocx-child-conformance.test.ts`.
 - **INV-LINK-CHILD-OPS-01** — A Home without links starts no Child-ops timer and loads no Child-ops host or scheduler (route modules loaded by status, DELETE or policy reads may import `child-policy` statically); the host starts when the link listener owns its socket and stops when it closes.
   Enforced by `tests/lab/link-child-ops-no-timer.test.ts`.
+- **INV-LINK-EPHEMERAL-01** — An ephemeral lease link (link.ephemeral/1) is admitted only on the link ingress, by the key fingerprint in its own record; the previous generation's key is refused from the write that replaces it and an expired lease from its expiry instant, and no step of issue, replacement, expiry or sweep runs ssh or writes a tombstone.
+  Enforced by `tests/server/link-ephemeral-home.test.ts`.
+- **INV-LINK-CODEX-ROUTING-01** — A per-link Codex routing override (link.codex-routing/1) changes only `links.json`: setting, clearing or reading it never runs the Home's Codex injection or writes the Home's config, Codex `config.toml` or settings document, and `GET /v1/link-management/codex-routing` answers only the one unexpired link the admitting key belongs to, never a link a header or query names.
+  Enforced by `tests/server/link-codex-routing-home.test.ts`.

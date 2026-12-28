@@ -100,6 +100,19 @@ opencodex lit ces variables dans son propre environnement. Si votre passerelle u
 dossier personnel déplacé, lancez opencodex avec les mêmes variables ; sinon, il suivra correctement une
 autre installation.
 
+## Orca
+
+Sous Windows x64, si vous lancez OpenCodex depuis npm ou les sources, ouvrez **Orca** dans la page de routage ou utilisez sa carte à côté de Codex. Terminez vos tâches et quittez complètement Orca. Réglez le proxy et cliquez sur **Ouvrir Orca**. Le réglage s’applique à la prochaine ouverture par ce bouton. Les sessions en cours continuent.
+
+Au lancement d’Orca depuis ce bouton, OpenCodex utilise son propre moteur Bun pour créer un exécutable privé dans `<OPENCODEX_HOME>/orca-launcher/`. Prévoyez environ 350 Mo d’espace libre pour le remplacement. La version autonome compilée partage le routage de Codex.
+
+Sélectionnez l’ordinateur local dans le menu d’utilisation. Chaque ordinateur distant affiche sa propre consommation.
+
+- **Activé**, le proxy achemine les discussions Codex intégrées via OpenCodex. Le compte par défaut affiche l’utilisation globale de GPT pondérée par capacité sur cinq heures ou une semaine si les données sont récentes. À défaut, la valeur du compte est conservée. Il n’y a pas de réinitialisation commune. Le forfait, les crédits de réinitialisation et les restrictions restent propres au compte.
+- **Désactivé**, Orca se connecte directement à ChatGPT et affiche l’utilisation du compte par défaut, même si le routage de Codex est activé.
+
+Ce mode nécessite le tableau de bord local autonome, les installations standard par utilisateur d’Orca et de Codex via npm et le fournisseur ChatGPT par défaut. Une ouverture normale utilise le [dossier Codex](/fr/guides/codex-integration/) choisi par Orca. **Partagé avec Codex** indique que le lanceur est indisponible. Les fichiers Orca, les raccourcis et les réglages globaux restent intacts. Les hôtes distants, WSL et les fournisseurs personnalisés ne sont pas pris en charge. Les requêtes identifiées comme provenant d’Orca apparaissent dans l’utilisation et les journaux.
+
 ## Les cinq autres surfaces ne sont pas des commutateurs
 
 **Clés API** gère les propres identifiants d'opencodex et n'est donc pas un client. **Codex CLI** est relié
@@ -129,10 +142,10 @@ l'actualisation fusionne les changements autour de vos entrées et les conserve,
 comme `1e999`, un nombre qu'une réécriture arrondirait (un très grand entier ou une valeur si petite qu'elle
 deviendrait zéro), `-0`, une même clé écrite deux fois dans un objet ou une imbrication de plus de 1000
 niveaux. Dans ces cas, le commutateur est verrouillé afin que rien ne soit modifié ou supprimé silencieusement.
-**OMP, DSH et Hermes** ne sont pas affectés non plus par les modifications voisines, mais pour une autre raison : leurs outils
-d'écriture ne modifient, octet par octet, que leur propre plage `providers.opencodex` ; le reste du fichier
+**OMP, DSH, Hermes et Kimi Code** ne sont pas affectés non plus par les modifications voisines, mais pour une autre raison : leurs outils
+d'écriture ne modifient, octet par octet, que leurs propres plages gérées ; le reste du fichier
 n'est jamais réécrit. Pour les autres formats susceptibles de contenir des commentaires (OpenClaw,
-Kimi Code, gjc, MiniMax Code et Raycast — documents YAML, JSON5 et TOML réécrits en entier), ou lorsque les propres entrées
+gjc, MiniMax Code et Raycast — documents YAML et JSON5 réécrits en entier), ou lorsque les propres entrées
 d'opencodex ont été modifiées, le commutateur se verrouille et la désactivation est refusée plutôt que de
 deviner quelles modifications vous appartiennent.
 
@@ -162,10 +175,10 @@ remplace depuis la page de ce profil.
 ## À quoi s'attendre, en toute transparence
 
 **Le formatage n'est généralement pas préservé.** L'application analyse une configuration avant de la
-réécrire ; JSON, JSON5 et TOML peuvent donc être reformatés, et les commentaires JSON5 ou TOML sont perdus.
-OMP et DSH font exception : leurs outils d’écriture YAML ne modifient que le fragment géré. Pour OMP, il s’agit de `providers.opencodex` ; pour DSH, de `[id=llm-pi-ai].config.providers.opencodex` dans le patch Desktop, ou de `llm-pi-ai.providers.opencodex` dans `settings.yaml` uniquement si le profil Desktop est absent. Ils préservent octet par octet les commentaires et le formatage des fournisseurs sans rapport. Si la plage source exacte ne peut pas être identifiée de manière
-sûre, l'opération est refusée. Pour les autres clients, utilisez **Restaurer** lorsque vous avez besoin des
-octets précédents du fichier : l'instantané en est une copie exacte.
+réécrire ; JSON et JSON5 peuvent donc être reformatés, et les commentaires JSON5 sont perdus.
+OMP, DSH, Hermes et Kimi Code font exception. Les outils d’écriture YAML d’OMP, de Hermes et de DSH ne modifient que le fragment géré. Pour OMP et Hermes, il s’agit de `providers.opencodex` ; pour DSH, de `[id=llm-pi-ai].config.providers.opencodex` dans le patch Desktop, ou de `llm-pi-ai.providers.opencodex` dans `settings.yaml` uniquement si le profil Desktop est absent. Ils préservent octet par octet les commentaires et le formatage des fournisseurs sans rapport. Si la plage source exacte ne peut pas être identifiée de manière
+sûre, l'opération est refusée. L'outil d'écriture de Kimi Code ne remplace que ses propres tables `[providers.opencodex]` et `[models."opencodex/…"]` dans `config.toml`, conserve les commentaires et les tables `[[hooks]]`, et refuse si ces tables sont écrites autrement. Pour les autres clients, utilisez **Restaurer** lorsque vous avez besoin des
+octets précédents du fichier : l'instantané en est une copie exacte, sauf pour GitHub Copilot Desktop App : son Annuler ne restaure que les lignes gérées du fournisseur et des modèles. Pour pouvoir récupérer toute la base de données, faites une sauvegarde SQLite séparée.
 
 **Si une valeur ne peut pas être réécrite fidèlement, le commutateur refuse l'opération.** L'aller-retour
 couvre les types de valeurs que ces formats emploient en pratique. Lorsqu'il ne le peut pas — par exemple

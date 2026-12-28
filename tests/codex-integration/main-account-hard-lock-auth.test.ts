@@ -41,7 +41,7 @@ import {
 import { mapCodexAuthContextErrorToResponse } from "../../src/server/responses/codex-auth-error";
 import { handleResponses } from "../../src/server/responses/core";
 import { handleResponsesCompact } from "../../src/server/responses/compact";
-import { setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
+import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import type { OcxConfig } from "../../src/types";
 import { COLD_SPAWN_WARMUP_HOOK_BUDGET_MS, warmModuleGraph } from "../helpers/cold-spawn-warmup";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -138,6 +138,7 @@ beforeEach(() => {
   process.env.OPENCODEX_HOME = home;
   process.env.CODEX_HOME = home;
   setIcaclsRunnerForTests(() => ({ success: true, exitCode: 0, timedOut: false, stdout: "" }));
+  setAsyncIcaclsRunnerForTests(async () => ({ success: true, exitCode: 0, timedOut: false, stdout: "" }));
   resetMainCodexAccountIdentityTrackingForTests();
   clearAccountQuota();
   clearThreadAccountMap();
@@ -161,6 +162,7 @@ afterEach(() => {
   resetMainCodexAccountIdentityTrackingForTests();
   mainAccount.setMainAccountPlan(null);
   setIcaclsRunnerForTests(null);
+  setAsyncIcaclsRunnerForTests(null);
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
   if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -236,6 +238,9 @@ describe("main quota policy at native admission", () => {
       const belowHardLock = scenario === "owned-97";
       const quota = { weeklyPercent: scenario === "owned-97" ? 97 : scenario === "owned-98" ? 98 : 99,
         updatedAt: Date.now() - 7 * 60 * 60_000 };
+      // The first refusal on the hours-old restored tuple reads usage once (#8113); the fixture
+      // answers with a reading that still blocks, which then replaces the restored tuple.
+      const freshBlock = expect.objectContaining({ shortPercent: 99, weeklyPercent: 99 });
       const identityKey = createHash("sha256").update("opencodex-main-quota-v1\0").update(restoredId).digest("hex");
       if (scenario.startsWith("invalid-") || scenario === "mismatched-identity") {
         writeFileSync(join(home, "auth.json"), JSON.stringify({ tokens: {
@@ -278,6 +283,8 @@ describe("main quota policy at native admission", () => {
       expect(result.before).toMatchObject({ matched: false, policy: null, tokenReads: 0 });
       expect(result.listeners[0].tokenReads).toBe(0);
       expect(result.unexpectedNetwork).toEqual([]);
+      // Only a hard-lock refusal reads usage, once, because the restored reading is hours old.
+      expect(result.usageReads).toBe(result.response.hardLockError ? 1 : 0);
       expect(result.policyReadsPinned).toBe(true);
       expect(result.beforePrimaryUpstreamCalls).toBe(scenario === "retained-unknown-binding" ? 3 : 0);
       const unowned = scenario === "foreign" || scenario === "unknown";
@@ -298,7 +305,9 @@ describe("main quota policy at native admission", () => {
         expect(result.response.status).toBe(200);
         expect(result.primaryUpstreamCalls).toBe(1);
       } else {
-        expect(result.after).toMatchObject({ matched: true, policy: quota });
+        // Only retained-unknown-binding refuses before `after` is observed.
+        expect(result.after).toMatchObject({ matched: true,
+          policy: scenario === "retained-unknown-binding" ? freshBlock : quota });
         expect(result.response.status).toBe(belowHardLock ? 200 : 429);
         expect(result.primaryUpstreamCalls).toBe(belowHardLock ? 1 : 0);
         if (!belowHardLock) expect(result.response.hardLockError).toBe(true);
@@ -341,8 +350,8 @@ describe("main quota policy at native admission", () => {
       if (scenario === "retained-unknown-binding") {
         expect(result.retainedUnknown.map((entry: { kind: string }) => entry.kind))
           .toEqual(["malformed", "conflicting", "conflicting-tokens"]);
-        for (const entry of result.retainedUnknown) {
-          expect(entry.observed).toMatchObject({ matched: true, policy: quota });
+        for (const [index, entry] of result.retainedUnknown.entries()) {
+          expect(entry.observed).toMatchObject({ matched: true, policy: index === 0 ? quota : freshBlock });
           expect(entry.main).toMatchObject({ status: 429, hardLockError: true });
           expect(entry.other.status).toBe(200);
         }
@@ -417,7 +426,7 @@ describe("main quota policy at native admission", () => {
     expect(headersForCodexAuthContext(new Headers(), context, cfg).get("authorization")).toBe(`Bearer ${bearer()}`);
   });
 
-  test("use-remaining admits selected main at 95 and still blocks materialization at 100", async () => {
+  test("use-remaining admits at 100 with credits-off guard independent", async () => {
     const cfg = accountZeroConfig();
     cfg.codexUseRemainingQuotaAccountIds = [MAIN];
     quota(95);
@@ -425,7 +434,7 @@ describe("main quota policy at native admission", () => {
     expect(context.kind).toBe("main-pool");
     expect(headersForCodexAuthContext(new Headers(), context, cfg).get("authorization")).toBe(`Bearer ${bearer()}`);
     quota(100);
-    expect(() => headersForCodexAuthContext(new Headers(), context, cfg)).toThrow(CodexMainAccountHardLockError);
+    expect(() => headersForCodexAuthContext(new Headers(), context, cfg)).toThrow(CodexMainAccountCreditsOffError);
     cfg.codexMainAccountHardLock = false;
     expect(() => headersForCodexAuthContext(new Headers(), context, cfg)).toThrow(CodexMainAccountCreditsOffError);
     expect(cfg.creditCodexAccountIds).toBeUndefined();
@@ -434,7 +443,7 @@ describe("main quota policy at native admission", () => {
   test("use-remaining admits caller-owned Direct main until preference is revoked", async () => {
     const cfg = accountZeroConfig();
     cfg.codexUseRemainingQuotaAccountIds = [MAIN];
-    observeMainQuotaCredential(bearer(), accountId); quota(95);
+    observeMainQuotaCredential(bearer(), accountId); quota(99);
     forbidPhysicalReads();
     await expect(resolveCodexAuthContext(caller(), cfg, "direct")).resolves.toMatchObject({ kind: "main" });
     cfg.codexUseRemainingQuotaAccountIds = [];
@@ -655,7 +664,7 @@ describe("main quota policy at native admission", () => {
     for (const model of ["gpt-5.6-sol", "fixture-native/gpt-5.6-sol"]) {
       const blocked = await post(model);
       expect(blocked.status).toBe(429);
-      expect(await blocked.text()).toContain("codexMainAccountHardLock");
+      expect(await blocked.text()).toContain("main-account protection in Settings");
     }
     expect(sends).toEqual([]);
     const keyed = await post("independent/fixture-model");
@@ -694,7 +703,7 @@ describe("main quota policy at native admission", () => {
 
     const blocked = await post("gpt-5.6-sol");
     expect(blocked.status).toBe(429);
-    expect(await blocked.text()).toContain("codexMainAccountHardLock");
+    expect(await blocked.text()).toContain("main-account protection in Settings");
     expect(sends).toEqual([]);
     const keyed = await post("openai-apikey/gpt-5.6-sol");
     expect(keyed.status).toBe(200);
@@ -720,11 +729,11 @@ describe("main quota policy at native admission", () => {
     const error = new CodexMainAccountHardLockError();
     expect(error).toBeInstanceOf(CodexAccountCooldownError);
     expect(shouldMarkAccountNeedsReauthForCodexAuthFailure(error)).toBe(false);
-    expect(cooldownErrorMessage(error)).toContain("codexMainAccountHardLock");
+    expect(cooldownErrorMessage(error)).toContain("main-account protection in Settings");
     expect(cooldownErrorMessage(error)).not.toContain("clear-cooldown");
     const response = mapCodexAuthContextErrorToResponse(error, { now: Date.now() });
     expect(response?.status).toBe(429);
-    expect(response?.headers.has("retry-after")).toBe(false);
+    expect(response?.headers.get("retry-after")).toBe("60");
     expect(await response?.text()).not.toContain(accountId);
     const now = Date.now();
     expect(cooldownErrorResponse(new CodexMainAccountHardLockError(now + 60_000), now).headers.get("retry-after"))

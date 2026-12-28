@@ -1,8 +1,11 @@
+import { isAbsolute } from "node:path";
+import { realpathSync, statSync } from "node:fs";
 import { MessageBudget } from "./budget";
+import { isResumeProfile, verifyResumeProfile } from "./resume-permissions";
 import { localSocket, type LocalSocket } from "./socket";
 import { isRecord, isThreadId, LocalMessagingError, type LocalMetadataClient, type LocalThread } from "./types";
 
-type Method = "initialize" | "thread/loaded/list" | "thread/read" | "thread/queue/add";
+type Method = "initialize" | "thread/loaded/list" | "thread/read" | "thread/queue/add" | "configRequirements/read" | "permissionProfile/list";
 interface QueueResult {
   status: "not_sent" | "queued" | "unknown";
   error?: { code: string; message: string };
@@ -16,9 +19,24 @@ interface Pending {
   method: Method;
 }
 
-/** Metadata discovery plus one text-only queue method; no lifecycle/turn/permission mutation. */
+/** Same directory after resolving links on both sides; any unreadable or relative path fails closed. */
+function sameCanonicalDirectory(left: unknown, right: unknown): boolean {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  if (![left, right].every(path => isAbsolute(path) && path.length <= 4096 && !/[\x00-\x1f]/.test(path))) return false;
+  try {
+    const [a, b] = [realpathSync.native(left), realpathSync.native(right)];
+    return a === b && statSync(a).isDirectory();
+  } catch { return false; }
+}
+
+/** Default metadata/queue connection; lifecycle access requires a separate explicit factory. */
+export const MAX_LOCAL_RPC_PENDING = 4;
+
 export class LocalMessageRpc implements LocalMetadataClient {
   private nextId = 0;
+  private allowResume = false;
+  private allowHandoff = false;
+  private serverHome: unknown;
   private readonly pending = new Map<number, Pending>();
   private closed = false;
   private readonly abort: () => void;
@@ -48,9 +66,9 @@ export class LocalMessageRpc implements LocalMetadataClient {
           socket.onopen = socket.onerror = socket.onclose = null;
         };
         const abort = () => { cleanup(); reject(budget.signal.reason); };
-        const timer = setTimeout(() => {
+        const timer = budget.stageTimer(rpcTimeoutMs, () => {
           cleanup(); reject(new LocalMessagingError("daemon_unavailable", "Local Codex connection timed out; no daemon was started."));
-        }, budget.remainingMs(rpcTimeoutMs));
+        });
         budget.signal.addEventListener("abort", abort, { once: true });
         socket.onopen = () => { cleanup(); resolve(); };
         socket.onerror = socket.onclose = () => {
@@ -76,10 +94,85 @@ export class LocalMessageRpc implements LocalMetadataClient {
         capabilities: { experimentalApi: true },
       });
       if (!isRecord(result)) throw rpc.invalidMetadata();
+      rpc.serverHome = result.codexHome;
       budget.throwIfEnded();
       socket.send(JSON.stringify({ method: "initialized", params: {} }));
       return rpc;
     } catch (error) { rpc.close(); throw error; }
+  }
+
+  /** Grant only resume preflight on an explicitly selected trusted local server. */
+  static async connectForResume(url: string, budget: MessageBudget, codexHome: string): Promise<LocalMessageRpc> {
+    const rpc = await LocalMessageRpc.connectSameHome(url, budget, codexHome, "resume");
+    rpc.allowResume = true;
+    return rpc;
+  }
+
+  /** Grant only a workspace-bound handoff to a loaded thread on an explicitly selected trusted local server. */
+  static async connectForHandoff(url: string, budget: MessageBudget, codexHome: string): Promise<LocalMessageRpc> {
+    const rpc = await LocalMessageRpc.connectSameHome(url, budget, codexHome, "handoff");
+    rpc.allowHandoff = true;
+    return rpc;
+  }
+
+  /** Connect to an existing server that reports the configured Codex home; never start or repair one. */
+  private static async connectSameHome(url: string, budget: MessageBudget, codexHome: string, grant: "resume" | "handoff"): Promise<LocalMessageRpc> {
+    const rpc = await LocalMessageRpc.connect(url, budget);
+    try {
+      if (typeof rpc.serverHome !== "string" || !isAbsolute(rpc.serverHome) || !statSync(codexHome).isDirectory() || realpathSync(rpc.serverHome) !== realpathSync(codexHome)) {
+        throw new LocalMessagingError(grant + "_home_mismatch", "The selected server must report the configured Codex home.");
+      }
+      return rpc;
+    } catch (error) {
+      rpc.close();
+      throw error instanceof LocalMessagingError ? error : new LocalMessagingError(grant + "_home_unverified", "The selected server home could not be verified.");
+    }
+  }
+
+  /**
+   * Hand one task to an exact thread that this server already has loaded, in the caller's workspace.
+   * The thread's stored cwd must be the same canonical directory. An unloaded thread is refused with
+   * no turn started: the native resume API cannot enforce an unloaded-only resume (see resumeThread).
+   * The queue itself keeps queueMessage's not_sent / queued / unknown contract; queued is storage only.
+   */
+  async handoffTask(threadId: string, workspace: string, text: string, messageId: string,
+    acknowledge?: (submissionId: string) => void) {
+    try {
+      if (!this.allowHandoff || !isThreadId(threadId) || !isThreadId(messageId)) {
+        throw new LocalMessagingError("handoff_disabled", "An explicit handoff grant, thread UUID and correlation UUID are required.");
+      }
+      const state = await this.request("thread/read", { threadId, includeTurns: false });
+      const target = this.projectThread(state, threadId);
+      if (target.status === "systemError") throw new LocalMessagingError("handoff_target_unhealthy", "The target is unhealthy.");
+      const cwd = (state as { thread: Record<string, unknown> }).thread.cwd;
+      if (!sameCanonicalDirectory(cwd, workspace)) throw new LocalMessagingError("handoff_workspace_mismatch", "The thread does not belong to the given workspace.");
+      if (target.status === "notLoaded") {
+        return { status: "not_resumed" as const, observedStatus: target.status,
+          error: { code: "not_loaded_no_turn_started", message: "The thread is not loaded by this server; no turn started and nothing was queued." } };
+      }
+      return { ...await this.queueMessage(threadId, text, messageId, acknowledge), observedStatus: target.status };
+    } catch (error) {
+      return { status: "not_sent" as const, error: error instanceof LocalMessagingError
+        ? { code: error.code, message: error.message } : { code: "handoff_unavailable", message: "The handoff could not be started." } };
+    }
+  }
+
+  /** Inspect the target but refuse execution until native conditional resume is available. */
+  async resumeThread(threadId: string, permissionProfile: string) {
+    try {
+      if (!this.allowResume || !isThreadId(threadId) || !isResumeProfile(permissionProfile)) throw new LocalMessagingError("resume_disabled", "An explicit resume grant, thread UUID and permission profile are required.");
+      const state = await this.request("thread/read", { threadId, includeTurns: false });
+      const target = this.projectThread(state, threadId);
+      if (target.status === "systemError") throw new LocalMessagingError("resume_target_unhealthy", "The target is unhealthy.");
+      if (target.status !== "notLoaded") return { status: "already_loaded" as const, observedStatus: target.status };
+      await verifyResumeProfile((method, params) => this.request(method, params), permissionProfile, (state as {thread: Record<string, unknown>}).thread.cwd);
+      // Codex 0.166.0 can replace an unsubscribed idle thread loaded after preflight.
+      // No atomic not-loaded condition exists in its resume API; never send an unconditional resume.
+      throw new LocalMessagingError("resume_atomicity_unsupported", "The server cannot enforce an unloaded-only resume; no resume was submitted.");
+    } catch (error) {
+      return { status: "not_resumed" as const,
+        error: error instanceof LocalMessagingError ? { code: error.code } : { code: "resume_unavailable" } };
+    }
   }
 
   /** Read up to 50 loaded UUIDs, rejecting malformed IDs and unbounded pagination cursors. */
@@ -97,6 +190,11 @@ export class LocalMessageRpc implements LocalMetadataClient {
   async readThread(id: string): Promise<LocalThread> {
     if (!isThreadId(id)) throw new LocalMessagingError("invalid_selector", "A valid Codex thread ID is required.");
     const raw = await this.request("thread/read", { threadId: id, includeTurns: false });
+    return this.projectThread(raw, id);
+  }
+
+  /** Metadata projection shared by normal reads and the resume-only preflight. */
+  private projectThread(raw: unknown, id: string): LocalThread {
     const thread = isRecord(raw) ? raw.thread : null;
     if (!isRecord(thread) || thread.id !== id || (thread.name !== undefined && thread.name !== null
       && (typeof thread.name !== "string" || thread.name.length > 4096)) || !isRecord(thread.status)
@@ -161,11 +259,11 @@ export class LocalMessageRpc implements LocalMetadataClient {
   private request(method: Method, params: Record<string, unknown>, onWritten?: () => void): Promise<unknown> {
     this.budget.throwIfEnded();
     if (this.closed || this.socket.readyState !== 1) throw new LocalMessagingError("daemon_unavailable", "Local Codex connection is closed.");
-    if (this.pending.size >= 4) throw new LocalMessagingError("rpc_limit", "Local Codex metadata concurrency limit exceeded.");
+    if (this.pending.size >= MAX_LOCAL_RPC_PENDING) throw new LocalMessagingError("rpc_limit", "Local Codex metadata concurrency limit exceeded.");
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.close(new LocalMessagingError("rpc_timeout", "Local Codex request timed out.")),
-        this.budget.remainingMs(this.rpcTimeoutMs));
+      const timer = this.budget.stageTimer(this.rpcTimeoutMs,
+        () => this.close(new LocalMessagingError("rpc_timeout", "Local Codex request timed out.")));
       this.pending.set(id, { resolve, reject, timer, method });
       try { this.socket.send(JSON.stringify({ id, method, params })); onWritten?.(); } catch { this.close(); }
     });

@@ -28,6 +28,22 @@ opencodex/kiro/glm-5
 opencodex/gpt-5.6-sol      # native slugs stay unprefixed
 ```
 
+Bare native OpenAI `gpt-*` rows appear only while the canonical `openai` provider is enabled and not
+in Codex Direct mode; usable account-qualified `<namespace>/gpt-*` rows stay in the export while
+Codex Direct mode is on. Direct mode forwards each caller's own OpenAI credential while opencode
+sends the proxy's key, and a disabled `openai` provider makes the proxy refuse every bare `gpt-*`
+selector; in both states the launcher, the managed integration and `ocx export` leave bare `gpt-*`
+rows out rather than offering a model that cannot run.
+
+## Protocol per model
+
+Both blocks send requests to `/v1/responses` by default: V1 through `@ai-sdk/openai`, V2 through
+`@opencode/ai/providers/openai-compatible-responses`. A model routed directly to a Chat Completions
+provider that uses key or local auth gets a per-model override back to `/v1/chat/completions`
+(`provider.npm` in V1, `package` in V2), so its turns keep that provider's own wire. Native
+OpenAI models, combos, routing policies and models whose route cannot be resolved use Responses.
+Refresh a managed integration or re-export a manual snapshot to pick up a protocol change.
+
 ## Reasoning effort
 
 opencode exposes reasoning effort as model *variants*. opencodex writes one variant per
@@ -106,8 +122,22 @@ and overrides only conflicting keys for the child process.
 | Relative `{file:…}` paths | Still resolve against the config file that originally defined them |
 
 If a global or project config also defines the provider under `provider.opencodex` or
-`providers.opencodex`, the launcher prints an informational note: the runtime layer from
-`ocx opencode` overrides it for that launch.
+`providers.opencodex`, the launcher prints an informational note with the "wired" line: the runtime
+layer from `ocx opencode` overrides it for that launch.
+
+### When an opencode background service is running
+
+An opencode v2 client normally attaches to a background service that is already running. That
+service loaded its config when it started, so it never sees the runtime layer. Before launching,
+`ocx opencode` asks `opencode service status`. If a service is running and you started an
+interactive session, `run`, `mini`, `debug config` or `debug agents`, the launcher adds
+`--standalone` (a private server that reads the runtime layer) and prints one line saying so.
+A launch that already passes `--standalone` is left as you wrote it. For any other command,
+or a launch with `--server`, the launcher keeps your arguments and, only while a service is
+running, prints a warning in place of the "wired" line, because that service will not load the
+provider.
+Use `ocx export --client opencode` for a block the service reads. If the status check fails or
+times out (opencode v1 has no service), the launch is unchanged.
 
 ## Putting the block into your own config
 
@@ -141,8 +171,8 @@ catalog. Re-run `ocx export` after you add a provider or change model visibility
 Alternatively, [enable the managed integration](/guides/integrations/): `ocx sync` safely
 refreshes its already-owned blocks, leaving hand-edited or removed blocks untouched.
 
-Once merged, export the admission key before launching opencode — unless the proxy is on loopback,
-where none is needed:
+Once merged, export the admission key before launching opencode. A listener bound only to loopback
+does not check it, but OpenCode still refuses an unset key, so any nonempty value works there:
 
 ```bash
 export OPENCODEX_OPENCODE_API_KEY=<your key>
@@ -166,9 +196,11 @@ Loopback example:
 
 Non-loopback example:
 
+This is a manually configured remote-client example. Configure a TLS frontend first, then use its HTTPS URL; OpenCodex does not terminate TLS or discover that URL for `ocx opencode`. Plain LAN HTTP exposes the admission credential in transit. Alternatively, keep the proxy on loopback and use a local SSH tunnel. See [TLS for the data listener](/guides/remote-hub/#giving-the-data-listener-tls).
+
 ```json
 "options": {
-  "baseURL": "http://192.168.1.10:10100/v1",
+  "baseURL": "https://proxy.example.com/v1",
   "headers": {
     "x-opencodex-api-key": "{env:OPENCODEX_OPENCODE_API_KEY}"
   }
@@ -179,9 +211,18 @@ The real value is passed only through the child process environment.
 `OPENCODEX_API_AUTH_TOKEN` takes precedence, then the hardened service token file, then
 a configured API key — which is what a non-loopback bind requires.
 
-A loopback bind (`127.0.0.1`, the default) authenticates nothing, so the `{env:…}` reference is
-inert and you can leave the variable unset. It matters only when `hostname` is set beyond loopback;
-see [Remote access](/reference/configuration/server/#remote-access). This admission key is opencodex's
+A listener bound to loopback (`127.0.0.1`, the default) does not require a data-plane key, even
+when client API keys are configured. OpenCode itself still needs a nonempty `apiKey`: it refuses an
+unset `{env:…}` reference with `Missing auth credential: apiKey` before sending the request. When the
+[managed integration](/guides/integrations/) or the dashboard's client config targets the
+[unauthenticated loopback listener](/reference/configuration/server/), it writes the non-secret
+`opencodex-loopback` placeholder as `apiKey`, so nothing has to be exported. Other paths, including
+`ocx export` and a loopback bind without that listener, keep the reference, so export
+`OPENCODEX_OPENCODE_API_KEY` for them: the admission key where one is required, or any nonempty
+value on a loopback bind, which does not check it. A loopback URL alone does not establish that no
+key is checked: a public listener bound to `0.0.0.0` still requires an accepted key when reached
+through `127.0.0.1`, and so does an authenticated listener reached through an SSH forward. Export the key whenever the destination checks it, for example when `hostname` is set beyond
+loopback and the client does not target the unauthenticated loopback listener; see [Remote access](/reference/configuration/server/#remote-access). This admission key is opencodex's
 own, and is unrelated to the upstream provider keys configured under
 [Providers](/guides/providers/).
 
@@ -239,6 +280,61 @@ Each value is emitted verbatim into both the `provider.opencodex` (`options`) an
 against a genuinely hung proxy for every model routed through it, so prefer a large explicit value
 (for example `1800000` for thirty minutes) unless you specifically want no bound. A malformed value
 is dropped and opencode keeps its native default rather than failing to load.
+
+## Interrupted GPT streams
+
+An `upstream_reset` error containing `codex websocket stopped answering after the response started`
+comes from the upstream ChatGPT WebSocket. A peer that previously answered a ping stopped
+sending both response frames and pongs. Response frames count as activity even if later pongs
+are missing, so a response that continues streaming is not supposed to hit this watchdog.
+
+This is separate from OpenCode's header and chunk timeouts above. Increasing those settings
+does not change OCX's upstream liveness check.
+
+OCX ends the failed stream and lets the client decide whether to retry. It does not silently
+resend a request inside an already-started response. Native OpenCode 2.4.3 has been verified
+to retry this failure through the Responses provider: it sends the same main input in a new
+attempt, with the partial text belonging to the interrupted assistant message. A completed
+tool result stays in the client history when a later response is retried.
+
+If this happens repeatedly, inspect the network path between OCX and ChatGPT. You can also
+select HTTP/SSE for the canonical `openai` provider. Merge this field into the existing `openai`
+provider in `~/.opencodex/config.json` (or `$OPENCODEX_HOME/config.json` when `OPENCODEX_HOME` is set; this is OCX's configuration, not OpenCode's) and restart the proxy:
+
+```json
+{
+  "providers": {
+    "openai": {
+      "upstreamWebsocket": false
+    }
+  }
+}
+```
+
+This changes the upstream transport without changing the account or endpoint. Native mid-turn
+steering and injection require the upstream WebSocket and are unavailable with this setting.
+The client-facing `websockets` setting is separate. See
+[provider configuration](/reference/configuration/providers/).
+
+When reporting a stream failure, include the OCX and OpenCode versions, the model and transport,
+and the diagnostic fields `cause`, `frames`, `relayed`, `elapsed`, `pings` and `pongs`.
+Frame totals do not show when the last frame arrived; they cannot establish that data was still
+flowing when the connection failed.
+
+### Reproduce with the native client
+
+From a source checkout with dependencies installed (`bun install`) and the Bun CLI available, the opt-in regression harness runs an installed OpenCode binary against an actual OCX listener
+and a controllable local WebSocket server. It covers interrupted text, incomplete tool arguments,
+a completed harmless tool followed by a failed response, cancellation, and active streaming with
+missing pongs. The upstream model is a deterministic fixture; no real account is used.
+
+```bash
+OCX_TEST_OPENCODE_BIN=/absolute/path/to/opencode \
+  bun test tests/clients/opencode-interrupted-stream.test.ts
+```
+
+Set `OCX_TEST_STREAM_AUDIT` to a directory to retain the native output, request hashes and timing.
+The watchdog cases use real timers, so allow several minutes for the full opt-in run.
 
 ## Requirements
 

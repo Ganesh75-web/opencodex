@@ -12,7 +12,8 @@
  *    With a task registered or a stray sweep running, the Schedule host PID is read (2 s).
  *    Admission runs here, after the probe and before anything changes.
  * 2. Bind (src/service/windows-stop-binding.ts) and open an exit watch per wrapper.
- * 3. Ask the manager: schtasks /end (2 s); WinSW a non-waiting stop (2 s) and an SCM poll
+ * 3. Ask the manager: verified Task Scheduler instances (normally 2 s; installs, restarts, and package updates can use deadline slack);
+ *    WinSW a non-waiting stop (2 s) and an SCM poll
  *    capped at <stoptimeout> + 2 s. Denied is denied; an overrun is unknown; neither goes on.
  * 4. Terminate the bound survivors through the checked primitive, deepest first.
  * 5. Wait on the bind-time watches (steps 4 and 5 share 3 s), then read the manager state
@@ -23,9 +24,9 @@
  */
 import type { WinswStatus } from "../lib/winsw";
 import type { WindowsProcessWatch, WindowsTerminateResult } from "./windows-process-native";
-import type { WindowsStopProcessEntry } from "./windows-process-evidence";
+import { WindowsSnapshotReadError, type WindowsStopProcessEntry } from "./windows-process-evidence";
 import type { WindowsSchedulerTaskProbe } from "./windows-scheduler";
-import { bindWindowsStopWrappers, type WindowsBoundWrapper, type WindowsStopBinding } from "./windows-stop-binding";
+import { bindWindowsStopWrappers, WRAPPER_OWNER_REFUSAL, type WindowsBoundWrapper, type WindowsStopBinding } from "./windows-stop-binding";
 import {
   DEFAULT_WINSW_STOP_TIMEOUT_MS,
   WINDOWS_STOP_CAPS,
@@ -60,7 +61,7 @@ export const windowsStopClock: WindowsStopClock = {
 
 export type WindowsStopReason = "access-denied" | "evidence-unreadable" | "unbound-wrapper" | "unverified-budget";
 export type WindowsCheckedStopOutcome = "absent" | "stopped" | "survived" | "denied" | "unknown" | "unverified-budget";
-export type WindowsTaskEndResult = "ended" | "not-running" | "denied" | "failed";
+export type WindowsTaskEndResult = "ended" | "not-running" | "denied" | "timed-out" | "failed" | "unverified-registration";
 export type WindowsWinswStopResult = "sent" | "denied" | "failed";
 export type WindowsWinswScmState = "stopped" | "running" | "pending" | "nonexistent" | "unknown";
 
@@ -75,7 +76,8 @@ export interface WindowsCheckedStopDeps {
   probeWinsw(timeoutMs: number): MaybePromise<WinswStatus>;
   enumerate(timeoutMs: number): MaybePromise<readonly WindowsStopProcessEntry[] | null>;
   scheduleServicePid(timeoutMs: number): MaybePromise<number | null>;
-  endTask(timeoutMs: number): MaybePromise<WindowsTaskEndResult>;
+  /** Reauthorize after proof; report mutation evidence separately from the final verdict. */
+  endTask(timeoutMs: number, authorize?: () => MaybePromise<void>, mutation?: (attempted: boolean, pending?: boolean) => void): MaybePromise<WindowsTaskEndResult>;
   /** Running state of the task (schtasks /query); the final manager-state read. */
   taskState(timeoutMs: number): MaybePromise<"running" | "not-running" | "unknown">;
   winswStop(timeoutMs: number): MaybePromise<WindowsWinswStopResult>;
@@ -92,14 +94,22 @@ export interface WindowsStopAdmission {
   /** Absolute deadline on the deps clock. */
   deadlineAt: number;
   budget: Omit<WindowsStopBudgetInput, "managers" | "enumerationReused">;
+  /** Share the Scheduler install's deadline between its cold evidence readers. */
+  schedulerInstall?: boolean;
+  /** A restart re-reads the registration after proof and before terminating each wrapper. */
+  schedulerRestart?: boolean;
+  /** A package update may lend deadline slack to its first Scheduler process-list read and to ending the task. */
+  preUpdate?: boolean;
 }
 
 export interface WindowsCheckedStopOptions {
   /** A snapshot that already ran (guarded: revalidateManager's), reused for the bind. */
   bindSnapshot?: readonly WindowsStopProcessEntry[];
   admission?: WindowsStopAdmission;
-  /** Throws to refuse. Runs at entry and before each terminate. */
+  /** Throws to refuse. Also runs after Scheduler proof, before the helper can stop any instance. */
   authorize?: () => MaybePromise<void>;
+  /** Detached progress for an outer cap that must return before verification completes. */
+  onProgress?: (result: WindowsCheckedStopResult) => void;
 }
 
 export interface WindowsCheckedStopResult {
@@ -117,6 +127,12 @@ export interface WindowsCheckedStopResult {
   budget?: { requiredMs: number; remainingMs: number };
 }
 
+export function snapshotWindowsCheckedStopResult(result: WindowsCheckedStopResult): WindowsCheckedStopResult {
+  return { ...result, registration: { ...result.registration }, bound: result.bound.map(wrapper => ({ ...wrapper })),
+    unbound: [...result.unbound], terminated: [...result.terminated],
+    ...(result.budget ? { budget: { ...result.budget } } : {}) };
+}
+
 /** The authorizer refused; partial says what had already happened. */
 export class WindowsCheckedStopRefusedError extends Error {
   constructor(readonly partial: WindowsCheckedStopResult, options: { cause: unknown }) {
@@ -130,11 +146,12 @@ const WINSW_POLL_INTERVAL_MS = 250;
 const WATCH_POLL_INTERVAL_MS = 100;
 const TIMED_OUT = Symbol("timed-out");
 
-type Capped<T> = { ok: true; value: T } | { ok: false; timedOut: boolean };
+type Capped<T> = { ok: true; value: T } | { ok: false; timedOut: boolean; denied?: boolean };
 
 /**
  * Run one step under a cap. The race ends the wait for an asynchronous dependency; the
  * elapsed check catches one that blocked past the cap anyway. Either is an overrun.
+ * A typed authorizer refusal propagates with the stop's partial result.
  */
 export async function runCapped<T>(
   clock: WindowsStopClock,
@@ -150,7 +167,9 @@ export async function runCapped<T>(
     const value = await Promise.race([work, clock.sleep(capMs, abort.signal).then(() => TIMED_OUT)]);
     if (value === TIMED_OUT || clock.now() - started > capMs) return { ok: false, timedOut: true };
     return { ok: true, value: value as T };
-  } catch {
+  } catch (error) {
+    if (error instanceof WindowsCheckedStopRefusedError) throw error;
+    if (error instanceof WindowsSnapshotReadError) return { ok: false, timedOut: error.reason === "timeout", denied: error.reason === "denied" };
     return { ok: false, timedOut: false };
   } finally {
     abort.abort();
@@ -168,10 +187,17 @@ export async function stopWindowsServiceChecked(
     registration: { scheduler: "unknown", winsw: "unknown" },
     bound: [], unbound: [], terminated: [], changed: false,
   };
+  let pendingManagerMutation = false;
+  const publish = () => {
+    const snapshot = snapshotWindowsCheckedStopResult(result);
+    snapshot.changed ||= pendingManagerMutation;
+    options.onProgress?.(snapshot);
+  };
   const finish = (outcome: WindowsCheckedStopOutcome, reason: WindowsStopReason | null, detail: string) => {
     result.outcome = outcome;
     result.reason = reason;
     result.detail = detail;
+    publish();
     return result;
   };
   const authorize = async (): Promise<void> => {
@@ -194,6 +220,7 @@ export async function stopWindowsServiceChecked(
       scheduler: scheduler.ok && scheduler.value.status !== "unknown" ? scheduler.value.status : "unknown",
       winsw: winsw.ok ? winsw.value : "unknown",
     };
+    publish();
     if (result.registration.scheduler === "unknown" || result.registration.winsw === "unknown") {
       return finish("unknown", "evidence-unreadable", "the service registration could not be read");
     }
@@ -224,6 +251,9 @@ export async function stopWindowsServiceChecked(
         ...bindContext, processes: snapshot.value, taskRegistered: false, managerRegistered: false,
         scheduleServicePid: schedulePid,
       });
+      if (binding.ownershipUnverified.length > 0) {
+        return finish("unknown", "evidence-unreadable", WRAPPER_OWNER_REFUSAL);
+      }
       if (binding.bound.length === 0 && binding.unbound.length === 0 && binding.unreadable.length === 0) {
         return finish("absent", null, "no service is registered and no wrapper of this home is running");
       }
@@ -242,6 +272,9 @@ export async function stopWindowsServiceChecked(
     }
 
     // Admission: everything still to come must fit before anything changes.
+    let bindDeadline: number | undefined;
+    let restartProofDeadline: number | undefined;
+    let restartWrapperDeadline: number | undefined;
     if (options.admission) {
       const budget = windowsStopWorstCase({
         ...options.admission.budget,
@@ -254,25 +287,60 @@ export async function stopWindowsServiceChecked(
       if (remainingMs < budget.totalMs) {
         return finish("unverified-budget", "unverified-budget", "the remaining time cannot hold the worst case of the stop");
       }
+      if (taskRegistered && options.admission.schedulerRestart) {
+        // Count the bind only when it was in the budget. Reserve all steps after task end.
+        const bindMs = options.bindSnapshot === undefined ? C.enumeration : 0;
+        restartProofDeadline = options.admission.deadlineAt - budget.totalMs + bindMs + C.taskEnd;
+        // WinSW may run between the two steps. Recompute room from the original deadline,
+        // reserving the closing manager checks and every budget row after Part A.
+        const afterPartA = budget.rows.reduce((ms, row) => row.step === "part-a" ? ms : ms + row.ms, 0);
+        restartWrapperDeadline = options.admission.deadlineAt - afterPartA - C.managerState * (winswStarted ? 2 : 1);
+      }
+      if (taskRegistered && (options.admission.schedulerInstall || options.admission.preUpdate || options.admission.schedulerRestart) && options.bindSnapshot === undefined) {
+        // The original budget already includes one enumeration. Reserve everything after it.
+        bindDeadline = options.admission.deadlineAt - (budget.totalMs - C.enumeration);
+      }
     }
 
     // Step 2: bind.
-    if (taskRegistered) {
+    if (taskRegistered || winswRegistered) {
       let processes = options.bindSnapshot ?? null;
       if (processes === null) {
-        const snapshot = await runCapped(clock, C.enumeration, deps.enumerate);
+        const bindCap = () => bindDeadline === undefined ? C.enumeration
+          : Math.min(C.coldEvidenceCeiling, Math.floor(bindDeadline - clock.now()));
+        let bindMs = bindCap();
+        let snapshot = await runCapped(clock, bindMs, deps.enumerate);
+        // #9270: inside a package update, a read that finished without a usable process list (not
+        // a timeout, not a denial) is read once more, and only while a whole enumeration cap still
+        // fits before the time reserved for every later step. The stop binds to that second read
+        // alone; a second failure of any kind refuses as before, with nothing changed.
+        const unreadable = (!snapshot.ok && !snapshot.timedOut && !snapshot.denied) || (snapshot.ok && snapshot.value === null);
+        if (unreadable && options.admission?.preUpdate && bindDeadline !== undefined) {
+          // Sample once: the same remaining budget must both admit a whole enumeration cap and
+          // dispatch it, so a clock tick between the guard and the call cannot shorten the reread.
+          const rereadMs = bindCap();
+          if (rereadMs >= C.enumeration) {
+            bindMs = rereadMs;
+            snapshot = await runCapped(clock, bindMs, deps.enumerate);
+          }
+        }
         if (!snapshot.ok || snapshot.value === null) {
+          if (!snapshot.ok && snapshot.denied) return finish("denied", "access-denied", "Windows denied access to the process list");
+          if (!snapshot.ok && snapshot.timedOut) return finish("unknown", "evidence-unreadable", `the process list query timed out (${Math.max(0, bindMs)} ms budget)`);
           return finish("unknown", "evidence-unreadable", "the process list could not be read");
         }
         processes = snapshot.value;
       }
       binding = bindWindowsStopWrappers({
-        ...bindContext, processes, taskRegistered: true, managerRegistered: true,
+        ...bindContext, processes, taskRegistered, managerRegistered: true,
         scheduleServicePid: schedulePid,
       });
     }
     if (binding) {
       result.unbound = binding.unbound.map(entry => entry.pid);
+      if (binding.ownershipUnverified.length > 0) {
+        return finish("unknown", "evidence-unreadable", WRAPPER_OWNER_REFUSAL);
+      }
       if (binding.unreadable.length > 0) {
         return finish("unknown", "evidence-unreadable", "a possible wrapper of this home has unreadable evidence");
       }
@@ -288,6 +356,7 @@ export async function stopWindowsServiceChecked(
       targets.push(wrapper);
     }
     result.bound = targets;
+    publish();
     const unboundWatches = new Map<number, WindowsProcessWatch>();
     for (const entry of binding?.unbound ?? []) {
       if (entry.startTime === null) continue;
@@ -298,14 +367,49 @@ export async function stopWindowsServiceChecked(
 
     // Step 3: ask the manager.
     if (taskRegistered) {
-      result.changed = true;
-      const ended = await runCapped(clock, C.taskEnd, deps.endTask);
-      if (!ended.ok) return finish("unknown", "evidence-unreadable", "the task end command did not answer within its cap");
+      // Check before launching the helper, then again at its mutation boundary.
+      await authorize();
+      let mutationKnown = false;
+      // With no bound targets the terminate-and-wait loop cannot run. Charge all elapsed
+      // binding, watch and authorization time before reassigning that unused window.
+      let taskEndMs = options.admission?.schedulerInstall && bindDeadline !== undefined
+        ? Math.min(C.coldEvidenceCeiling, Math.floor(bindDeadline - clock.now()) + C.taskEnd + (targets.length === 0 ? C.terminateAndWait : 0))
+        : C.taskEnd;
+      if (restartProofDeadline !== undefined) {
+        taskEndMs = Math.min(C.coldEvidenceCeiling, Math.floor(restartProofDeadline - clock.now()));
+        if (taskEndMs < C.taskEnd) {
+          return finish("unverified-budget", "unverified-budget", "the registration recheck left too little time for the stop");
+        }
+      } else if (options.admission?.preUpdate && !options.admission.schedulerInstall && bindDeadline !== undefined) {
+        // #10165: starting PowerShell alone can take longer than the usual cap. Lend it what binding
+        // left before the time reserved for every later step, and never less than that cap.
+        taskEndMs = Math.max(C.taskEnd, Math.min(C.coldEvidenceCeiling, Math.floor(bindDeadline - clock.now()) + C.taskEnd));
+      }
+      const ended = await runCapped(clock, taskEndMs,
+        timeoutMs => deps.endTask(timeoutMs, options.authorize ? authorize : undefined, (attempted, pending = false) => {
+          mutationKnown = true;
+          pendingManagerMutation = pending;
+          result.changed ||= attempted;
+          publish();
+        }));
+      if (ended.ok && ended.value === "unverified-registration") {
+        return finish("unknown", "evidence-unreadable",
+          "the scheduled task's launcher, run-as account, or running instances could not be verified for this installation and Windows account. Ending its running instances does not repair its registration. Confirm it in Task Scheduler; repair a registration you own, or contact its owner or administrator");
+      }
+      if (!mutationKnown) result.changed ||= !ended.ok || ended.value !== "not-running";
+      if (!ended.ok) result.changed ||= pendingManagerMutation;
+      publish();
+      if (ended.ok ? ended.value === "timed-out" : ended.timedOut) {
+        return finish("unknown", "evidence-unreadable", `the task end command timed out (${Math.max(0, taskEndMs)} ms budget)`);
+      }
+      if (!ended.ok) return finish("unknown", "evidence-unreadable", "the task end command failed");
       if (ended.value === "denied") return finish("denied", "access-denied", "ending the task was denied");
       if (ended.value === "failed") return finish("unknown", "evidence-unreadable", "the task end command failed");
     }
     if (winswStarted) {
+      await authorize();
       result.changed = true;
+      publish();
       const stop = await runCapped(clock, C.winswStopCommand, deps.winswStop);
       if (!stop.ok) return finish("unknown", "evidence-unreadable", "the native service stop did not answer within its cap");
       if (stop.value === "denied") return finish("denied", "access-denied", "stopping the native service was denied");
@@ -323,23 +427,38 @@ export async function stopWindowsServiceChecked(
     }
 
     // Steps 4 and 5: terminate the bound survivors, then wait on the bind-time watches.
-    const windowEnd = clock.now() + C.terminateAndWait;
+    let windowEnd = Math.min(clock.now() + C.terminateAndWait, restartWrapperDeadline ?? Infinity);
     const exited = new Map<number, boolean>();
     for (const wrapper of targets) {
       if (watches.get(wrapper.pid)?.exited() === true) {
         exited.set(wrapper.pid, true);
         continue;
       }
+      const beforeCheck = clock.now();
       await authorize();
+      // Only the recheck can use the remaining slack. Termination and waiting still share one window.
+      if (restartWrapperDeadline !== undefined) {
+        const afterCheck = clock.now();
+        windowEnd = Math.min(restartWrapperDeadline, windowEnd + (afterCheck - beforeCheck));
+        if (windowEnd - afterCheck < 1) {
+          return finish("unknown", "evidence-unreadable", "the wrapper recheck exhausted the remaining stop time");
+        }
+      }
       result.changed = true;
+      publish();
       const outcome = await runCapped(clock, windowEnd - clock.now(),
         timeoutMs => deps.terminate(wrapper.pid, wrapper.startTime, timeoutMs));
       if (!outcome.ok) return finish("unknown", "evidence-unreadable", "terminating a bound wrapper did not answer within its cap");
       const status = outcome.value.status;
       if (status === "denied") return finish("denied", "access-denied", "terminating a bound wrapper was denied");
-      if (status === "unavailable") return finish("unknown", "evidence-unreadable", "a bound wrapper could not be terminated");
+      if (status === "owner-unverified") return finish("unknown", "evidence-unreadable", WRAPPER_OWNER_REFUSAL);
+      if (status === "unavailable") {
+        return finish("unknown", "evidence-unreadable",
+          "the wrapper's exit could not be confirmed without a verified process handle. Check it from its owning Windows session using Task Manager, stop it if it is still running, then retry");
+      }
       if (status === "terminated") {
         result.terminated.push(wrapper.pid);
+        publish();
         if (outcome.value.exited === true) exited.set(wrapper.pid, true);
       } else {
         // gone, or reused: the bound process no longer exists either way, and a reused PID
@@ -422,7 +541,7 @@ async function unboundOnlyVerdict(
   return unboundStillAlive(binding, watches);
 }
 
-/** The updater's variant: the authorizer runs at entry and before every terminate. */
+/** The updater's variant: authorize at entry and at each stop or terminate boundary. */
 export function guardedStopWindowsServiceChecked(
   authorize: () => MaybePromise<void>,
   deps: WindowsCheckedStopDeps,

@@ -1,6 +1,6 @@
 import { carryProxyError, isProxyError, markProxyError } from "../lib/client-error-body";
 import { sharedPoolContinuityDenial } from "../lib/spend-reservation-ledger";
-import { markResponseNonReplayable } from "../lib/upstream-retry";
+import { markLocalRefusalNonReplayable } from "../lib/upstream-retry";
 /**
  * The one place that knows how this proxy refuses a turn on its own workflow budget.
  *
@@ -31,6 +31,7 @@ import {
   type WorkflowSpendDenialDetail,
 } from "../lib/workflow-budget";
 import { currentWorkflowBudgetPolicy } from "../lib/workflow-budget-config";
+import { SEND_BUDGET_EXHAUSTED_CODE } from "../lib/errors";
 
 /**
  * What a caller needs to hand over for the refusal to become a row on `/api/logs`.
@@ -108,7 +109,7 @@ export function workflowRefusalResponse(
   // Access-Control-Expose-Headers, so a cross-origin reader sees only the CORS-safelisted ones.
   refusal.headers.set("Access-Control-Expose-Headers", WORKFLOW_LOCAL_REFUSAL_HEADER);
   // No Combo target has an allowance after a root send denial; do not classify it as quota.
-  if (reason === "workflow-sends-exhausted") markResponseNonReplayable(refusal);
+  if (reason === "workflow-sends-exhausted") markLocalRefusalNonReplayable(refusal);
   return markProxyError(refusal, reason === "workflow-spend-exhausted" && spend && Object.hasOwn({ root: 1, identity: 1, pool: 1 }, spend.scope) ? (spend.includesUnboundPoolHistory ? "workflow_unbound" : "workflow") : undefined);
 }
 
@@ -150,6 +151,13 @@ export function unboundPoolSpendRefusalResponse(logCtx: RequestLogContext): Resp
   const detail = logCtx.spendRefusalDetail;
   if (!detail?.includesUnboundPoolHistory) return undefined;
   return workflowRefusalResponse("workflow-spend-exhausted", logCtx, undefined, undefined, detail);
+}
+
+/** Preserve affinity when the proxy, rather than the serving credential, refuses a send. */
+export function adapterSendBudgetRefusal(logCtx: RequestLogContext, rootId: string | undefined, message: string): Response {
+  logCtx.terminalSource = "synthetic";
+  return unboundPoolSpendRefusalResponse(logCtx) ?? workflowSendCeilingRefusalResponse(logCtx, rootId)
+    ?? markProxyError(formatErrorResponse(429, SEND_BUDGET_EXHAUSTED_CODE, message));
 }
 
 /**

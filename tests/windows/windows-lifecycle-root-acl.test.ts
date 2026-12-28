@@ -7,7 +7,7 @@ import {
   setPlatformForTests, setIcaclsRunnerForTests, setAsyncIcaclsRunnerForTests, setStatForTests,
   setNowForTests, hardenedSecretDirCountForTests, timedOutSecretPathCountForTests,
 } from "../../src/lib/windows-secret-acl";
-import { setWindowsOwnerAclRunnerForTests, setWindowsOwnerAclAsyncRunnerForTests, windowsEntriesAclMatches, windowsPrivateEntriesAclMatches } from "../../src/lib/windows-owner-acl";
+import { setWindowsOwnerAclRunnerForTests, setWindowsOwnerAclAsyncRunnerForTests, windowsEntriesAclMatches, windowsPrivateEntriesAclMatches, refusedWindowsEntry, verifyWindowsEntriesAcl } from "../../src/lib/windows-owner-acl";
 import { setWindowsPrincipalRunnerForTests, setAsyncWindowsPrincipalRunnerForTests, resetWindowsPrincipalForTests, resolveCurrentWindowsPrincipal } from "../../src/lib/windows-user-principal";
 import { withClientLifecycleSync } from "../../src/client/lifecycle-lock";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -38,6 +38,33 @@ test("runtime directory accepts an enabled administrator owner without changing 
   expect(windowsEntriesAclMatches(output, [{ ...entries[0]!, directory: false }])).toBe(false);
   expect(windowsEntriesAclMatches(output.replace(`U|${SID}|${SID}|True`, `U|${SID}|name|True`), entries)).toBe(false);
   expect(windowsEntriesAclMatches(output.replace(`2032127|${SID}|`, "2032127|S-1-1-0|"), entries)).toBe(false);
+});
+
+test("a mixed batch names the first refused entry, and an unusable read names none", () => {
+  const entries = [
+    { path: "parent", directory: true, policy: "write-private" as const },
+    { path: "above", directory: true, policy: "trusted-ancestry" as const },
+    { path: "root", directory: true, policy: "trusted-ancestry" as const },
+  ];
+  const batch = (...grantees: string[]) => [`U|${SID}|${SID}|False`,
+    ...grantees.flatMap((grantee, i) => [`E|${i}|${SID}|4|1`, `A|${i}|0|0|2032127|${grantee}|False`]), "END", ""].join("\n");
+  for (const [stdout, expected] of [
+    [batch(SID, SID, SID), null],
+    [batch(OTHER, OTHER, SID), 0],
+    [batch(SID, OTHER, OTHER), 1],
+    [batch(SID, SID, OTHER), 2],
+    [batch(SID, SID), undefined],
+    ["", undefined],
+  ] as const) {
+    verification(stdout);
+    expect(refusedWindowsEntry(entries, 1_000)).toBe(expected);
+    expect(verifyWindowsEntriesAcl(entries, 1_000)).toBe(expected === null);
+  }
+  verification(batch(SID, SID, SID), true);
+  expect(refusedWindowsEntry(entries, 1_000)).toBeUndefined();
+  expect(verifyWindowsEntriesAcl(entries, 1_000)).toBe(false);
+  expect(refusedWindowsEntry([], 1_000)).toBeUndefined();
+  expect(refusedWindowsEntry(entries, 0)).toBeUndefined();
 });
 
 for (const async of [false, true]) {
@@ -176,7 +203,8 @@ for (const async of [false, true]) {
     expect(result.ok).toBe(true);
     expect(budgets).toEqual([60, 60, 60]);
   });
-  test(`verified ${async ? "async" : "sync"} calls create no mutation or timeout memo`, async () => {
+  test(`verified ${async ? "async" : "sync"} calls reuse the descriptor proof without mutation or timeout memos`, async () => {
+    setStatForTests(() => ({ dev: 1n, ino: 2n, ctimeNs: 3n }));
     let probes = 0;
     const verify = () => { probes++; return { ...OK, stdout: descriptor() }; };
     setWindowsOwnerAclRunnerForTests(verify);
@@ -184,7 +212,7 @@ for (const async of [false, true]) {
     for (let i = 0; i < 2; i++) {
       if (async) await hardenSecretDirAsync(root, options); else hardenSecretDir(root, options);
     }
-    expect(probes).toBe(2);
+    expect(probes).toBe(1);
     expect(hardenedSecretDirCountForTests()).toBe(0);
     expect(timedOutSecretPathCountForTests()).toBe(0);
     expect(commands).toEqual([]);

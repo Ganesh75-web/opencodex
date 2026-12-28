@@ -1,7 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import AddProviderModal from "../components/AddProviderModal";
 import ProviderModelsNotice, { type ProviderModelsNoticeProps } from "../components/ProviderModelsNotice";
 import AddCodexAccountModal from "../components/AddCodexAccountModal";
+import KiroDeviceLoginDialog from "../components/KiroDeviceLoginDialog";
+import type { KiroFinalOutcome } from "../kiro-device-login-finalizer";
 import OAuthTosWarningModal from "../components/OAuthTosWarningModal";
 import { RemoveConfirmDialog, UnsavedLeaveDialog } from "../components/provider-workspace/ProviderDialogs";
 import type { AddProviderIntent } from "../components/provider-workspace/ProviderWorkspaceShell";
@@ -10,6 +12,7 @@ import type { CatalogLoginHint } from "../components/provider-catalog/login-hint
 import type { ProvidersConfig } from "./providers-shared";
 import { oauthLabel } from "./providers-shared";
 import type { CodexAccountMutationCompletion } from "../codex-account-mutation";
+import type { OAuthLoginCaptureOwner } from "../components/use-add-provider-oauth";
 
 export function ProvidersPageModals({
   apiBase,
@@ -22,9 +25,12 @@ export function ProvidersPageModals({
   addModalAccountRows,
   accountLoginStatus,
   accountLoginHint,
+  accountLoginCaptures,
   removeConfirmName,
   removeDefaultProvider,
   codexLoginOpen,
+  kiroLogin,
+  kiroLoginTriggerRef,
   jsonLeaveOpen,
   jsonSaving,
   oauthTosPending,
@@ -36,6 +42,9 @@ export function ProvidersPageModals({
   onAccountManage,
   onOpenAdd,
   onCloseCodexLogin,
+  onCloseKiroLogin,
+  onKiroCli,
+  onKiroSettled,
   onCodexAdded,
   onCancelRemove,
   onConfirmRemove,
@@ -55,9 +64,12 @@ export function ProvidersPageModals({
   addModalAccountRows: AccountLoginRow[];
   accountLoginStatus: Record<string, AccountLoginStatus>;
   accountLoginHint?: CatalogLoginHint | null;
+  accountLoginCaptures?: OAuthLoginCaptureOwner;
   removeConfirmName: string | null;
   removeDefaultProvider: string | null;
   codexLoginOpen: boolean;
+  kiroLogin: { addAccount: boolean } | null;
+  kiroLoginTriggerRef: RefObject<HTMLButtonElement | null>;
   jsonLeaveOpen?: boolean;
   jsonSaving?: boolean;
   oauthTosPending: { provider: string; addAccount: boolean } | null;
@@ -69,6 +81,9 @@ export function ProvidersPageModals({
   onAccountManage?: (provider: string) => void;
   onOpenAdd: () => void;
   onCloseCodexLogin: () => void;
+  onCloseKiroLogin: () => void;
+  onKiroCli: (addAccount: boolean) => void;
+  onKiroSettled?: (provider: string, outcome: KiroFinalOutcome) => void;
   onCodexAdded: (completion: CodexAccountMutationCompletion) => void;
   onCancelRemove: () => void;
   onConfirmRemove: () => void;
@@ -80,7 +95,7 @@ export function ProvidersPageModals({
 }) {
   // The Codex login modal belongs to the logical target that opened it. A relay keeps
   // the same apiBase across a re-pair, so close it on a target change instead of leaving
-  // A's flow on screen under B.
+  // A's flow on screen under B. The page closes the Kiro chooser itself (Providers.tsx).
   const codexIdentity = targetKey ?? apiBase;
   const codexFrameIdentityRef = useRef(codexIdentity);
   useEffect(() => {
@@ -104,11 +119,14 @@ export function ProvidersPageModals({
           accountStatus={accountLoginStatus}
           accountBusy={busy}
           accountLoginHint={accountLoginHint ?? null}
+          accountLoginCaptures={accountLoginCaptures}
           onAccountLogin={onAccountLogin}
           onAccountCancelLogin={onAccountCancelLogin}
           onAccountLogout={onAccountLogout}
           onAccountManage={onAccountManage}
           onOpen={onOpenAdd}
+          // Every dialog this page renders below opens above Add Provider; one Escape closes one layer (#8849).
+          stackedOverlayOpen={oauthTosPending !== null || codexLoginOpen || kiroLogin !== null || removeConfirmName !== null || jsonLeaveOpen === true}
         />
       )}
       {codexLoginOpen && (
@@ -117,6 +135,18 @@ export function ProvidersPageModals({
           targetKey={targetKey}
           onClose={onCloseCodexLogin}
           onAdded={onCodexAdded}
+        />
+      )}
+      {kiroLogin && (
+        <KiroDeviceLoginDialog
+          apiBase={apiBase}
+          targetKey={targetKey}
+          triggerRef={kiroLoginTriggerRef}
+          addAccount={kiroLogin.addAccount}
+          busy={busy === "kiro"}
+          onClose={onCloseKiroLogin}
+          onCli={onKiroCli}
+          onSettled={onKiroSettled}
         />
       )}
       {removeConfirmName && (

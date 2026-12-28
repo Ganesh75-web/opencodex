@@ -137,7 +137,7 @@ ocx logout <saglayici>
 | `xai` | `openai-chat` | `https://cli-chat-proxy.grok.com/v1` | OAuth ayrı Grok CLI abonelik ağ geçidini kullanır. API anahtarı geçersiz kılması `https://api.x.ai/v1` kullanır ve Priority Processing ekleyebilir. Canlı öncelikli Grok kataloğu; `grok-4.5` geri dönüş varsayılanıdır. |
 | `anthropic` | `anthropic` | `https://api.anthropic.com` | Claude modelleri; canlı model listesi `/v1/models` üzerinden getirilir. |
 | `kimi` | `openai-chat` | `https://api.kimi.com/coding/v1` | Kimi Code modelleri. `kimi-for-coding` artık K2.8 Preview modelini gösterir; 1 milyon token bağlam, `low`/`high`/`max` akıl yürütme ve metin ile görsel girdisi sunar. `k3-256k` için bağlam sınırı sabit 256K'dır. |
-| `kimi-responses` | `openai-responses` | `https://api.kimi.com/coding/v1` | `kimi` ile aynı OAuth oturumunu ve model listesini Responses üzerinden kullanır. Akıl yürütme içeriği sunucuda şifreli kalır; araç çağrıları ve sonuçları görünürdür. |
+| `kimi-responses` | `openai-responses` | `https://api.kimi.com/coding/v1` | `kimi` ile aynı OAuth oturumunu ve model listesini Responses üzerinden kullanır. Akıl yürütme içeriği sunucuda şifreli kalır; araç çağrıları ve sonuçları görünürdür. Panodaki **Add provider** seçicisinden (**Kimi (Responses)**) veya `ocx provider add kimi-responses --live` ile ekleyin. Kendi oturumu yoktur: Kimi'de oturum açıkken eklemek ikinci bir giriş istemez, seçicideki bu girişten oturum açmak da yalnızca bu satırı oluşturur ve `kimi` satırına dokunmaz. Hangi satırdan çıkış yapılırsa yapılsın (`ocx logout kimi` veya `ocx logout kimi-responses`, yerelde ya da `--live` ile, veya panodaki iki satırdan birinde **Logout**), iki satır için de etkin Kimi hesabı kaldırılır ve bu bildirilir; kayıtlı başka bir Kimi hesabı varsa iki satır için de o etkin olur; duraklatılmışken iki satır da onu kullanmaz, yeniden giriş gerektiriyorsa o hesapla yeniden giriş yapın. Bir satırı panelden (veya `--live` ile) silmek, diğer satır kullandığı sürece oturumu korur, sonuncuyu silmek oturumu da siler; yerel `ocx provider remove`, diğer sağlayıcılarda olduğu gibi kayıtlı oturumları yerinde bırakır. |
 | `nous` | `openai-chat` | `https://inference-api.nousresearch.com/v1` | Nous Research abonelik ağ geçidi (Hermes Agent'ın kullandığı aynı arka uç). `portal.nousresearch.com`'a karşı cihaz yetkilendirmesi girişi; erişim belirteci istek başına çıkarım JWT'sidir. Oturum açmış hesaptan canlı olarak keşfedilen karışık ücretli + `:free` model kataloğu (`tencent/hy3:free`, `stepfun/step-3.7-flash:free`, ...). Yenileme belirteçleri tek kullanımlıktır ve her yenilemede döndürülür. |
 | `kiro` | `kiro` | `https://runtime.us-east-1.kiro.dev` | İlk oturum açma, kurulu ve oturum açılmış `kiro-cli` oturumunu içe aktarır (Unix'te `curl -fsSL https://cli.kiro.dev/install` &#124; `bash` ile kurun; Windows PowerShell'de `irm 'https://cli.kiro.dev/install.ps1'` &#124; `iex` kullanın; ardından `kiro-cli login` çalıştırın). **Hesap ekle**, `kiro-cli` oturumunu kapatır, `kiro-cli` tarafından kullanılan hesabı değiştiren yeni bir tarayıcı girişi başlatır ve hesap kapsamlı profil meta verilerini saklar. Mevcut OpenCodex hesapları korunur ve iptal veya başarısızlık önceki `kiro-cli` oturumunu geri yükler. |
 | `google-antigravity` | `google` | `https://daily-cloudcode-pa.googleapis.com` | Cloud Code Assist hattı üzerinden Google OAuth. Canlı keşif CCA'nın kimlik doğrulamalı `v1internal:fetchAvailableModels` uç noktasını kullanır ve oturum açmış hesap için kullanılabilir olan ajan modellerini yayınlar; sürdürülen katalog geri dönüş olarak kalır. |
@@ -145,6 +145,19 @@ ocx logout <saglayici>
 | `devin` | `devin` | `https://server.codeium.com` | Deneysel, resmi olmayan Cognition/Devin köprüsü. Giriş önce kurulu Devin CLI'nin zaten tuttuğu kimlik bilgisini içe aktarır (`devin auth login`, `devin-session-token`'ı kendi `credentials.toml` dosyasına yazar); yoksa tarayıcıda Auth0 oturumunu açar ve yapıştırılan belirteci `RegisterUser` ile uzun ömürlü bir API anahtarına dönüştürür. `ocx login devin-cli` kullanımdan kaldırılmış bir takma ad olarak çalışmaya devam eder. Modeller hesaba göre `GetCascadeModelConfigs` ile keşfedilir; akış yalnızca Connect-RPC üzerindeki `runTurn` yolunu kullanır. Panel ön ayarında varsayılan olarak yer almaz. |
 | `dsh-account` | `dsh-account` | `https://api.deepseek.com/anthropic` | Kurulu ve oturum açılmış DeepSeek Harness (DSH) Desktop hesabını yeniden kullanan deneysel, içe aktarma öncelikli hesap sağlayıcısı. Açık içe aktarma sırasında `~/.dsh/.credentials.yaml` dosyasından kesinlikle salt okunur kimlik bilgilerini okur. DeepSeek API anahtarı faturalandırmasından bağımsızdır. |
 | `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | Deneysel. GitHub cihaz akışı + `copilot_internal` değişimi (VS Code OAuth istemcisi). Aktif bir Copilot aboneliği gerektirir; resmi bir üçüncü taraf API değildir. |
+
+
+### Veri yerleşimi GitHub Enterprise Cloud üzerinde GitHub Copilot
+
+Varsayılan `github.com` oturum açma akışı değişmez. `octocorp.ghe.com` gibi veri yerleşimli bir kiracı için oturum açmadan önce `github-copilot` sağlayıcısında şemasız ana makine adını ayarlayın:
+
+```sh
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
+ocx provider edit github-copilot --github-copilot-host octocorp.ghe.com
+ocx login github-copilot
+```
+
+Kabul edilen değerler `github.com`, boş veya tek etiketli `<tenant>.ghe.com` biçimidir; GitHub Enterprise Server ve rastgele ana makineler reddedilir. Oturum açma ve belirteç yenileme `https://<tenant>.ghe.com`, hesap ve belirteç değişimi `https://api.<tenant>.ghe.com`, model keşfi ve çıkarım ise yalnızca kiracının `copilot-api.<tenant>.ghe.com` (veya `copilot-proxy.<tenant>.ghe.com`) adresini kullanır. Kiracı dışındaki uç nokta genel Copilot ana makinesine düşmek yerine reddedilir ve saklanan her kimlik bilgisi kendi ana makinesini korur. `--github-copilot-host -` ayarı temizler.
 
 Google Antigravity hesap ve sağlayıcı kota sorguları, model listesine geri dönüş dahil sabit Google uç noktalarını kullanır. Bu hedefler için şeffaf Fake-IP DNS desteklenirken TLS doğrulaması, yönlendirme reddi ve özel adres kontrolleri korunur. Özel base URL yalnızca model isteklerini değiştirir; `NO_PROXY` doğrudan bağlantı politikasını korur.
 
@@ -342,11 +355,14 @@ olmayan bir makineden oturum açmak bundan etkilenmez.
 
 ## 3. API anahtarı kataloğu
 
-opencodex 107 yerleşik önayar ile birlikte gelir: 86 anahtar tabanlı, 17
-OAuth, üç yerel ve bir varsayılan ChatGPT iletme önayarı. Kontrol panelinin
+opencodex 129 yerleşik önayar ile birlikte gelir: 105 anahtar tabanlı, 18
+OAuth, beş yerel ve bir varsayılan ChatGPT iletme önayarı. Kontrol panelinin
 **Sağlayıcı ekle** seçicisi bir anahtar sağlayıcısının kontrol panelini açar,
 anahtarı doğrular ve saklar; doğrulama sağlayıcıya özgüdür. Dikkate değer
 girdiler:
+
+[**Antigravity CLI (ACP, yerel)**](/guides/api-key-catalog/#antigravity-cli-acp-local) resmi Antigravity CLI'nin
+proxy sunucusundaki oturumunu kullanır. Katalogda kurulum adımları ve yerel, etkileşimli kullanım sınırları açıklanır.
 
 **ClinePass**, [Cline'ın şartları](https://cline.bot/tos) altında Cline Bot Inc.
 tarafından işletilen [resmi abonelik
@@ -403,7 +419,7 @@ yalnızca Cline IDE/CLI içinde mevcuttur; `minimax/minimax-m2.5` belgelenmiş A
 | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` |
 | Z.AI (GLM Kodlama) | `https://api.z.ai/api/coding/paas/v4` |
 | Zhipu AI (BigModel) | `https://open.bigmodel.cn/api/paas/v4` |
-| [BigModel Coding Plan — Responses (statik model listesi)](/guides/providers/#bigmodel-coding-plan-over-responses) | `https://open.bigmodel.cn/api/v1` |
+| [BigModel Coding Plan — Responses (statik model listesi)](/guides/api-key-catalog/#bigmodel-coding-plan-over-responses) | `https://open.bigmodel.cn/api/v1` |
 | Qwen Cloud | Token planı (varsayılan): `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` · Kullandıkça öde: `https://dashscope.aliyuncs.com/compatible-mode/v1` · veya Özel |
 | Tencent Cloud Coding Plan | `https://api.lkeap.cloud.tencent.com/coding/v3` |
 | SiliconFlow | `https://api.siliconflow.cn/v1` |
@@ -510,7 +526,7 @@ anahtarı gönderir: çoğu model kimliği Bearer başlığıyla Chat Completion
 bu modelleri yalnızca `/provider/v1/messages` üzerinden sunar. `commandcode` adını
 başka bir uç nokta için yeniden kullanan sağlayıcı kendi iletişim biçimini korur.
 OAuth önayarı (`command-code`), kimlik doğrulamalı keşif için kayıtlı hesap Bearer
-belirtecini kullanır ve `/alpha/generate` üzerinden NDJSON biçiminde akışlı çıktı
+belirtecini kullanır ve `/v1/generate` üzerinden NDJSON biçiminde akışlı çıktı
 üretir. Ağ geçidinin metin olarak yinelediği MiMo araç çağrısı işaretlemesi, gerçek
 bir çağrıyı yineliyorsa kaldırılır. MiMo modellerinde, yerel bir karşılığı olmayan
 tamamlanmış bir bildirilmiş araç çağrısı yalnızca akış sorunsuz bittiğinde geri yüklenir;
@@ -518,7 +534,7 @@ kesintiye uğrayan veya filtrelenen turlarda işaretleme metin olarak kalır.
 Provider API anahtarlarını [Command Code Studio](https://commandcode.ai/studio/)
 üzerinden oluşturun.
 
-**Command Code kotası.** Pano ve `ocx account refresh`, kanonik `https://api.commandcode.ai` ana bilgisayarında `/alpha/billing/credits` pencerelerini (5 saat ve haftalık) sorgular. OAuth önayarı (`command-code`) kayıtlı hesap bearer'ını kullanır; Provider-API anahtar önayarı (`commandcode`) etkin yapılandırılmış anahtarı kullanır. Kullanıcının değiştirdiği benzer bir temel URL asla sorgulanmaz. Command Code dönem harcamasını da bildirirse kalan monthly / purchased / free credits USD penceresi olarak gösterilir.
+**Command Code kotası.** Pano ve `ocx account refresh`, kanonik `https://api.commandcode.ai` ana bilgisayarında `/v1/billing/credits` pencerelerini (5 saat ve haftalık) sorgular. OAuth önayarı (`command-code`) kayıtlı hesap bearer'ını kullanır; Provider-API anahtar önayarı (`commandcode`) etkin yapılandırılmış anahtarı kullanır. Kullanıcının değiştirdiği benzer bir temel URL asla sorgulanmaz. Command Code dönem harcamasını da bildirirse kalan monthly / purchased / free credits USD penceresi olarak gösterilir.
 
 OrcaRouter tarayıcı oturum açma akışında (`ocx login orcarouter-oauth`), anahtar değişimi isteğinin
 başarılı yanıt gövdesi en fazla 64 KiB boyutunda geçerli UTF-8 JSON olmalıdır. Bu isteğin mevcut
@@ -663,7 +679,7 @@ tohumlanmıştır:
 
 | Codex rotası | Tohumlanan model kimlikleri | Codex tarafından görülebilen bağlam |
 | --- | --- | --- |
-| Codex girişi (Pool veya Direct) | `gpt-5.6-*` | 922.000 |
+| Codex girişi (Pool veya Direct) | `gpt-5.6-*` | 272.000 / 872.000 |
 | OpenAI (API anahtarı) | `openai-apikey/gpt-5.6-*` artı `*-pro` | 922.000 (922.000 maksimum girdi) |
 | OpenRouter | `openrouter/openai/gpt-5.6-sol`, `openrouter/openai/gpt-5.6-terra`, `openrouter/openai/gpt-5.6-luna` | 922.000 |
 | Codex | `gpt-6.1-terra` | 500,000 / 872,000 |
@@ -695,7 +711,7 @@ Copilot karma hatlı bir katalog sunar: modeller (`gpt-5.3-codex`, `gpt-5.4`,
 `gpt-5.4-mini`, `gpt-5.5`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `grok-4.5`, `grok-4.6`, `mai-code-1.1-flash`, `mai-code-1-flash-picker`) ajan
 trafiği için `/chat/completions`'ı reddeder, bu nedenle opencodex yerleşik
 varsayılan olarak bu modelleri Responses API üzerinden yönlendirirken diğer tüm
-Copilot modelleri sohbet tamamlamalarında kalır. Öncelik sırası: sabit hat
+Copilot modelleri sohbet tamamlamalarında kalır. `gpt-6-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` da önleyici yerleşik varsayılan olarak Responses kullanır; bunlar için ret gözlemlenmedi ve GPT-6.2/6.3 modellerinin Copilot'ta listelenmesi doğrulanmadı. Öncelik sırası: sabit hat
 sabitlemesi → açık [`modelAdapters`](/tr/reference/configuration/providers/)
 girdiniz → kayıt defteri varsayılanı → sağlayıcı genelinde adaptör. Yerleşik
 varsayılanı olmayan bir modeli (örneğin `gpt-5.4-nano`) Responses'a dahil etmek
@@ -762,6 +778,16 @@ anahtarla:
 | Ollama (yerel) | `http://localhost:11434/v1` |
 | vLLM | `http://localhost:8000/v1` |
 | LM Studio | `http://localhost:1234/v1` |
+| oMLX | `http://localhost:8000/v1` (Responses API, önayar mesaj fazı çıkarımını açar) |
+| Rapid-MLX | `http://localhost:8000/v1` |
+
+Yerleşik `vllm` sağlayıcısı, `adapter: "openai-responses"` kaydedilse bile varsayılan olarak Chat Completions kullanır.
+Pano bu birleşimi kaydetmeden önce onay ister ve sağlayıcı ayarlarında nedenini açıklar.
+Tek model için `providers.vllm` alanına `"modelAdapters": { "org/model": "openai-responses" }` ekleyin.
+`org/model` yerine üst sunucunun model listesindeki (genellikle `/v1/models`) kimliği aynen yazın.
+Responses’ı varsayılan yapmak için `vllm-res` gibi farklı bir kimlikle özel sağlayıcı oluşturup `openai-responses` seçin.
+Özel kimlik, yerel sağlayıcının ağ izinlerini devralmaz. Bu sağlayıcıda `"allowPrivateNetwork": true` ayarını
+yalnızca güvendiğiniz yerel veya özel ağdaki bir sunucuya bağlanıyorsanız kullanın.
 
 ## Herhangi bir OpenAI uyumlu uç nokta
 

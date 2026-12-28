@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { withoutGitRepositoryEnv } from "../git-repository-env";
 import { LAYOUT_PATH, loadLayout, scanEscapes } from "./schema";
 import { listTestFiles, parseDomainArgs, repoRootFromHere } from "./plan";
 import { getTestRunnerBun } from "../lib/test-runner-bun";
@@ -65,7 +66,7 @@ export function filesNamingAny(root: string, literals: string[]): Map<string, st
   const patterns = literals.flatMap(literal => ["-e", literal]);
   // -n -o prints "path:line:match" so one pass attributes each hit to its literal.
   const proc = Bun.spawnSync(["git", "grep", "-n", "-o", "--fixed-strings", ...patterns, "--", ...roots], {
-    cwd: root, stdout: "pipe", stderr: "pipe",
+    cwd: root, env: withoutGitRepositoryEnv(process.env), stdout: "pipe", stderr: "pipe",
   });
   // git grep exits 1 for "no matches"; anything above that is an execution error.
   if (proc.exitCode !== 0 && proc.exitCode !== 1) {
@@ -128,6 +129,8 @@ export function runVerify(options: VerifyOptions): VerifyReport {
     writeFileSync(tmpConfig, JSON.stringify({ extends: baseConfig, include }, null, 2));
     try {
       const tsc = Bun.spawnSync(["bun", "x", "tsc", "--noEmit", "-p", tmpConfig], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      // An interrupted compiler cannot tell us whether the moved imports resolve.
+      if (tsc.exitCode === null) throw new Error("verify: typecheck ended without an exit code");
       typecheckExit = tsc.exitCode;
       const output = tsc.stdout.toString() + tsc.stderr.toString();
       resolutionErrors = output.split("\n").filter(line => /error TS(2307|2306|6053|5097)\b/.test(line));
@@ -144,6 +147,7 @@ export function runVerify(options: VerifyOptions): VerifyReport {
   let testExit = 0;
   if (!options.skipTests && domains.length > 0) {
     const proc = Bun.spawnSync([getTestRunnerBun(), "test", "--isolate", ...domains.map(d => `tests/${d}`)], { cwd: root, stdout: "inherit", stderr: "inherit" });
+    if (proc.exitCode === null) throw new Error("verify: domain tests ended without an exit code");
     testExit = proc.exitCode;
     log(`bun test exit ${testExit}`);
   }

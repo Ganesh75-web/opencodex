@@ -28,9 +28,13 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "remoteLinkDiagnostics.colPort", // "Port" is the same word in French (a network port column).
   "usageV2.remoteLink", // Remote Link is the product name.
   "nav.claude", // Product name.
+  "acctTable.pool.gemini", // Quota pool named after the product.
+  "acctTable.pool.claudeGpt", // Quota pool named after the products.
+  "acctTable.pool.argon", // Quota pool name used by the Antigravity quota API.
   "nav.codexSet", // Product name: the sidebar row reads "Codex" in every locale.
   "codexCliUpdate.tab", // Product name: the Codex CLI tab reads "Codex CLI" in every locale.
   "codexCliUpdate.provNpmGlobal", // "npm (global)": the tool name plus a word French spells the same.
+  "codexCliUpdate.fieldNode", // Product name: Node.js.
   "kiroLogin.iam", // AWS product name, retained in the original spelling.
   // The vendor name, and the Pool 2 label that de and pt also keep: "pool" is the French UI term here.
   "sidecar.poolA",
@@ -42,6 +46,7 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "integrations.cursor.noControl",
   "uptime.hour",
   "uptime.second",
+  "quotaLive.unit", // The SI symbol for seconds, "s" in French too.
   // "auto" is the same word in French, and it labels a machine-derived alias source rather
   // than prose. Translating it would invent a difference the UI does not have.
   "models.aliasAuto",
@@ -49,6 +54,8 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "zoom.label",
   // "Actions" is the ordinary French word for a row's action column, read only by screen readers.
   "api.colActions",
+  // The GOAT product name, which the plan's 060 key table gives as "GOAT" in every locale.
+  "remoteLink.child.kind.goat",
   "common.github",
   // Product names and ordinary French words whose correct spelling is identical to English.
   "remote.pairingCommandWindows",
@@ -119,6 +126,7 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "modal.apiKeyTransportBearer",
   "modal.baseUrlPlaceholder",
   "integrations.tab.codex",
+  "integrations.tab.orca",
   "integrations.tab.claude",
   "integrations.tab.grok",
   // Product name for the remote hub; French keeps the same word.
@@ -179,6 +187,11 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "integrations.tab.workbuddyAi",
   // T3 Code is a product name, identical in every locale.
   "integrations.tab.t3code",
+  // GitHub Copilot is a product name, identical in every locale.
+  "integrations.tab.githubCopilot",
+  "api.clientConfig.clientGithubCopilot",
+  // Antigravity is a product name, identical in every locale.
+  "gatewayClients.tab",
   "api.clientConfig.clientT3code",
   "models.reasoningEffort.minimal",
   "models.reasoningEffort.max",
@@ -258,6 +271,18 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   // Inventing a synonym would also break the pair with the extract row, whose French label is
   // "Extraction".
   "memoryModels.consolidation",
+  // omo and LazyCodex are product names, identical in every locale.
+  "integrations.lazycodexRoles.title",
+  // "Compression" is the exact ordinary French noun for usage-history compression.
+  "storage.ledger.compression",
+  // API key policies: "Tokens", "Budgets", "Budget …" and the feminine "Active" (une clé) are the
+  // ordinary French words, spelled exactly as in English.
+  "apiKeyPolicy.usage.colTokens",
+  "apiKeyPolicy.metric.tokens",
+  "apiKeyPolicy.budgets.title",
+  "apiKeyPolicy.status.active",
+  "apiKeyPolicy.list.budget",
+  "apiKeyPolicy.list.budgetTokens",
 ]);
 
 function placeholders(value: string): string[] {
@@ -350,6 +375,7 @@ describe("French auxiliary localization surfaces", () => {
       year: "numeric",
       hour: "2-digit",
       minute: "2-digit",
+      timeZoneName: "shortOffset",
     }).format(date);
 
     expect(formatCreditDate(iso, "fr-FR")).toBe(expectedDate);
@@ -369,6 +395,6 @@ describe("French auxiliary localization surfaces", () => {
       t,
       "fr",
       Date.UTC(2026, 6, 31, 10, 34),
-    )).toBe("Réinitialisation dans 2 h");
+    )).toBe("Réinitialisation dans 2\u202fh");
   });
 });

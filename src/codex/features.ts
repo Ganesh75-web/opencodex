@@ -37,14 +37,26 @@ import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { AtomicWriteResidualTempError, AtomicWriteSecretResidualError, atomicWriteFile, getConfigDir } from "../config";
-import { ConfigWriteDestinationChanged, assertNativeConfigWriteDestination, runConfigWriteChild, withConfigWriteRecovery, publishConfigWrite, configWriteLockFailureMessage, withConfigWriteLock, withConfigWriteLockHeld, type LockHandle } from "./config-write-lock";
+import { atomicWriteFileNoFollowUnclaimed } from "../config/atomic-write";
+import { ConfigWriteContentChanged, ConfigWriteDestinationChanged, assertNativeConfigWriteDestination, runConfigWriteChild, withConfigWriteRecovery, publishConfigWrite, configWriteLockFailureMessage, withConfigWriteLock, withConfigWriteLockHeld, type LockHandle } from "./config-write-lock";
 import { codexHomeIsAbsent } from "./codex-home-owner";
 import { forgetEphemeralSecretPath } from "../lib/windows-secret-acl";
 import { resolveCodexHomeDir } from "./home";
+import { preserveAdvisorTableEol } from "./injected-marker";
 import { resolveAndPersistCodexRuntime } from "./runtime";
 import { decodeOverlayState } from "./shim-state-file";
 import { canonicalizeOpenCodexModeHint } from "./multi-agent-mode-policy";
 import { rootAssignmentKey, sourceText, splitSourceLines } from "./toml-source-lines";
+import {
+  decodeTomlStringToken,
+  encodeTomlBasicString,
+  findInlineEntry,
+  findInlineTableEnd,
+  findTomlAssignment,
+  hasInlineMultilineTomlString,
+  isMultilineTomlString,
+  scanTomlValueEnd,
+} from "./toml-value-scan";
 
 const AGENTS_THREAD_LIMIT_KEY = "max_concurrent_threads_per_session";
 const LEGACY_AGENTS_THREAD_LIMIT_KEY = "max_threads";
@@ -153,7 +165,8 @@ function editCodexConfigToml(
  * the same way.
  */
 function tomlTableBody(content: string, header: string): string | null {
-  const lines = content.split("\n");
+  // Drop the "\r" of CRLF files: "." never matches it, so a commented header would not be found.
+  const lines = content.split(/\r?\n/);
   const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const start = lines.findIndex(l => new RegExp(`^\\s*\\[${escaped}\\]\\s*(?:#.*)?$`).test(l));
   if (start === -1) return null;
@@ -523,294 +536,6 @@ export function setMaxConcurrentThreads(value: number, configPath?: string, migr
 }
 
 type ConfigEditResult = { ok: true; changed: boolean } | { ok: false; error: string; retryable?: boolean };
-
-/**
- * Encode a string as a TOML single-line basic string.
- *
- * Character-by-character on purpose. A chained-replace implementation
- * (`.replace(/\\/g, "\\\\").replace(/\t/g, "\\t")`) corrupts input: the backslash
- * pass runs first, then later passes insert NEW backslashes the first pass can no
- * longer protect. Single-line basic strings handle every case including embedded
- * `"""`, which a multi-line `"""..."""` form cannot.
- */
-function encodeTomlBasicString(value: string): string {
-  let out = '"';
-  for (const ch of value) {
-    switch (ch) {
-      case "\\": out += "\\\\"; break;
-      case '"': out += '\\"'; break;
-      case "\n": out += "\\n"; break;
-      case "\r": out += "\\r"; break;
-      case "\t": out += "\\t"; break;
-      case "\b": out += "\\b"; break;
-      case "\f": out += "\\f"; break;
-      default: {
-        const code = ch.codePointAt(0)!;
-        out += code < 0x20 || code === 0x7f
-          ? `\\u${code.toString(16).padStart(4, "0")}`
-          : ch;
-      }
-    }
-  }
-  return out + '"';
-}
-
-/**
- * Decode one TOML string token INCLUDING its quotes. Basic strings (`"..."`)
- * unescape; literal strings (`'...'`) are verbatim — a backslash is not special
- * there. Returns null for anything that is not a string token.
- */
-function decodeTomlStringToken(token: string): string | null {
-  if (token.length < 2) return null;
-  // Multi-line literal string: `'''...'''` verbatim (backslashes not special).
-  if (token.startsWith("'''")) {
-    return token.endsWith("'''") && token.length >= 6
-      ? normalizeTomlMultilineBody(token.slice(3, -3))
-      : null;
-  }
-  // Multi-line basic string: `"""..."""` with escapes.
-  if (token.startsWith('"""')) {
-    if (!token.endsWith('"""') || token.length < 6) return null;
-    return decodeBasicStringBody(normalizeTomlMultilineBody(token.slice(3, -3)), true);
-  }
-  if (token.startsWith("'")) {
-    return token.endsWith("'") ? token.slice(1, -1) : null;
-  }
-  if (!token.startsWith('"') || !token.endsWith('"')) return null;
-  return decodeBasicStringBody(token.slice(1, -1));
-}
-
-/** Apply TOML's multi-line newline rules before string-body decoding. */
-function normalizeTomlMultilineBody(body: string): string {
-  const normalized = body.replace(/\r\n/g, "\n");
-  return normalized.startsWith("\n") ? normalized.slice(1) : normalized;
-}
-
-/** Unescape the body of a TOML basic string (single- or multi-line). */
-function decodeBasicStringBody(body: string, multiline = false): string | null {
-  let out = "";
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (ch !== "\\") { out += ch; continue; }
-    const esc = body[++i];
-    if (multiline) {
-      let newline = i;
-      while (body[newline] === " " || body[newline] === "\t") newline++;
-      if (body[newline] === "\n") {
-        i = newline;
-        while (body[i + 1] === " " || body[i + 1] === "\t" || body[i + 1] === "\n") i++;
-        continue;
-      }
-    }
-    switch (esc) {
-      case "\\": out += "\\"; break;
-      case '"': out += '"'; break;
-      case "n": out += "\n"; break;
-      case "r": out += "\r"; break;
-      case "t": out += "\t"; break;
-      case "b": out += "\b"; break;
-      case "f": out += "\f"; break;
-      case "u": {
-        const code = parseInt(body.slice(i + 1, i + 5), 16);
-        if (Number.isNaN(code)) return null;
-        out += String.fromCodePoint(code);
-        i += 4;
-        break;
-      }
-      case "U": {
-        const code = parseInt(body.slice(i + 1, i + 9), 16);
-        if (Number.isNaN(code)) return null;
-        out += String.fromCodePoint(code);
-        i += 8;
-        break;
-      }
-      default: return null;
-    }
-  }
-  return out;
-}
-
-/**
- * End index (exclusive) of the TOML value starting at or after `start` in `text`.
- * String-aware: basic strings honor backslash escapes, literal strings do not.
- * Inline tables and arrays nest and are scanned with the same awareness.
- */
-function scanTomlValueEnd(text: string, start: number): number {
-  let i = start;
-  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
-  const first = text[i];
-  if (first === '"') {
-    // Multi-line basic string: `"""..."""`. The closing delimiter is a triple
-    // quote; a single or double quote inside the body does not end the token.
-    if (text[i + 1] === '"' && text[i + 2] === '"') {
-      i += 3;
-      while (i < text.length) {
-        if (text[i] === "\\") { i += 2; continue; }
-        if (text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
-          // TOML permits up to two quotes immediately inside the closing
-          // delimiter, so a 4- or 5-quote run means the extra one or two
-          // quotes are part of the value. Consume the full valid run and
-          // keep the surplus quotes in the body.
-          let end = i + 3;
-          if (text[end] === '"') {
-            end++;
-            if (text[end] === '"') end++;
-          }
-          return end;
-        }
-        i++;
-      }
-      return text.length;
-    }
-    i++;
-    while (i < text.length) {
-      if (text[i] === "\\") { i += 2; continue; }
-      if (text[i] === '"') return i + 1;
-      i++;
-    }
-    return text.length;
-  }
-  if (first === "'") {
-    // Multi-line literal string: `'''...'''`.
-    if (text[i + 1] === "'" && text[i + 2] === "'") {
-      i += 3;
-      while (i < text.length) {
-        if (text[i] === "'" && text[i + 1] === "'" && text[i + 2] === "'") {
-          // Same as multi-line basic: up to two surplus single quotes can
-          // precede the closing delimiter and remain part of the value.
-          let end = i + 3;
-          if (text[end] === "'") {
-            end++;
-            if (text[end] === "'") end++;
-          }
-          return end;
-        }
-        i++;
-      }
-      return text.length;
-    }
-    const close = text.indexOf("'", i + 1);
-    return close === -1 ? text.length : close + 1;
-  }
-  if (first === "{") {
-    const close = findInlineTableEnd(text, i);
-    return close === -1 ? text.length : close + 1;
-  }
-  if (first === "[") {
-    let depth = 0;
-    while (i < text.length) {
-      const c = text[i];
-      if (c === '"' || c === "'") { i = scanTomlValueEnd(text, i); continue; }
-      if (c === "[") depth++;
-      else if (c === "]") { depth--; if (depth === 0) return i + 1; }
-      i++;
-    }
-    return text.length;
-  }
-  while (i < text.length && !/[\s,}\]#]/.test(text[i])) i++;
-  return i;
-}
-
-/** Index of the `}` matching the `{` at `openIdx`, string-aware, or -1. */
-function findInlineTableEnd(text: string, openIdx: number): number {
-  let depth = 0;
-  let i = openIdx;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"' || c === "'") { i = scanTomlValueEnd(text, i); continue; }
-    if (c === "{") depth++;
-    else if (c === "}") { depth--; if (depth === 0) return i; }
-    i++;
-  }
-  return -1;
-}
-
-interface InlineEntry { keyStart: number; valueStart: number; valueEnd: number }
-
-/** Locate a top-level assignment while skipping complete (possibly multiline) values. */
-function findTomlAssignment(text: string, key: string): InlineEntry | null {
-  let lineStart = 0;
-  while (lineStart < text.length) {
-    let i = lineStart;
-    while (text[i] === " " || text[i] === "\t") i++;
-    const keyStart = i;
-    let keyText = "";
-    if (text[i] === '"' || text[i] === "'") {
-      const keyEnd = scanTomlValueEnd(text, i);
-      keyText = decodeTomlStringToken(text.slice(i, keyEnd)) ?? "";
-      i = keyEnd;
-    } else {
-      const match = /^[A-Za-z0-9_-]+/.exec(text.slice(i));
-      if (match) {
-        keyText = match[0];
-        i += match[0].length;
-      }
-    }
-    while (text[i] === " " || text[i] === "\t") i++;
-    if (keyText && text[i] === "=") {
-      const valueStart = i + 1;
-      const valueEnd = scanTomlValueEnd(text, valueStart);
-      if (keyText === key) return { keyStart, valueStart, valueEnd };
-      const nextLine = text.indexOf("\n", valueEnd);
-      lineStart = nextLine === -1 ? text.length : nextLine + 1;
-      continue;
-    }
-    const nextLine = text.indexOf("\n", lineStart);
-    lineStart = nextLine === -1 ? text.length : nextLine + 1;
-  }
-  return null;
-}
-
-/**
- * Locate `key = value` inside the inline-table body spanning [bodyStart, bodyEnd)
- * (exclusive of the braces), string-aware on both keys and values, or null.
- */
-function findInlineEntry(text: string, bodyStart: number, bodyEnd: number, key: string): InlineEntry | null {
-  let i = bodyStart;
-  while (i < bodyEnd) {
-    while (i < bodyEnd && /[\s,]/.test(text[i])) i++;
-    if (i >= bodyEnd) break;
-    const entryStart = i;
-    let keyText: string;
-    if (text[i] === '"' || text[i] === "'") {
-      const keyEnd = scanTomlValueEnd(text, i);
-      keyText = decodeTomlStringToken(text.slice(i, keyEnd)) ?? "";
-      i = keyEnd;
-    } else {
-      const m = /^[A-Za-z0-9_-]+/.exec(text.slice(i, bodyEnd));
-      if (!m) break;
-      keyText = m[0];
-      i += m[0].length;
-    }
-    while (i < bodyEnd && /\s/.test(text[i])) i++;
-    if (text[i] !== "=") { i = entryStart + 1; continue; }
-    i++;
-    while (i < bodyEnd && /\s/.test(text[i])) i++;
-    const valueStart = i;
-    const valueEnd = Math.min(scanTomlValueEnd(text, valueStart), bodyEnd);
-    if (keyText === key) return { keyStart: entryStart, valueStart, valueEnd };
-    i = valueEnd;
-  }
-  return null;
-}
-
-/** Whether a TOML assignment's value starts with a triple-quoted string. */
-function isMultilineTomlString(text: string, valueStart: number): boolean {
-  let start = valueStart;
-  while (text[start] === " " || text[start] === "\t") start++;
-  return text.startsWith('"""', start) || text.startsWith("'''", start);
-}
-
-/** Whether one field in a supported inline `multi_agent_v2` table is triple-quoted. */
-function hasInlineMultilineTomlString(text: string, assignment: InlineEntry, key: string): boolean {
-  let openIdx = assignment.valueStart;
-  while (text[openIdx] === " " || text[openIdx] === "\t") openIdx++;
-  if (text[openIdx] !== "{") return false;
-  const closeIdx = findInlineTableEnd(text, openIdx);
-  if (closeIdx === -1) return false;
-  const entry = findInlineEntry(text, openIdx + 1, closeIdx, key);
-  return entry !== null && isMultilineTomlString(text, entry.valueStart);
-}
 
 /**
  * Set or remove one scalar key inside a top-level TOML table, preserving every
@@ -1494,7 +1219,12 @@ export function isAtomicResidualError(error: unknown): boolean {
  * discarded by the byte-restore rollback. The per-call edits inside run on the
  * temp path, which takes its own lock harmlessly.
  */
-function applyConfigEditsAtomically(path: string, held: LockHandle, edit: (tempPath: string) => ConfigEditResult): ConfigEditResult {
+function applyConfigEditsAtomically(
+  path: string,
+  held: LockHandle,
+  edit: (tempPath: string) => ConfigEditResult,
+  beforeNative: string | null = null,
+): ConfigEditResult {
   const content = readConfigText(path);
   if (content === null) return { ok: false, error: `config.toml not readable at ${path}` };
   const tempPath = `${path}.ocx-migration.${process.pid}.${++migrationEditSeq}`;
@@ -1507,8 +1237,19 @@ function applyConfigEditsAtomically(path: string, held: LockHandle, edit: (tempP
     if (!result.ok) return result;
     const edited = readConfigText(tempPath);
     if (edited === null) return { ok: false, error: "temporary config migration output is unreadable" };
-    if (edited === content) return { ok: true, changed: false };
-    publishConfigWrite(path, held, (destination, hooks) => atomicWriteFile(destination, edited, undefined, hooks));
+    // The native child and the staged editor can each normalize EOL. A
+    // substantive child edit remains the baseline for the staged edit.
+    const baseline = beforeNative === null ? content : preserveAdvisorTableEol(content, beforeNative);
+    const next = preserveAdvisorTableEol(edited, baseline);
+    if (next === content) return { ok: true, changed: false };
+    // Rewriting an existing Codex config preserves its uninstall ownership.
+    publishConfigWrite(path, held, (destination, hooks) => atomicWriteFileNoFollowUnclaimed(destination, next, {
+      ...hooks,
+      validateBeforeRename: target => {
+        hooks.validateBeforeRename?.(target);
+        if (readConfigText(target) !== content) throw new ConfigWriteContentChanged();
+      },
+    }));
     return { ok: true, changed: true };
   } catch (error) {
     if (isAtomicResidualError(error)) innerResidual = true;
@@ -1616,6 +1357,14 @@ export function transitionMultiAgentV2(
   try {
     return withConfigWriteRecovery(path, held, () => {
       if (beforeEnabled !== enabled) assertNativeConfigWriteDestination(path, held);
+      let beforeNative: string | null = null;
+      const toggleNative = () => runConfigWriteChild(path, held, (env, validate) => {
+        beforeNative = readConfigText(path);
+        toggleFeature(enabled, env, () => {
+          validate();
+          beforeNative = readConfigText(path);
+        });
+      });
       if (enabled) {
         if (!beforeEnabled) {
           const staged = applyConfigEditsAtomically(path, held, tempPath => {
@@ -1624,7 +1373,7 @@ export function transitionMultiAgentV2(
             return editAgentsMaxThreads(null, tempPath);
           });
           if (!staged.ok) throw new Error(staged.error);
-          runConfigWriteChild(path, held, (env, validate) => toggleFeature(true, env, validate));
+          toggleNative();
         }
         if (!isMultiAgentV2Enabled(path)) throw new Error("codex feature command did not enable multi_agent_v2");
         const target = applyConfigEditsAtomically(path, held, tempPath => {
@@ -1633,17 +1382,17 @@ export function transitionMultiAgentV2(
             : setMaxConcurrentThreads(threadLimit, tempPath, migratedComment);
           if (!v2.ok) return v2;
           return editAgentsMaxThreads(null, tempPath);
-        });
+        }, beforeNative);
         if (!target.ok) throw new Error(target.error);
         if (hasAgentsMaxThreads(path) || getMaxConcurrentThreads(path) !== threadLimit) throw new Error("v2 thread-limit migration postcondition failed");
       } else {
-        if (beforeEnabled) runConfigWriteChild(path, held, (env, validate) => toggleFeature(false, env, validate));
+        if (beforeEnabled) toggleNative();
         if (isMultiAgentV2Enabled(path)) throw new Error("codex feature command did not disable multi_agent_v2");
         const target = applyConfigEditsAtomically(path, held, tempPath => {
           const v2 = removeMaxConcurrentThreads(tempPath);
           if (!v2.ok) return v2;
           return editAgentsMaxThreads(threadLimit, tempPath, migratedComment);
-        });
+        }, beforeNative);
         if (!target.ok) throw new Error(target.error);
         const agents = parsedTomlTable(readConfigText(path) ?? "", "agents");
         if (getMaxConcurrentThreads(path) !== null || getAgentsMaxThreads(path) !== threadLimit || (agents && Object.hasOwn(agents, LEGACY_AGENTS_THREAD_LIMIT_KEY))) throw new Error("v1 thread-limit migration postcondition failed");

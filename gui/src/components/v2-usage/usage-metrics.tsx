@@ -3,7 +3,7 @@ import type { Locale, TFn } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 import { formatEstimatedUsdValue as formatUsdEstimate } from "../../intl-formatters";
 import { IconInfo } from "../../icons";
-import { formatPct, hasThroughput, throughputTitle, type UsageDay, type UsageSummaryTotals } from "./usage-model";
+import { formatOptionalPct, formatOptionalTokens, tokenTotalOrUnknown, coverageOrUnknown, hasThroughput, throughputTitle, type UsageDay, type UsageSummaryTotals } from "./usage-model";
 
 /*
  * The four figures people open Usage for, as one hairline-divided stat group with a sparkline
@@ -74,7 +74,9 @@ export function UsageSummaryCards({
   activeDays,
   locale,
   t,
+  classifierFiltered = false,
 }: {
+  classifierFiltered?: boolean;
   summary: UsageSummaryTotals;
   days: UsageDay[];
   activeDays: number;
@@ -87,9 +89,12 @@ export function UsageSummaryCards({
   const costSpark = days.some(day => day.estimatedCostUsd !== undefined) ? days.map(day => day.estimatedCostUsd ?? 0) : undefined;
   const cacheReads = summary.cacheReadInputTokens ?? summary.cachedInputTokens;
   const cacheWrites = summary.cacheCreationInputTokens ?? 0;
+  const cacheCoverage = classifierFiltered ? summary.nonReadInputRequests : summary.cacheObservedRequests;
   const facts: { label: string; value: string; title?: string }[] = [
-    { label: t("usage.card.measured"), value: number.format(summary.measuredRequests) },
-    { label: t("usage.card.cachedTokens"), value: formatTokens(cacheReads, locale), title: t("usage.card.cachedTokensHint") },
+    { label: t("usage.nonReadInput"), value: summary.nonReadInputRequests && summary.nonReadInputTokens !== undefined ? `${formatTokens(summary.nonReadInputTokens, locale)} (${t("usage.metricCoverage", { measured: number.format(summary.nonReadInputRequests), total: number.format(summary.requests) })})` : t("usage.unavailable") },
+    { label: t("usage.averageDuration"), value: summary.durationSamples && summary.durationMs !== undefined ? [number.format(summary.durationMs / summary.durationSamples), "ms", `(${t("usage.metricCoverage", { measured: number.format(summary.durationSamples), total: number.format(summary.requests) })})`].join(" ") : t("usage.unavailable") },
+    { label: t("usage.card.measured"), value: summary.measuredRequests === undefined ? t("usageV2.dayModelUnavailable") : number.format(summary.measuredRequests) },
+    { label: t("usage.card.cachedTokens"), value: !classifierFiltered && cacheCoverage === undefined ? formatTokens(cacheReads, locale) : cacheCoverage !== undefined && (cacheCoverage > 0 || classifierFiltered) ? `${classifierFiltered && (cacheCoverage !== summary.requests || summary.cacheObservedRequests !== summary.requests) ? t("usage.unavailable") : formatTokens(cacheReads, locale)} (${t("usage.metricCoverage", { measured: number.format(cacheCoverage), total: number.format(summary.requests) })})` : t("usage.unavailable"), title: t("usage.card.cachedTokensHint") },
     ...(cacheWrites > 0 ? [{ label: t("usage.card.cacheWriteTokens"), value: formatTokens(cacheWrites, locale) }] : []),
     {
       label: t("usage.col.tokPerSec"),
@@ -111,9 +116,11 @@ export function UsageSummaryCards({
           />
           <Stat
             label={t("usage.card.totalTokens")}
-            value={formatTokens(summary.totalTokens, locale)}
+            value={formatOptionalTokens(tokenTotalOrUnknown(summary), locale, t("usageV2.dayModelUnavailable"))}
             spark={days.map(day => day.totalTokens)}
-            foot={t("usageV2.tokensSplit", { input: formatTokens(summary.inputTokens, locale), output: formatTokens(summary.outputTokens, locale) })}
+            foot={classifierFiltered && summary.breakdownRequests !== summary.requests
+              ? `${t("usage.unavailable")} (${summary.breakdownRequests === undefined ? t("usage.unavailable") : t("usage.metricCoverage", { measured: number.format(summary.breakdownRequests), total: number.format(summary.requests) })})`
+              : t("usageV2.tokensSplit", { input: formatTokens(summary.inputTokens, locale), output: formatTokens(summary.outputTokens, locale) })}
           />
           <Stat
             label={t("usageV2.costLabel")}
@@ -126,9 +133,9 @@ export function UsageSummaryCards({
           <Stat
             label={t("usage.card.coverage")}
             hint={t("usageV2.coverageHint")}
-            value={formatPct(summary.coverageRatio)}
-            meter={summary.coverageRatio}
-            foot={t("usageV2.coverageFoot", { measured: number.format(summary.measuredRequests), requests: number.format(summary.requests) })}
+            value={formatOptionalPct(coverageOrUnknown(summary), t("usageV2.dayModelUnavailable"))}
+            meter={coverageOrUnknown(summary)}
+            foot={summary.measuredRequests === undefined ? t("usageV2.dayModelUnavailable") : t("usageV2.coverageFoot", { measured: number.format(summary.measuredRequests), requests: number.format(summary.requests) })}
           />
         </div>
       </div>

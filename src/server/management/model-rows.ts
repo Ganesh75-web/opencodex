@@ -8,9 +8,10 @@
  *
  * Bodies are unchanged from their previous home; only `export` was added.
  */
+import { modelCapabilitySourceResolver, type ModelCapabilitySourceFields } from "./model-capability-sources";
 import type { CatalogModel } from "../../codex/catalog";
 import { antigravityFamilyDisabled } from "../../providers/antigravity-effort-families";
-import { observeModelCacheRevision } from "../../codex/model-cache";
+import { expireModelCache, getProviderDiscoveryStatus, observeModelCacheRevision } from "../../codex/model-cache";
 import { isPassiveRead } from "../../lib/passive-read";
 import {
   captureExportConfigAdmission,
@@ -28,6 +29,7 @@ import {
   nativeModelRows,
   nativeReasoningEfforts,
   uniqueCatalogModelsForPublicList,
+  isNativeOpenAiProviderEnabled,
   shouldIncludeAccountBoundNativeOpenAi,
   catalogModelEfforts,
 } from "../../codex/catalog";
@@ -40,21 +42,70 @@ import {
 } from "../../clients/config-export/contracts";
 import { customRowExportMetadata } from "./model-row-export-metadata";
 import { attachExportAliasSelectors } from "../../clients/config-export/alias-selectors";
+import { attachNestedSelectors } from "../../clients/config-export/nested-selectors";
 import { resolveExportReasoningAxes } from "../../clients/config-export/reasoning-metadata";
 import { providerContextCap } from "../../providers/context-cap";
-import { isVisionReasoningEffort, modelRecordValue, sanitizeCodexReasoningEfforts } from "../../reasoning-effort";
+import { isVisionReasoningEffort, keepReasoningLevels, modelRecordValue } from "../../reasoning-effort";
 import { routedSlug, slugEquals } from "../../providers/slug-codec";
 import type { OcxConfig } from "../../types";
 import { enrichProviderFromRegistry } from "../../providers/derive";
 import { ensureCodexEntitlementFreshness } from "../../codex/model-entitlements";
 import { fetchAllModels } from "./shared";
-import { CatalogGatherBusyError } from "../../codex/catalog/routed-gather";
+import { CatalogGatherBusyError, gatherRoutedModels, type GatherRoutedModelsOptions } from "../../codex/catalog/routed-gather";
+import { agyCatalogSelection } from "../../adapters/agy-acp/profiles";
+import { isProviderDiscoveryInFlight, withProviderDiscoveryInFlight } from "../../codex/catalog/provider-models";
 import { captureModelDiscoveryBaseline, finalizeModelDiscovery } from "../../providers/new-model-policy-runtime";
 import { reconcileSuccessfulModelDiscoveries } from "../../providers/new-model-policy";
 import { initialModelSelectionPending, pendingModelSelectionProviders } from "../../providers/initial-model-selection";
+import { captureInitialSelectionBaseline, finalizeInitialModelSelection } from "../../providers/initial-model-selection-runtime";
 import { catalogFastRowEligible, fastRowId } from "../fast-row";
 import { knownEffortRowIds } from "../effort-row";
 import { visionSidecarConsumerClassifier } from "../../vision/eligibility";
+import { hasOwnProvider } from "../../config/provider-name";
+import { preservesPhysicalComboProvider } from "../../combos/identifiers";
+import { knownModelIdsForProvider, routeConcreteModel, routedCatalogAuthority } from "../../router";
+import { isKimiCodingCatalogProvider } from "../../providers/kimi-catalog-authority";
+import { modelRowPrice, type ModelRowPrice } from "./model-row-price";
+
+/** Admit one manual discovery without joining work started by any caller. */
+export async function refreshProviderDiscovery(config: OcxConfig, name: string) {
+  const provider = config.providers[name];
+  if (!provider || provider.disabled || provider.adapter === "jev-decision") return undefined;
+  if (isProviderDiscoveryInFlight(name)) return "in-progress" as const;
+  const kimiCoding = isKimiCodingCatalogProvider(name, provider.baseUrl);
+  let authority = provider.adapter === "agy-acp" ? agyCatalogSelection()?.authority : undefined;
+  if (authority === undefined && kimiCoding) {
+    // Compare scoped cooldowns against the current Kimi identity, not provider scope.
+    try { authority = routedCatalogAuthority(name, provider); } catch { authority = undefined; }
+  }
+  // An unresolved Kimi identity (expired or reauth-required account) must not match a stored
+  // scoped failure; keep the gather path so it can refresh the credential.
+  if (!expireModelCache(name, authority, kimiCoding && authority === undefined)) {
+    return getProviderDiscoveryStatus(name);
+  }
+  return withProviderDiscoveryInFlight(name, async () => {
+    if (name === "kiro" && provider.adapter === "kiro" && provider.liveModels === true) {
+      const { refreshKiroRoster } = await import("../../providers/kiro-model-catalog");
+      await refreshKiroRoster(provider, true);
+    }
+    const baseline = captureModelDiscoveryBaseline(config);
+    const initial = initialModelSelectionPending(provider) ? captureInitialSelectionBaseline(config) : null;
+    const outcomes: NonNullable<GatherRoutedModelsOptions["providerModelOutcomes"]> = [];
+    const revisions = new Map<string, string>();
+    const models = await gatherRoutedModels(config, {
+      onlyProvider: name, providerModelOutcomes: outcomes, providerContentRevisions: revisions,
+    });
+    // A later full gather can start while this action runs. Its publication is not this action's receipt.
+    if (observeModelCacheRevision(name) !== revisions.get(name)) return undefined;
+    const discovery = getProviderDiscoveryStatus(name);
+    if (discovery?.status === "ok" && outcomes.some(outcome => outcome.state === "authoritative")) {
+      if (initial) finalizeInitialModelSelection(config, { ...initial, providers: [name] },
+        uniqueCatalogModelsForPublicList(models), [name]);
+      if (!finalizeModelDiscovery(config, baseline, models, [name], revisions)) throw new CatalogGatherBusyError();
+    }
+    return discovery;
+  });
+}
 
 /**
  * One row of the `/api/models` list. Routed rows spread a `CatalogModel`, so the shape is
@@ -66,11 +117,15 @@ export type ManagementModelRow = Partial<CatalogModel> & {
   id: string;
   namespaced: string;
   disabled: boolean;
+  /** The selector crosses a provider boundary through a configured blocked-model redirect. */
+  compactionRecoveryRedirected?: true;
   initialSelectionPending?: boolean;
   native?: boolean;
   custom?: boolean;
   customId?: string;
   manualPricing?: boolean;
+  /** Effective price and its source; absent when no tier can price the model. Never set on combos. */
+  price?: ModelRowPrice;
   fastRowAvailable?: boolean;
   displayNameOverride?: string;
   displayNameSource?: "operator" | "provider" | "fallback";
@@ -98,6 +153,9 @@ export type ManagementModelRow = Partial<CatalogModel> & {
    * config — so this compares values against what the model would inherit anyway.
    */
   reasoningOverridden?: boolean;
+  /** Per-axis provenance and same-name estimates (`model-capability-sources.ts`); routed rows only. */
+  capabilitySources?: ModelCapabilitySourceFields["capabilitySources"];
+  inferredCapabilities?: ModelCapabilitySourceFields["inferredCapabilities"];
   /**
    * Tool support a canonical source positively asserts (native identity, a catalog row's
    * `"tools"` capability, or the parallel-call opt-in — the same evidence
@@ -200,7 +258,7 @@ export function effectiveModelReasoningEfforts(config: OcxConfig, providerName: 
     const raw = modelRecordValue(enriched.modelReasoningEfforts, modelId) ?? enriched.reasoningEfforts;
     // Mirrors `configuredReasoningEfforts`, the reader the wire actually uses: a stored array is a
     // declaration even when it sanitizes down to nothing, and only a missing entry inherits.
-    if (Array.isArray(raw)) return sanitizeCodexReasoningEfforts(raw) ?? [];
+    if (Array.isArray(raw)) return keepReasoningLevels(raw) ?? [];
   }
   // A provider reselling a native OpenAI id inherits that model's pinned ladder.
   if (SUPPORTED_NATIVE_OPENAI_SLUGS.has(modelId)) {
@@ -307,6 +365,7 @@ export async function listManagementModelRows(
   options: {
     entitlementWaitMs?: number;
     models?: readonly CatalogModel[];
+    allowSuperseded?: boolean;
     /** Filled with each provider's content revision as of the moment its rows were chosen. */
     providerContentRevisions?: Map<string, string>;
   } = {},
@@ -322,7 +381,11 @@ export async function listManagementModelRows(
   // A passive read (#6959) also skips the entitlement refresh, which reaches the Codex accounts.
   const models = options.models === undefined
     ? isPassiveRead() ? [] : (await Promise.all([
-      fetchAllModels(config, options.providerContentRevisions, projection => { config = projection; }),
+      fetchAllModels(config, {
+        providerContentRevisions: options.providerContentRevisions,
+        allowSuperseded: options.allowSuperseded,
+        publishProjection: projection => { config = projection; },
+      }),
       ensureCodexEntitlementFreshness(config, {
         waitMs: options.entitlementWaitMs ?? 3_000,
       }),
@@ -345,6 +408,8 @@ export async function listManagementModelRows(
           autoCompactTokenLimit: undefined,
         })))
     : [];
+  // Price lookups match exact model ids, so an account-qualified native row prices as its model.
+  const accountNativePriceIds = new Map(accountNativeRows.map(row => [row.slug, row.metadataSlug]));
   const native: ManagementModelRow[] = [...nativeRows, ...accountNativeRows].map(row => {
     const reasoningEfforts = nativeReasoningEfforts(row.metadataSlug).filter(isVisionReasoningEffort);
     const defaultReasoningEffort = nativeDefaultReasoningEffort(row.metadataSlug);
@@ -456,6 +521,7 @@ export async function listManagementModelRows(
       ),
     };
   });
+  const capabilitySources = modelCapabilitySourceResolver(config);
   const dedupedRouted = publicModels.map((m): ManagementModelRow | null => {
     // Codex-facing slug (one "/", slug-codec); disabledModels compares tolerate both forms.
     const namespaced = catalogModelSlug(m);
@@ -474,7 +540,16 @@ export async function listManagementModelRows(
       ? effectiveModelDefaultReasoningEffort(config, m.provider, m.id, m.defaultReasoningEffort, reasoningEfforts)
       : undefined;
     const inputModalitiesDeclared = routed ? declaredModelInputModalities(config, m.provider, m.id) : undefined;
+    const savedProvider = routed ? config.providers[m.provider] : undefined;
+    const savedInputModalities = savedProvider
+      ? (savedProvider.modelCapabilities?.[m.id]?.inputModalities
+        ?? modelRecordValue(savedProvider.modelInputModalities, m.id))
+      : undefined;
+    const inputModalitiesManual = Array.isArray(savedInputModalities) && savedInputModalities.length > 0
+      ? savedInputModalities
+      : undefined;
     const contextWindowDeclared = routed ? config.providers[m.provider]?.modelContextWindows?.[m.id] : undefined;
+    const reasoningOverridden = routed ? reasoningOverrideFor(config, m.provider, m.id, catalogLadders) : undefined;
     return {
       ...m,
       ...displayName,
@@ -488,7 +563,8 @@ export async function listManagementModelRows(
       // here, where the config and the registry are both in hand.
       ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
       ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
-      ...(routed ? { reasoningOverridden: reasoningOverrideFor(config, m.provider, m.id, catalogLadders) } : {}),
+      ...(routed ? { reasoningOverridden } : {}),
+      ...(routed ? capabilitySources(m, { contextWindowDeclared, inputModalitiesDeclared: inputModalitiesManual, reasoningOverridden, reasoningEfforts }) : {}),
       ...(inputModalitiesDeclared !== undefined ? { inputModalitiesDeclared } : {}),
       ...(contextWindowDeclared !== undefined ? { contextWindowDeclared } : {}),
       // The authoritative export default is the GATHERED row's own declared default — never
@@ -515,6 +591,30 @@ export async function listManagementModelRows(
   const knownIds = config.fastRows === false ? new Set<string>() : knownEffortRowIds(config);
   for (const row of rows) knownIds.add(row.namespaced);
   const isVisionSidecarConsumer = visionSidecarConsumerClassifier(config);
+  const redirectSources = new Set(Object.entries(config.blockedModelRedirects ?? {})
+    .filter(([, target]) => target.includes("/")).map(([source]) => source));
+  const knownRedirectModelIds = new Map<string, Set<string>>();
+  const physicalComboProvider = preservesPhysicalComboProvider(config);
+  const crossesProvider = (row: ManagementModelRow) => {
+    if (redirectSources.size === 0 || row.native || row.disabled || (row.provider === "combo" && !physicalComboProvider)) return false;
+    try {
+      if (hasOwnProvider(config.providers, row.provider) && row.namespaced === routedSlug(row.provider, row.id)
+        && !redirectSources.has(row.id) && !redirectSources.has(`${row.provider}/${row.id}`)
+        && !redirectSources.has(row.namespaced) && !redirectSources.has(`${row.provider}/${row.namespaced}`)) {
+        let known = knownRedirectModelIds.get(row.provider);
+        if (!known) {
+          known = new Set(knownModelIdsForProvider(row.provider, config.providers[row.provider], config));
+          knownRedirectModelIds.set(row.provider, known);
+        }
+        // Known explicit ids resolve before aliases. A stale catalog row can still
+        // resolve as an alias, so leave it to the full router.
+        if (known.has(row.id) || known.has(row.namespaced)) return false;
+      }
+      return routeConcreteModel(config, row.namespaced).credentialDomainRewrite === true;
+    } catch {
+      return false;
+    }
+  };
   return rows.map(row => {
     const pending = initialModelSelectionPending(config.providers[row.provider]);
     const modelCosts = Object.hasOwn(config.providers, row.provider)
@@ -533,13 +633,17 @@ export async function listManagementModelRows(
     const supportsReasoning = row.exportMetadata?.supportsReasoning
       ?? row.supportsReasoning
       ?? knownReasoningSupport(row);
+    const priceId = row.native ? accountNativePriceIds.get(row.id) ?? row.id : row.id;
+    const price = row.provider !== "combo" ? modelRowPrice(row.provider, priceId) : undefined;
     return {
       ...row,
+      ...(crossesProvider(row) ? { compactionRecoveryRedirected: true as const } : {}),
       // One shared definition with the request path: the GUI must not re-derive consumer
       // status from declared-vs-advertised modalities (see the field doc above).
       visionSidecarConsumer: isVisionSidecarConsumer(row.provider, row.id),
       ...(!row.native && modelCosts !== undefined && Object.hasOwn(modelCosts, row.id)
         ? { manualPricing: true } : {}),
+      ...(row.provider !== "combo" && price ? { price } : {}),
       ...(pending ? { disabled: true, initialSelectionPending: true } : {}),
       fastRowAvailable: !row.disabled && !pending
         && !knownIds.has(fastRowId(row.namespaced)) && catalogFastRowEligible(config, row),
@@ -676,8 +780,15 @@ export async function loadExportModels(
   // Management deliberately lists the full roster so hidden models can be enabled.
   // A client picker must also honor the provider selection, not just its blocklist.
   const visibleRouted = new Set(filterCatalogVisibleModels(rows.filter(row => !row.native), admitted));
-  const projected = attachExportAliasSelectors(admitted, rows.map(toExportModel));
-  const exported = projected.filter((_, index) => !rows[index]!.disabled && (rows[index]!.native || visibleRouted.has(rows[index]!)));
+  // A native row is only selectable while the canonical OpenAI provider can route it. The
+  // router answers a bare `gpt-*` with `NoEnabledOpenAiProviderError` as soon as that provider
+  // is disabled, so exporting the row would hand a client a selector the proxy refuses. The
+  // account-qualified rows that `listManagementModelRows` only builds under
+  // `shouldIncludeAccountBoundNativeOpenAi` are therefore already absent here in that state.
+  const nativeRoutable = isNativeOpenAiProviderEnabled(admitted);
+  const projected = attachNestedSelectors(admitted, attachExportAliasSelectors(admitted, rows.map(toExportModel)));
+  const exported = projected.filter((_, index) => !rows[index]!.disabled
+    && (rows[index]!.native ? nativeRoutable : visibleRouted.has(rows[index]!)));
   // Retain the FINAL projection, not an input to it. A preview that rebuilt from raw provider
   // caches would miss static and forward providers, which never populate one, and would skip the
   // retention, metadata, combo and filtering this function applies afterwards.

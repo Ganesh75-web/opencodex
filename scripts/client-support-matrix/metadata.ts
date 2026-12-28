@@ -16,7 +16,7 @@
  * Adding a client: add an entry here, then run `bun run docs:clients`.
  */
 
-export type MatrixProtocol = "responses" | "chat-completions" | "anthropic-messages" | "openai-compatible";
+export type MatrixProtocol = "responses" | "chat-completions" | "anthropic-messages" | "openai-compatible" | "gemini-compatible";
 
 export interface ProtocolField {
   /** Dotted path into the built config; `*` matches any key or array index. */
@@ -24,6 +24,10 @@ export interface ProtocolField {
   /** Exact value -> protocol, or (match: "suffix") a value suffix -> protocol. */
   values: Readonly<Record<string, MatrixProtocol>>;
   match?: "exact" | "suffix";
+  /** Model-level override: entries may omit the field, but at least one must carry it. */
+  perModel?: true;
+  /** Field inside a JSON-encoded config value, such as a SQLite JSON column. */
+  jsonKey?: string;
 }
 
 export interface TestReference {
@@ -95,8 +99,13 @@ export const EXPORT_CLIENT_METADATA: Readonly<Record<string, ExportClientMetadat
   },
   opencode: {
     label: "OpenCode",
-    protocolFields: [{ path: "provider.opencodex.npm", values: AI_SDK }],
-    test: { file: "tests/config/client-config-export.test.ts", title: "carries the V1 schema and only the opencodex provider key", mentions: ["opencode"] },
+    protocolFields: [
+      { path: "provider.opencodex.npm", values: { "@ai-sdk/openai": "responses" } },
+      { path: "providers.opencodex.package", values: { "@opencode/ai/providers/openai-compatible-responses": "responses" } },
+      { path: "provider.opencodex.models.*.provider.npm", values: AI_SDK, perModel: true },
+      { path: "providers.opencodex.models.*.package", values: { "@opencode/ai/providers/openai-compatible": "chat-completions" }, perModel: true },
+    ],
+    test: { file: "tests/config/client-config-export.test.ts", title: "OpenCode selects the protocol for each concrete model in both config generations", mentions: ["opencode"] },
     guide: "guides/opencode",
   },
   pi: {
@@ -209,6 +218,17 @@ export const EXPORT_CLIENT_METADATA: Readonly<Record<string, ExportClientMetadat
     protocolFields: [{ path: "providerInstances.opencodex.driver", values: { claudeAgent: "anthropic-messages" } }],
     test: { file: "tests/clients/t3code-client.test.ts", title: "the provider instance routes T3 Code's Claude driver through the proxy origin with a non-secret marker", mentions: ["t3code", "T3"] },
   },
+  "github-copilot-app": {
+    label: "GitHub Copilot Desktop App",
+    protocolFields: [{ path: "model_providers.opencodex.settings_json", jsonKey: "wireApi", values: { responses: "responses" } }],
+    test: { file: "tests/clients/desktop-copilot-client.test.ts", title: "exports GitHub Copilot Desktop App Responses settings and filters the catalog", mentions: ["buildGithubCopilotAppClientConfig"] },
+    guide: "guides/github-copilot-app",
+  },
+  "github-copilot": {
+    label: "GitHub Copilot CLI",
+    protocolFields: [{ path: "providers.*.type", values: OPENAI_FAMILY }],
+    test: { file: "tests/clients/copilot-cli-client.test.ts", title: "the provider routes Copilot's OpenAI provider through the proxy with a non-secret placeholder", mentions: ["github-copilot", "Copilot"] },
+  },
 };
 
 /**
@@ -246,3 +266,22 @@ export const NATIVE_CLIENT_METADATA: Readonly<Record<string, NativeClientMetadat
 };
 
 
+
+/** Gateway connectors own a separate connect/restore workflow, not an export or managed file integration. */
+export const GATEWAY_CLIENT_METADATA: Readonly<Record<string, NativeClientMetadata>> = {
+  antigravity: {
+    label: "Antigravity (desktop)",
+    protocols: ["openai-compatible"],
+    anchors: [{ file: "src/integrations/gateway-clients/antigravity.ts", text: 'wireProtocol: "openai"' }],
+    test: { file: "tests/clients/gateway-clients.test.ts", title: "connect then disconnect restores a user file byte for byte, and re-connect is idempotent", mentions: ["GATEWAY_CLIENTS.antigravity"] },
+  },
+  agy: {
+    label: "agy (CLI)",
+    protocols: ["gemini-compatible"],
+    anchors: [
+      { file: "src/integrations/gateway-clients/agy.ts", text: "AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'" },
+      { file: "src/integrations/gateway-clients/agy.ts", text: "$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = 'genai'" },
+    ],
+    test: { file: "tests/clients/gateway-clients.test.ts", title: "zsh profile created when none exists, then removed with its file on disconnect", mentions: ["GATEWAY_CLIENTS.agy"] },
+  },
+};

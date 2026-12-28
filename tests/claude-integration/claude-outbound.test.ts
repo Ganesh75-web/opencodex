@@ -6,6 +6,7 @@ import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   anthropicErrorBody,
@@ -61,6 +62,17 @@ function unspacedSse(name: string, data: Record<string, unknown>): string {
 }
 
 const DONE_SSE = "data: [DONE]\n\n";
+
+test("a streamed Messages terminal retains the explicit veto on both coded and ordinary failures", async () => {
+  for (const code of ["upstream_reset_replay_refused", "server_error"]) {
+    const response = { status: "failed", error: { code, message: "private fixture diagnostic", retryable: false } };
+    const wire = responsesSseToAnthropicSse(streamFrom(sse("response.failed", { type: "response.failed", response })), "fixture");
+    const text = await new Response(wire).text();
+    expect(text).not.toContain("private fixture diagnostic");
+    const data = text.split("\n").find(line => line.startsWith("data: "))!;
+    expect(JSON.parse(data.slice(6))).toMatchObject({ type: "error", retryable: false });
+  }
+});
 
 function streamFrom(text: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -1821,6 +1833,7 @@ describe("Messages ingress context errors", () => {
   let previousHome: string | undefined;
   let isolated: IsolatedCodexHome;
   const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
 
   beforeEach(() => {
     previousHome = process.env.OPENCODEX_HOME;
@@ -1830,6 +1843,7 @@ describe("Messages ingress context errors", () => {
   });
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWebSocket;
     isolated.restore();
     if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousHome;
@@ -1857,6 +1871,8 @@ describe("Messages ingress context errors", () => {
       } } as OcxConfig;
       if (canonical) {
         config.providers.native!.baseUrl = "https://chatgpt.com/backend-api/codex";
+        // This fixture owns HTTP/SSE only; keep native WSS off the real service.
+        redirectCanonicalCodexTo(upstream.url.toString());
         globalThis.fetch = ((input, init) => {
           const url = input instanceof Request ? input.url : String(input);
           if (url === "https://chatgpt.com/backend-api/codex/responses") {

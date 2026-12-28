@@ -234,6 +234,27 @@ describe("ocx provider", () => {
     }
   });
 
+  test("provider add persists a validated GitHub Copilot enterprise host and rejects invalid hosts", () => {
+    const { dir, configPath } = freshConfig();
+    try {
+      const before = readFileSync(configPath, "utf8");
+      for (const args of [
+        ["provider", "add", "github-copilot", "--github-copilot-host", "https://octocorp.ghe.com"],
+        ["provider", "add", "github-copilot", "--github-copilot-host", "a.b.ghe.com"],
+        ["provider", "add", "deepseek", "--api-key", "sk-test", "--github-copilot-host", "octocorp.ghe.com"],
+      ]) {
+        const rejected = runCli(args, { OPENCODEX_HOME: dir });
+        expect(rejected.status).toBe(1);
+        expect(readFileSync(configPath, "utf8")).toBe(before);
+      }
+      const ok = runCli(["provider", "add", "github-copilot", "--github-copilot-host", "OctoCorp.GHE.com"], { OPENCODEX_HOME: dir });
+      expect(ok.status).toBe(0);
+      expect(readConfig(dir).providers["github-copilot"].githubCopilotHost).toBe("octocorp.ghe.com");
+    } finally {
+      removeTreeWithRetry(dir);
+    }
+  });
+
   test("provider add rejects a configured Codex account namespace without mutating config", () => {
     const { dir, configPath } = freshConfig({
       codexAccountNamespaces: { deepseek: "side-account-id" },
@@ -479,6 +500,37 @@ describe("ocx provider", () => {
       expect(config.providers.deepseek).toBeUndefined();
       expect(config.providers.openai).toBeDefined();
     } finally {
+      removeTreeWithRetry(dir);
+    }
+  });
+
+  test("local provider remove leaves stored logins in place, Kimi rows included (#8087)", async () => {
+    const kimiBase = "https://api.kimi.com/coding/v1";
+    const { dir } = freshConfig({
+      providers: {
+        openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" },
+        kimi: { adapter: "openai-chat", baseUrl: kimiBase, authMode: "oauth" },
+        "kimi-responses": { adapter: "openai-responses", baseUrl: kimiBase, authMode: "oauth" },
+      },
+    });
+    const priorHome = process.env.OPENCODEX_HOME;
+    try {
+      process.env.OPENCODEX_HOME = dir;
+      const { saveCredential } = await import("../../src/oauth/store");
+      await saveCredential("kimi", { access: "synthetic-access", refresh: "synthetic-refresh", expires: Date.now() + 3_600_000, accountId: "kimi-user" });
+      const authStore = () => JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as Record<string, unknown>;
+
+      const sibling = runCli(["provider", "remove", "kimi-responses"], { OPENCODEX_HOME: dir }, true);
+      expect(sibling.status).toBe(0);
+      expect(Object.keys(authStore())).toContain("kimi");
+
+      // Like every other provider, local removal never deletes a login; the dashboard delete does.
+      const last = runCli(["provider", "remove", "kimi"], { OPENCODEX_HOME: dir }, true);
+      expect(last.status).toBe(0);
+      expect(Object.keys(authStore())).toContain("kimi");
+      expect(readConfig(dir).providers.kimi).toBeUndefined();
+    } finally {
+      if (priorHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = priorHome;
       removeTreeWithRetry(dir);
     }
   });

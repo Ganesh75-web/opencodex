@@ -1,3 +1,5 @@
+import { markInternalRequestBody } from "../request-decompress";
+import { runOutsideTurnReplay } from "../../lib/turn-replay-gate";
 import { readBoundedResponseBytes } from "../../lib/bounded-body";
 import { hasResponseMediaType } from "../../lib/http-response-semantics";
 import { JevModelInvokeError, type JevModelInvoke, type JevModelInvokeResult } from "../../combos/jev-model-backend";
@@ -56,22 +58,28 @@ function responseUsage(response: Record<string, unknown>): Record<string, number
   return Object.keys(usage).length > 0 ? usage : undefined;
 }
 
-function terminalResult(response: Record<string, unknown>, deltaText: string): JevModelInvokeResult {
-  if (response.error !== undefined && response.error !== null) throw new JevModelInvokeError("http", "decision model failed");
-  if (response.status !== "completed") throw new JevModelInvokeError("malformed", "decision model did not complete");
+function terminalResult(response: Record<string, unknown>, deltaText: string, includeUsage: boolean): JevModelInvokeResult {
+  const usage = includeUsage ? responseUsage(response) : undefined;
+  if (response.error !== undefined && response.error !== null) throw new JevModelInvokeError("http", "decision model failed", usage);
+  if (response.status !== "completed") throw new JevModelInvokeError("malformed", "decision model did not complete", usage);
   const text = messageOutputText(response.output) ?? deltaText;
-  const usage = responseUsage(response);
   return { text, ...(usage ? { usage } : {}) };
 }
 
-function decodeSse(bytes: Uint8Array): JevModelInvokeResult {
+function decodeSse(bytes: Uint8Array, includeUsage: boolean): JevModelInvokeResult {
   let completed: Record<string, unknown> | undefined;
   let terminal: string | undefined;
+  let terminalResponse: Record<string, unknown> | undefined;
   let deltaText = "";
   const inspector = createSseInspector({
     onTerminal: status => { terminal ??= status; },
     onCompletedResponse: value => { if (isRecord(value)) completed = value; },
     onParsedPayload: payload => {
+      // The payload callback runs before onTerminal. Keep the first terminal's raw response
+      // even when the inspector cannot reconstruct its output.
+      if (!terminal && includeUsage) {
+        terminalResponse = isRecord(payload) && isRecord(payload.response) ? payload.response : undefined;
+      }
       if (isRecord(payload) && payload.type === "response.output_text.delta" && typeof payload.delta === "string") {
         deltaText += payload.delta;
       }
@@ -84,9 +92,10 @@ function decodeSse(bytes: Uint8Array): JevModelInvokeResult {
     inspector.dispose();
   }
   if (terminal !== "completed" || !completed) {
-    throw new JevModelInvokeError(terminal === "failed" ? "http" : "malformed", "decision model did not complete");
+    const usage = terminal && terminalResponse ? responseUsage(terminalResponse) : undefined;
+    throw new JevModelInvokeError(terminal === "failed" ? "http" : "malformed", "decision model did not complete", usage);
   }
-  return terminalResult({ ...completed, status: completed.status ?? "completed" }, deltaText);
+  return terminalResult({ ...completed, status: completed.status ?? "completed" }, deltaText, includeUsage);
 }
 
 /**
@@ -123,11 +132,14 @@ export function jevDecisionReasoningEffort(config: OcxConfig, model: string): st
  * or conversation header. It therefore runs on credentials configured on provider rows only.
  */
 export function createJevModelInvoker(context: JevModelInvokerContext): JevModelInvoke {
-  return async ({ model, instructions, input, signal, withoutQuota }) => {
+  const encoder = new TextEncoder();
+  const serialize = (request: { model: string; instructions: string; input: string }) =>
+    serializeJevModelRequest(request, jevDecisionReasoningEffort(context.config, request.model));
+  const invoke: JevModelInvoke = async ({ model, instructions, input, signal, withoutQuota }) => {
     const effort = jevDecisionReasoningEffort(context.config, model);
     let body = serializeJevModelRequest({ model, instructions, input }, effort);
     /** True when the serialized decision request exceeds the request byte limit. */
-    const oversized = () => new TextEncoder().encode(body).byteLength > JEV_MAX_REQUEST_BYTES;
+    const oversized = () => encoder.encode(body).byteLength > JEV_MAX_REQUEST_BYTES;
     let quotaOmitted = false;
     if (oversized() && withoutQuota) {
       body = serializeJevModelRequest({ model, ...withoutQuota }, effort);
@@ -147,7 +159,8 @@ export function createJevModelInvoker(context: JevModelInvokerContext): JevModel
         body,
         signal,
       });
-      const response = await context.handleResponses(request, context.config, childLog, {
+      // The decision call is its own logical request, never the caller's turn (src/lib/turn-replay-gate.ts).
+      const response = await runOutsideTurnReplay(() => context.handleResponses(markInternalRequestBody(request), context.config, childLog, {
         abortSignal: signal,
         ...(context.options.admission ? { admission: context.options.admission } : {}),
         // The parent's resolved snapshot, not a scope recomputed from its admission: a
@@ -164,15 +177,17 @@ export function createJevModelInvoker(context: JevModelInvokerContext): JevModel
         sendBudget: createInferenceSendBudget(context.req, childLog),
         turnAdmissionLease: lease,
         internalDecisionCall: true,
-      });
+      }));
       if (!response.ok) {
         try { void response.body?.cancel().catch(() => undefined); } catch { /* best effort */ }
         throw new JevModelInvokeError("http", `decision model returned ${response.status}`);
       }
       const bounded = await readBoundedResponseBytes(response, { maxBytes: JEV_MAX_RESPONSE_BYTES, signal });
       if (bounded.oversized) throw new JevModelInvokeError("malformed", "decision response too large");
+      // Apply process-owned provenance before decoding either a success or a failed terminal.
+      const includeUsage = !childLog.clientResponseUsage;
       const result = hasResponseMediaType(response.headers, "text/event-stream")
-        ? decodeSse(bounded.bytes)
+        ? decodeSse(bounded.bytes, includeUsage)
         : (() => {
           let parsed: unknown;
           try {
@@ -181,10 +196,13 @@ export function createJevModelInvoker(context: JevModelInvokerContext): JevModel
             throw new JevModelInvokeError("malformed", "decision response is not JSON");
           }
           if (!isRecord(parsed)) throw new JevModelInvokeError("malformed", "decision response is not an object");
-          return terminalResult(parsed, "");
+          return terminalResult(parsed, "", includeUsage);
         })();
       usage = result.usage;
       return quotaOmitted ? { ...result, quotaOmitted: true } : result;
+    } catch (error) {
+      if (error instanceof JevModelInvokeError) usage = error.usage;
+      throw error;
     } finally {
       // No final log row is written for this detached context, so settle its spend here.
       childLog.spendTracker?.settle(childLog.usage ?? (usage
@@ -193,4 +211,6 @@ export function createJevModelInvoker(context: JevModelInvokerContext): JevModel
       lease.release();
     }
   };
+  invoke.serializedBytes = request => encoder.encode(serialize(request)).byteLength;
+  return invoke;
 }

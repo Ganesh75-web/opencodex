@@ -25,6 +25,8 @@ ocx help --all                   # full top-level reference, when needed
 ```
 
 Then read only the matching [task chapter](references/01_management_surface.md).
+If you loaded this guide from the CLI, list references with `ocx skills get ocx --references`
+and read one with `ocx skills get ocx --reference 03_recipes` (replace the name as needed).
 For example, use [providers/models](references/01_surface_providers-models.md)
 for catalog work or [Lab](references/01_surface_lab.md) for local evidence.
 Use `ocx help <family> <leaf>` or appended `--help`, not a trailing bare `help`
@@ -109,6 +111,11 @@ starring would be useful, say so and let the user decide.
 
 The same boundary covers the session-gated `/api/codex-prompt` writes: read them with
 `ocx inspect codex-prompt`, and leave the writes to the dashboard.
+
+It also covers paid OpenAI Batch jobs, which spend the user's API credit. Prepare
+an offline `ocx batch review` receipt or a `--dry-run` preview and read status or
+results with authorized credentials. The user runs paid `ocx batch submit` or
+`ocx batch approve` in their own terminal.
 
 ## Secret-bearing commands
 

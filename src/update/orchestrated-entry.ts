@@ -10,7 +10,7 @@ import { resolveServiceOwnership } from "../service/state";
 import type { ServiceOwnershipResolution } from "../service/state";
 import { inspectDesktopSupervision, type SupervisionEvidence } from "../service/desktop-supervision.mjs";
 import { diagnoseService } from "../service/diagnostics";
-import { detectInstallOwnership, defaultUpdateTag, latestVersion } from "./index";
+import { detectInstallOwnership, defaultUpdateTag, latestVersion, resolveCurrentPnpmGlobalOwner } from "./index";
 import { parseOrchestratedUpdateArgs, type OrchestratedUpdateArgs } from "./orchestrated-arguments.mjs";
 import { buildOrchestratedPlan, type PlanInputs } from "./orchestrated-plan";
 import { inspectLiveOrchestratedIdentity } from "./orchestrated-live-identity";
@@ -26,6 +26,8 @@ import { createUpdatePlanToken } from "./orchestrated-token.mjs";
 import { selfLaunchArgv } from "../lib/self-launch-argv";
 import { proxyIdentityAt } from "../server/proxy-liveness";
 import { probeSpawn, probeSpawnSync } from "./mutation-guard.mjs";
+import { windowsDesktopInstall } from "../desktop-update/install";
+import { orchestratedUpdateStderrLine } from "./orchestrated-stderr.mjs";
 
 type Request = Extract<OrchestratedUpdateArgs, { ok: true }>;
 type DetectedInstaller = PlanInputs["installer"] | "standalone";
@@ -50,11 +52,19 @@ export function classifyPlanRuntimeOwner(identity: ServingIdentity, owner: Servi
   return { runtimeOwner, permits: !uncertain && !identityUnknown && policy.mayReplacePackage };
 }
 
+export function classifyOrchestratedInstall(input: { installer: DetectedInstaller; path: string },
+  probes: { windowsDesktop?: () => boolean } = {}): ReturnType<OrchestratedPlanDeps["install"]> {
+  const desktopPath = /(?:[\\/]\.opencodex-desktop[\\/]|\.app[\\/]Contents[\\/])/i.test(input.path)
+    || (input.installer === "standalone" && (probes.windowsDesktop?.() ?? false));
+  return { installer: input.installer, cliRoot: input.path, desktopPath };
+}
+
 const defaultDeps: OrchestratedPlanDeps = {
   install() {
     const installer = detectInstallOwnership().installer;
     const path = installer === "standalone" ? process.execPath : resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-    return { installer, cliRoot: realpathSync.native(path), desktopPath: /(?:[\\/]\.opencodex-desktop[\\/]|\.app[\\/]Contents[\\/])/i.test(path) };
+    const classified = classifyOrchestratedInstall({ installer, path }, { windowsDesktop: () => !!windowsDesktopInstall() });
+    return { ...classified, cliRoot: realpathSync.native(path) };
   },
   currentVersion: packageVersion,
   async identity() {
@@ -77,12 +87,21 @@ const defaultDeps: OrchestratedPlanDeps = {
     const cache = mkdtempSync(join(tmpdir(), "ocx-registry-probe-"));
     const overrides = { npm_config_cache: cache, npm_config_logs_dir: join(cache, "logs"), npm_config_logs_max: "0",
       npm_config_update_notifier: "false", pnpm_config_cache_dir: join(cache, "pnpm-cache"),
-      npm_config_cache_dir: join(cache, "pnpm-cache"), npm_config_store_dir: join(cache, "pnpm-store"),
-      pnpm_config_store_dir: join(cache, "pnpm-store"), pnpm_config_state_dir: join(cache, "pnpm-state"),
+      npm_config_cache_dir: join(cache, "pnpm-cache"), pnpm_config_state_dir: join(cache, "pnpm-state"),
       BUN_INSTALL_CACHE_DIR: join(cache, "bun-cache"), XDG_CACHE_HOME: join(cache, "xdg-cache"), XDG_STATE_HOME: join(cache, "xdg-state") };
     const keys = new Set(Object.keys(overrides).map(key => key.toLowerCase()));
     const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !keys.has(key.toLowerCase()))), ...overrides };
-    try { return latestVersion(selector, installer as "npm" | "pnpm" | "bun", undefined, probeSpawnSync, env); }
+    try {
+      if (installer === "pnpm") {
+        // Store proof must see the installed package's configured store. Only the version query uses the temporary store.
+        const proof = resolveCurrentPnpmGlobalOwner(undefined, { spawn: probeSpawnSync, env });
+        if (!proof.ok) return null;
+        const storeOverrides = { npm_config_store_dir: join(cache, "pnpm-store"), pnpm_config_store_dir: join(cache, "pnpm-store") };
+        const registryEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !Object.hasOwn(storeOverrides, key.toLowerCase())));
+        return latestVersion(selector, installer, proof.owner, probeSpawnSync, { ...registryEnv, ...storeOverrides });
+      }
+      return latestVersion(selector, installer as "npm" | "bun", undefined, probeSpawnSync, env);
+    }
     finally { rmSync(cache, { recursive: true, force: true }); }
   },
   inFlight: () => isUpdateInFlight(getConfigDir()),
@@ -103,13 +122,19 @@ export async function inspectNodeOrchestratedIdentity(cliRoot: string, targetVer
   }) };
 }
 
+const sameInstallPath = (left: string | null, right: string | null): boolean => (
+  process.platform === "win32" && typeof left === "string" && typeof right === "string"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right
+);
+
 export async function verifyOrchestratedChildIdentity(expected: OrchestratedExpect, targetVersion: string): Promise<boolean> {
-  if (getConfigDir() !== expected.home) return false;
+  if (!sameInstallPath(getConfigDir(), expected.home) || expected.pnpmOwner !== undefined) return false;
   const install = defaultDeps.install();
   const identity = await defaultDeps.identity();
-  if (install.installer !== "bun" || install.cliRoot !== expected.cliRoot || (identity.kind !== "live" && identity.kind !== "absent")) return false;
+  if (install.installer !== "bun" || !sameInstallPath(install.cliRoot, expected.cliRoot) || (identity.kind !== "live" && identity.kind !== "absent")) return false;
   const live = identity.kind === "live" ? identity : null;
-  if ((live?.servingRoot ?? null) !== expected.servingRoot || (live?.runtime.pid ?? null) !== expected.runtimePid) return false;
+  if (!sameInstallPath(live?.servingRoot ?? null, expected.servingRoot) || (live?.runtime.pid ?? null) !== expected.runtimePid) return false;
   const ownership = defaultDeps.ownership(identity);
   return ownership.permits && createUpdatePlanToken({ currentVersion: defaultDeps.currentVersion(), targetVersion,
     installer: install.installer, cliRoot: install.cliRoot, servingRoot: live?.servingRoot ?? null,
@@ -132,7 +157,7 @@ export async function observeOrchestratedPlan(request: Request, deps: Orchestrat
     targetVersion = request.version && resolved !== request.version ? null : resolved;
   } catch { targetVersion = null; }
   const plan = buildOrchestratedPlan({ currentVersion, targetVersion, installer, runtimeOwner, cliRoot: install.cliRoot,
-    identity, ownershipPermits: permits, updateInFlight });
+    identity, ownershipPermits: permits, updateInFlight, allowDowngrade: request.allowDowngrade === true });
   return unavailable ? { ...plan, canApply: false, reason: "plan-unavailable" as const } : plan;
 }
 
@@ -179,14 +204,14 @@ export async function applyOrchestratedBun(plan: Plan, request: Request, deps: B
     childStarted = false;
     const outcome = channel.read() as Outcome | null;
     const activeRoot = outcome?.phase === "installed" ? outcome.activeRoot : plan.cliPath;
-    const targetVerified = outcome?.phase === "installed" && activeRoot === plan.cliPath
+    const targetVerified = outcome?.phase === "installed" && sameInstallPath(activeRoot, plan.cliPath)
       && verifyOrchestratedInstall(activeRoot, plan.targetVersion, "bun");
     const previousVerified = verifyOrchestratedInstall(plan.cliPath, plan.currentVersion, "bun");
     let runtimeHealthy = !plan.restartRequired, restarted = false;
     if (plan.restartRequired) {
       try {
       const after = await deps.identity();
-      if (after.kind === "live" && after.servingRoot === activeRoot) {
+      if (after.kind === "live" && sameInstallPath(after.servingRoot, activeRoot)) {
         const health = await proxyIdentityAt(after.runtime.port, { hostname: after.runtime.hostname, expectedPid: after.runtime.pid });
         runtimeHealthy = health?.version === (outcome?.phase === "installed" ? plan.targetVersion : plan.currentVersion);
         restarted = after.runtime.pid !== live?.runtime.pid;
@@ -209,7 +234,7 @@ export async function runOrchestratedUpdate(argv: string[]): Promise<number> {
   const parsed = parseOrchestratedUpdateArgs(argv);
   if (!parsed.ok) {
     console.log(JSON.stringify({ error: "usage" }));
-    console.error("Usage: ocx update (--plan | --yes) --json [--tag latest|preview | --version <version>]");
+    console.error("Usage: ocx update (--plan | --yes) --json [--tag latest|preview | --version <version> [--allow-downgrade]]");
     return 64;
   }
   const plan = await observeOrchestratedPlan(parsed);
@@ -217,18 +242,20 @@ export async function runOrchestratedUpdate(argv: string[]): Promise<number> {
     console.log(JSON.stringify(plan));
     return 0;
   }
+  // stdout carries the one JSON result; a non-zero exit also names its reason on stderr.
+  const finish = (exitCode: number, result: object) => {
+    console.log(JSON.stringify(result));
+    const line = orchestratedUpdateStderrLine(exitCode, result as { error?: unknown });
+    if (line) console.error(line);
+    return exitCode;
+  };
   const admission = decideOrchestratedApply(plan, parsed, Date.now());
-  if (admission.kind === "done") {
-    console.log(JSON.stringify(admission.result));
-    return admission.exitCode;
-  }
+  if (admission.kind === "done") return finish(admission.exitCode, admission.result);
   if (plan.installer === "bun") {
     const result = await applyOrchestratedBun(plan, parsed, { home: getConfigDir(), identity: defaultDeps.identity,
       now: Date.now, spawn: (exe, args, options) => probeSpawn(exe, args, options) });
-    console.log(JSON.stringify(result.result));
-    return result.exitCode;
+    return finish(result.exitCode, result.result);
   }
-  console.log(JSON.stringify({ schema: "ocx.update.result/1", applied: false, fromVersion: plan.currentVersion,
-    toVersion: null, installer: plan.installer, restarted: false, healthy: false, rolledBack: false, error: plan.reason ?? "plan-unavailable" }));
-  return 10;
+  return finish(10, { schema: "ocx.update.result/1", applied: false, fromVersion: plan.currentVersion,
+    toVersion: null, installer: plan.installer, restarted: false, healthy: false, rolledBack: false, error: plan.reason ?? "plan-unavailable" });
 }

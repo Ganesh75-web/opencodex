@@ -181,6 +181,60 @@ test("first-party apply writes only the proxy env, creates the CA, and removes c
   expect(settings()).toEqual({ theme: "dark", env: { FOO: "bar" } });
 });
 
+test("an unavailable default intercept port leaves first-party settings and secrets untouched", () => {
+  const high = config({ port: 65475 });
+  expect(applyDesktopFirstParty(high)).toMatchObject({ ok: false, reason: "intercept_disabled" });
+  expect(existsSync(claudeInterceptProxyTokenPath(root))).toBe(false);
+  expect(existsSync(claudeInterceptCaCertPath(root))).toBe(false);
+  expect(existsSync(join(claudeDir, "settings.json"))).toBe(false);
+  expect(inspectDesktopFirstParty(high)).toMatchObject({ proxyPort: null, applied: false, settings: { kind: "absent" } });
+
+  expect(applyDesktopFirstParty(config()).ok).toBe(true);
+  const before = settings();
+  expect(inspectDesktopFirstParty(high)).toMatchObject({ proxyPort: null, applied: false, stale: true });
+  expect(applyDesktopFirstParty(high).ok).toBe(false);
+  expect(settings()).toEqual(before);
+  expect(removeDesktopFirstParty(high)).toMatchObject({ ok: true, changed: true });
+});
+
+test("a high public port keeps gateway status readable and blocks first-party apply before startup", async () => {
+  const high = config({ port: 65475, claudeCode: { desktopMode: "gateway" } });
+  writeFileSync(join(root, "config.json"), JSON.stringify(high));
+  const status = await dispatch("/api/claude-desktop/status", {}, high);
+  expectStatus(status, 200);
+  expect(status.body).toMatchObject({ mode: "gateway", firstParty: {
+    proxyPort: 0, applied: false, interceptEnabled: false, interceptRunning: false, interceptReason: "disabled",
+  } });
+  let starts = 0;
+  const apply = await dispatch("/api/claude-code", {
+    method: "PUT", body: JSON.stringify({ cliFirstParty: true }),
+  }, high, { ensureClaudeIntercept: async () => { starts++; return { ok: false, reason: "failed" }; } });
+  expectStatus(apply, 409);
+  expect(apply.body.code).toBe("disabled");
+  expect(starts).toBe(0);
+  expect(existsSync(join(claudeDir, "settings.json"))).toBe(false);
+});
+
+test("removing a port override does not report an active intercept as stopped", async () => {
+  const high = config({ port: 65475, claudeCode: { cliFirstParty: true, intercept: { port: 17421 } } });
+  expect(applyDesktopFirstParty(high).ok).toBe(true);
+  delete high.claudeCode!.intercept!.port;
+  writeFileSync(join(root, "config.json"), JSON.stringify(high));
+  const read = (path = "/api/claude-code", port = 17421) => dispatch(path, {}, high, {
+    getClaudeInterceptState: () => ({ proxyPort: port, caCertPath: claudeInterceptCaCertPath(root), pickerProxyPort: null }),
+  });
+  expect((await read()).body).toMatchObject({ interceptRunning: true, interceptEligible: true, sharedProxy: "live" });
+  expect((await read(undefined, 17422)).body.sharedProxy).toBe("broken");
+  const desktop = await read("/api/claude-desktop/status");
+  expect(desktop.body.firstParty).toMatchObject({ proxyPort: 17421, interceptRunning: true, applied: true });
+  const { connections } = (await read("/api/connections")).body;
+  expect(connections).toContainEqual(expect.objectContaining({ client: "claude-code", observed: "proxy", driftReasons: [] }));
+  // A bound port is evidence for status only. It never authorizes a fresh apply.
+  expect(applyDesktopFirstParty(high).ok).toBe(false);
+  high.claudeCode!.enabled = false;
+  expect((await read()).body).toMatchObject({ interceptRunning: false, interceptEligible: false, sharedProxy: "disabled" });
+});
+
 test("first-party apply refuses foreign proxy env and disabled intercept", () => {
   mkdirSync(claudeDir, { recursive: true });
   writeFileSync(join(claudeDir, "settings.json"), JSON.stringify({ env: { HTTPS_PROXY: "http://corp-proxy:3128" } }));
@@ -353,6 +407,38 @@ test("native toggle: enabling into gateway saves the gateway mode marker like th
   const saved = JSON.parse(readFileSync(join(root, "config.json"), "utf8")) as OcxConfig;
   expect(saved.claudeCode?.desktopMode).toBe("gateway");
   expect(resolveClaudeDesktopMode(saved)).toBe("gateway");
+});
+
+test("native toggle: gateway apply reports a warning when its profile state cannot be saved", async () => {
+  const path = join(root, "config.json");
+  const enabled = await dispatch("/api/native-integrations/claude-desktop", { method: "PUT", body: JSON.stringify({ enabled: true }) }, config(), {
+    writeDesktop3pConfig: () => {
+      rmSync(path);
+      return { written: true, path: join(library, "applied.json"), fingerprint: "gateway-fingerprint" };
+    },
+  });
+  expectStatus(enabled, 200);
+  expect(enabled.body).toMatchObject({ ok: true, changed: true, reason: "gateway_state_unsaved" });
+  expect(enabled.body.message).toContain("gateway mode/profile state was not saved");
+});
+
+test("native toggle: first-party apply reports a warning when its mode marker cannot be saved", async () => {
+  const gateway = await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode: "gateway" }) });
+  expectStatus(gateway, 200);
+  const path = join(root, "config.json");
+  const saved = JSON.parse(readFileSync(path, "utf8")) as OcxConfig;
+  const chosen: OcxConfig = { ...saved, claudeCode: { ...saved.claudeCode, desktopMode: "first-party" } };
+  writeFileSync(path, JSON.stringify(chosen));
+  const enabled = await dispatch("/api/native-integrations/claude-desktop", { method: "PUT", body: JSON.stringify({ enabled: true }) }, chosen, {
+    removeDesktop3pStandardPivot: opts => {
+      const result = removeDesktop3pStandardPivot(opts);
+      rmSync(path);
+      return result;
+    },
+  });
+  expectStatus(enabled, 200);
+  expect(enabled.body).toMatchObject({ ok: true, changed: true, reason: "first_party_mode_unsaved" });
+  expect(enabled.body.message).toContain("first-party mode marker could not be saved");
 });
 
 test("ensure warns instead of touching a gateway profile that contradicts an explicit first-party marker", async () => {

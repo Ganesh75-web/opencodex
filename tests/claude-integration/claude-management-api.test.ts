@@ -2,21 +2,27 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "b
 import { managementFetch as fetch } from "../helpers/management-auth";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { loadConfig, saveConfig, saveConfigPreservingClaudeCode } from "../../src/config";
+import * as configModule from "../../src/config";
 import { startServer as startServerImpl } from "../../src/server";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { writeDesktop3pConfig, removeDesktop3pStandardPivot } from "../../src/claude/desktop-3p";
 import * as desktopProfiles from "../../src/claude/desktop-profile";
 import { buildClaudeDesktopState } from "../../src/server/management/shared";
 import * as systemEnv from "../../src/server/system-env";
+import { claudeLaunchPlan, fetchClaudeCodeState } from "../../src/cli/claude";
+import * as claudeVersion from "../../src/claude/subagent-force-status";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { desktopFirstPartyTarget } from "../../src/claude/desktop-first-party";
 import { isolateClientLifecycleLock } from "../helpers/client-lifecycle-lock";
-import { claudeKeychainReader } from "../../src/oauth/claude-keychain-read";
+import { CLAUDE_KEYCHAIN_PROBE_TIMEOUT_MS, claudeKeychainReader } from "../../src/oauth/claude-keychain-read";
+import { WindowsSecretAclSettleTimeoutError } from "../../src/lib/windows-secret-acl";
+import { resolveCurrentWindowsPrincipal } from "../../src/lib/windows-user-principal";
+import { setLocalCaWindowsAclRunnerForTests } from "../../src/claude/intercept/local-ca-windows";
 
 let keychainProbe: ReturnType<typeof spyOn>;
 
@@ -41,6 +47,20 @@ function startServer(port?: number, deps: NonNullable<Parameters<typeof startSer
       removeDesktop3pStandardPivot: options => removeDesktop3pStandardPivot({ ...options, lifecycleLockDeps: { lockPath: join(testDir, "lifecycle.sqlite") } }),
       ...deps.managementApi,
     },
+  });
+}
+
+// Elevated Windows runners can assign new files to Administrators. These three
+// settings flows require a user-owned CA. The Windows CA suite tests owner rejection.
+function usePrivateTestCa(): void {
+  if (process.platform !== "win32") return;
+  const dir = join(testDir, "claude-intercept");
+  setLocalCaWindowsAclRunnerForTests((path, timeoutMs) => {
+    if (path !== dir && dirname(path) !== dir) throw new Error("Unexpected CA fixture path");
+    const sid = resolveCurrentWindowsPrincipal(timeoutMs).replace(/^\*/, "");
+    return { success: true, exitCode: 0, timedOut: false, stdout: JSON.stringify({
+      owner: sid, protected: true, rules: [{ sid, type: 0, rights: 2032127 }],
+    }) };
   });
 }
 
@@ -69,6 +89,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (process.platform === "win32") setLocalCaWindowsAclRunnerForTests(null);
   keychainProbe.mockRestore();
   lifecycleLock.restore();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
@@ -100,6 +121,139 @@ test("GET /api/claude-code returns defaults + available + aliases", async () => 
     expect(d.aliases.some((a: { id: string }) => a.id === "ocx-claude-mock--test-model")).toBe(true);
     expect(typeof d.port).toBe("number");
   } finally {
+    await server.stop(true);
+  }
+});
+
+test("Claude launch and picker keep raw and encoded exclusions while retaining context metadata", async () => {
+  const config = loadConfig();
+  config.providers.mock!.models = ["org/raw-hidden", "org/encoded-hidden", "org/visible"];
+  config.providers.mock!.modelContextWindows = { "org/raw-hidden": 500_000, "org/encoded-hidden": 500_000, "org/visible": 1_000_000 };
+  config.disabledModels = ["mock/org/raw-hidden", "mock/org-encoded-hidden"];
+  saveConfig(config);
+  const server = startServer(0);
+  try {
+    const state = await fetchClaudeCodeState(config, server.port!);
+    expect(state.enabled).toBe(true);
+    expect(state.contextWindows).toMatchObject({ "mock/org/raw-hidden": 500_000, "mock/org/visible": 1_000_000 });
+    expect(state.forceAvailable?.filter(slug => slug.startsWith("mock/"))).toEqual(["mock/org-visible"]);
+    const settings = await (await fetch(new URL("/api/claude-code", server.url))).json() as {
+      available: string[]; aliases: { display_name: string }[];
+    };
+    expect(settings.available.filter(slug => slug.startsWith("mock/"))).toEqual(["mock/org/visible"]);
+    expect(settings.aliases.map(row => row.display_name).filter(name => name.endsWith("(mock)"))).toEqual(["org/visible (mock)"]);
+    const response = await fetch(new URL("/v1/models?limit=1000&ids=cli", server.url), {
+      headers: { "anthropic-version": "2023-06-01" },
+    });
+    expect(response.status).toBe(200);
+    const picker = await response.json() as { data: { display_name: string; id: string }[] };
+    const routed = picker.data.filter(row => row.display_name.includes("(mock)"));
+    expect(routed.length).toBeGreaterThan(0);
+    expect(routed.every(row => row.display_name.includes("org/visible"))).toBe(true);
+    expect(routed.some(row => row.id.endsWith("[1m]"))).toBe(true);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("the launcher view skips the dashboard alias previews (#8945)", async () => {
+  const aliasModule = await import("../../src/claude/alias");
+  const config = loadConfig();
+  config.providers.mock!.models = ["org/one", "org/two"];
+  saveConfig(config);
+  const server = startServer(0);
+  const routedAlias = spyOn(aliasModule, "claudeCodeAlias");
+  const nativeAlias = spyOn(aliasModule, "claudeCodeNativeAlias");
+  try {
+    const state = await fetchClaudeCodeState(config, server.port!);
+    expect(state.enabled).toBe(true);
+    expect(routedAlias).not.toHaveBeenCalled();
+    expect(nativeAlias).not.toHaveBeenCalled();
+  } finally {
+    routedAlias.mockRestore();
+    nativeAlias.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test.each([
+  ["2.1.280", "claude-fable-5-1[1m]"],
+  ["2.1.290", "claude-fable-5-2[1m]"],
+  ["unknown", "claude-fable-5-1[1m]"],
+])("the Claude Code snapshot fills Fable for CLI version %s", async (version, expected) => {
+  const config = loadConfig();
+  config.claudeCode = { authMode: "subscription" };
+  saveConfig(config);
+  const bin = join(testDir, "bin");
+  mkdirSync(bin);
+  const windows = process.platform === "win32";
+  writeFileSync(join(bin, windows ? "claude.cmd" : "claude"), windows
+    ? `@echo off\r\necho ${version}\r\n`
+    : `#!/bin/sh\nprintf '%s (Claude Code)\\n' '${version}'\n`, { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const server = startServer(0);
+  try {
+    process.env.PATH = [bin, previousPath].filter(Boolean).join(delimiter);
+    const response = await fetch(new URL("/api/claude-code", server.url));
+    expect(response.status).toBe(200);
+    const body = await response.json() as { effectiveModelEnv: Record<string, string> };
+    expect(body.effectiveModelEnv.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(expected);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await server.stop(true);
+  }
+});
+
+test.skipIf(process.platform === "win32")("GET /api/claude-code stays within budget when the Fable version probe times out", async () => {
+  const config = loadConfig();
+  config.claudeCode = { authMode: "subscription" };
+  saveConfig(config);
+  writeFileSync(join(testDir, "claude"), '#!/bin/sh\ntrap "" TERM\nprintf "probe\\n" >> "$0.calls"\nexec /bin/sleep 4\n', { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const server = startServer(0);
+  try {
+    process.env.PATH = [testDir, previousPath].filter(Boolean).join(delimiter);
+    const url = new URL("/api/claude-code", server.url);
+    const started = performance.now();
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(url);
+      expect(response.status).toBe(200);
+      const body = await response.json() as { effectiveModelEnv: Record<string, string> };
+      expect(body.effectiveModelEnv.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe("claude-fable-5-1[1m]");
+      expect(Math.round(performance.now() - started)).toBeLessThan(2100);
+    }
+    expect(readFileSync(join(testDir, "claude.calls"), "utf8")).toBe("probe\n");
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await server.stop(true);
+  }
+});
+
+test.skipIf(process.platform === "win32")("Claude launcher reads the daemon routing state when both probes are slow", async () => {
+  const config = loadConfig();
+  config.claudeCode = { enabled: false, authModeMigratedAt: "2026-07-26T00:00:00.000Z" };
+  saveConfig(config);
+  keychainProbe.mockImplementation(async () => {
+    await Bun.sleep(CLAUDE_KEYCHAIN_PROBE_TIMEOUT_MS);
+    return "unknown";
+  });
+  const claude = join(testDir, "claude");
+  writeFileSync(claude, '#!/bin/sh\nprintf "probe\\n" >> "$0.calls"\nexec /bin/sleep 4\n', { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  const server = startServer(0);
+  try {
+    process.env.PATH = [testDir, previousPath].filter(Boolean).join(delimiter);
+    const state = await fetchClaudeCodeState(config, server.port!);
+    expect(keychainProbe).toHaveBeenCalledTimes(1);
+    expect(state.enabled).toBe(false);
+    expect(state.contextWindows["claude-fable-5-2"]).toBe(1_000_000);
+    expect(claudeLaunchPlan(true, state.enabled).kind).toBe("native");
+    expect(existsSync(`${claude}.calls`)).toBe(false);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
     await server.stop(true);
   }
 });
@@ -254,6 +408,7 @@ test("CLI-on rechecks a drifted persisted port under the config lock", async () 
 });
 
 test("CLI-on saves standalone intent and applies settings for a matching bound listener", async () => {
+  usePrivateTestCa();
   const current = loadConfig();
   current.port = 10100;
   saveConfig(current);
@@ -380,6 +535,7 @@ test("CLI-off reports a tokenless local proxy with foreign CA as residue", async
 });
 
 test("CLI-off keeps a shared env Desktop could own, pinning first-party instead of removing it", async () => {
+  usePrivateTestCa();
   // A legacy install can carry an owned shared proxy and cliFirstParty without a desktopMode
   // marker. The env is ambiguous while the flag is set, so opt-out must not pin gateway and
   // remove a connection Desktop may still be using.
@@ -443,6 +599,7 @@ test("CLI-off persists intent despite unreadable settings cleanup", async () => 
 });
 
 test("CLI-off retains a shared env while Desktop first-party remains desired", async () => {
+  usePrivateTestCa();
   const current = loadConfig();
   current.port = 10100;
   current.claudeCode = { ...current.claudeCode, cliFirstParty: true, desktopMode: "first-party" };
@@ -582,6 +739,8 @@ test("a rejected PUT does not apply fastMode in memory", async () => {
 });
 
 test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_auto)", async () => {
+  // The automatic tier follows the installed CLI, so pin its version.
+  const versionProbe = spyOn(claudeVersion, "probeInstalledClaudeCodeVersion").mockResolvedValue("2.1.354");
   const server = startServer(0);
   try {
     // An absent config key is AUTO, not subscription: the old coercion turned every
@@ -615,7 +774,7 @@ test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_a
     get = await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>;
     expect(get.authMode).toBe("subscription");
     // Under Claude Code's own login it passes through natively and keeps its 1M window.
-    expect(sonnetTier(get)).toBe("claude-sonnet-5-5[1m]");
+    expect(sonnetTier(get)).toBe("claude-sonnet-5-6[1m]");
 
     // "auto" is the return path: it deletes the key so detection drives the mode again.
     const auto = await fetch(new URL("/api/claude-code", server.url), {
@@ -628,6 +787,7 @@ test("PUT round-trips three-state authMode (devlog 260720 + 260726_claude_auth_a
     get = await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>;
     expect(get.authMode).toBe("auto");
   } finally {
+    versionProbe.mockRestore();
     await server.stop(true);
   }
 });
@@ -893,6 +1053,7 @@ test("Claude sidecar overrides round-trip, partially update, clear, and reject u
 test("PUT immediately restores generated agents after re-enable and roster changes", async () => {
   const server = startServer(0);
   const agentsDir = join(process.env.CLAUDE_CONFIG_DIR!, "agents");
+  const defaultAgents = ["ocx-gpt-6-2-sol.md", "ocx-gpt-6-3-astra.md", "ocx-gpt-6-luna.md"];
   try {
     const enable = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -900,7 +1061,7 @@ test("PUT immediately restores generated agents after re-enable and roster chang
       body: JSON.stringify({ injectAgents: true }),
     });
     expect(enable.status).toBe(200);
-    expect(readdirSync(agentsDir).some(name => name === "ocx-gpt-6-1-sol.md")).toBe(true);
+    expect(readdirSync(agentsDir).sort()).toEqual(defaultAgents);
 
     const disable = await fetch(new URL("/api/claude-code", server.url), {
       method: "PUT",
@@ -916,7 +1077,7 @@ test("PUT immediately restores generated agents after re-enable and roster chang
       body: JSON.stringify({ injectAgents: true }),
     });
     expect(reenable.status).toBe(200);
-    expect(readdirSync(agentsDir).some(name => name === "ocx-gpt-6-1-sol.md")).toBe(true);
+    expect(readdirSync(agentsDir).sort()).toEqual(defaultAgents);
 
     const roster = await fetch(new URL("/api/subagent-models", server.url), {
       method: "PUT",
@@ -980,6 +1141,65 @@ test("PUT/GET round-trips contextAccounting; 1m drops the key, anything else is 
     expect((await put("500k")).status).toBe(400);
   } finally {
     applySpy.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("PUT/GET round-trips nativePassthrough; true drops the key, a non-boolean is a 400", async () => {
+  const applySpy = spyOn(systemEnv, "applySystemEnvToggle").mockResolvedValue({ reverted: false, reason: "test" });
+  const server = startServer(0);
+  const put = (nativePassthrough: unknown) => fetch(new URL("/api/claude-code", server.url), {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nativePassthrough }),
+  });
+  const get = async () => (await fetch(new URL("/api/claude-code", server.url)).then(r => r.json()) as Record<string, unknown>).nativePassthrough;
+  try {
+    expect(await get()).toBe(true);
+    const off = await put(false);
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ nativePassthrough: false });
+    expect(loadConfig().claudeCode?.nativePassthrough).toBe(false);
+    expect(await get()).toBe(false);
+    const on = await put(true);
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ nativePassthrough: true });
+    expect(loadConfig().claudeCode?.nativePassthrough).toBeUndefined();
+    expect(await get()).toBe(true);
+    const bad = await put("off");
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toBe("nativePassthrough must be a boolean");
+    expect(loadConfig().claudeCode?.nativePassthrough).toBeUndefined();
+    // Routing reads the live config per request; the launchd env carries nothing that depends on it.
+    expect(applySpy).not.toHaveBeenCalled();
+  } finally {
+    applySpy.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("PUT leaves live native passthrough and fast mode unchanged when the save fails before publication", async () => {
+  const initial = loadConfig();
+  initial.fastMode = false;
+  initial.claudeCode = { nativePassthrough: false, authModeMigratedAt: "2026-11-18T00:00:00.000Z" };
+  saveConfig(initial);
+  const server = startServer(0);
+  const save = spyOn(configModule, "saveConfigPreservingClaudeCode").mockImplementation(() => {
+    throw new WindowsSecretAclSettleTimeoutError();
+  });
+  const url = new URL("/api/claude-code", server.url);
+  try {
+    const response = await fetch(url, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nativePassthrough: true, fastMode: true }),
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: "write_failed" });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(loadConfig()).toMatchObject({ claudeCode: { nativePassthrough: false }, fastMode: false });
+    const live = await fetch(url);
+    expect(live.status).toBe(200);
+    expect(await live.json()).toMatchObject({ nativePassthrough: false, fastMode: false });
+  } finally {
+    save.mockRestore();
     await server.stop(true);
   }
 });
@@ -1075,6 +1295,7 @@ test("PUT validation rejects bad shapes", async () => {
       [{ alwaysEnableEffort: "on" }, "alwaysEnableEffort must be a boolean"],
       [{ autoContext: "on" }, "autoContext must be a boolean"],
       [{ injectAgents: "on" }, "injectAgents must be a boolean"],
+      [{ nativePassthrough: "on" }, "nativePassthrough must be a boolean"],
       [{ blockedSkills: "claude-api" }, "blockedSkills must be an array of non-empty strings, or null"],
       [{ blockedSkills: [""] }, "blockedSkills must be an array of non-empty strings, or null"],
       [{ blockedSkills: [1] }, "blockedSkills must be an array of non-empty strings, or null"],
@@ -1498,7 +1719,7 @@ test("Claude Desktop PUT allows deleting an unavailable route, but rejects modif
 
     // Adding a newly unavailable assignment is rejected with 400.
     const addEdit = structuredClone(deleteResult.profile);
-    addEdit.assignments["missing/new-model"] = { family: "fable", alias: "claude-opus-4-8-20260102" };
+    addEdit.assignments["missing/new-model"] = { family: "fable", alias: "claude-opus-4-8-20260203" };
     addEdit.defaults.fable = "missing/new-model";
     const putAdd = await fetch(new URL("/api/claude-desktop", server.url), {
       method: "PUT",

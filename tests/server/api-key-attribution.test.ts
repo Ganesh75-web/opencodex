@@ -1,3 +1,5 @@
+import { runPassiveRead } from "../../src/lib/passive-read";
+import * as usageFilterIndexModule from "../../src/usage/filter-index";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -665,7 +667,24 @@ describe("rollupApiKeyUsage", () => {
     expect(attributionSince).toBeUndefined();
   });
 
-  test("concurrent cache misses singleflight only within the same configured-id key", async () => {
+  // devlog/_plan/261220_usage_ledger_tail_scan/030_key_rollup_hotpath.md: round 2 redesign.
+  test("active cache misses singleflight by configured-id set", async () => {
+    const persisted = row({ admissionKind: "configured", apiKeyId: "key-one" });
+    writeFileSync(usageLogPath(), `${JSON.stringify(persisted)}\n`);
+    const spy = spyOn(usageFilterIndexModule, "readUsageApiKeyRollupGroups");
+    try {
+      const same = await Promise.all([readApiKeyUsageRollup(["key-one"], 256), readApiKeyUsageRollup(["key-one"], 256)]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      for (const result of same) expect(result).toEqual(rollupApiKeyUsage([persisted], ["key-one"]));
+      clearApiKeyUsageCacheForTests(); spy.mockClear();
+      const distinct = await Promise.all([readApiKeyUsageRollup(["key-one"], 256), readApiKeyUsageRollup(["key-two"], 256)]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(distinct[0]).toEqual(rollupApiKeyUsage([persisted], ["key-one"]));
+      expect(distinct[1]).toEqual(rollupApiKeyUsage([persisted], ["key-two"]));
+    } finally { spy.mockRestore(); }
+  });
+
+  test("passive concurrent cache misses singleflight only within the same configured-id key", async () => runPassiveRead(async () => {
     const persisted = row({ admissionKind: "configured", apiKeyId: "key-one" });
     writeFileSync(usageLogPath(), `${JSON.stringify(persisted)}\n`);
     const originalScan = usageLedgerScannerModule.scanUsageLedgerCooperatively;
@@ -691,7 +710,7 @@ describe("rollupApiKeyUsage", () => {
     } finally {
       scanSpy.mockRestore();
     }
-  });
+  }));
 });
 
 describe("durable compatibility", () => {
@@ -723,7 +742,9 @@ describe("durable compatibility", () => {
 
 describe("AUTH_MATRIX is true of the running server", () => {
   test("every cell matches a real request", async () => {
-    saveConfig(remoteConfig());
+    const config = remoteConfig();
+    config.apiKeys![0]!.allowedProviders = ["test"];
+    saveConfig(config);
     const server = startServer(0);
     const key = "ocx_data_attributionone";
     try {
@@ -738,7 +759,8 @@ describe("AUTH_MATRIX is true of the running server", () => {
           // from routing and the assertions below would be testing the method guard rather
           // than admission. /v1/catalog joined this set in #809.
           const isGet = row.endpoint === "/v1/models" || row.endpoint === "/v1/catalog"
-            || row.endpoint === "/v1/hub-state" || row.endpoint === "/v1/usage";
+            || row.endpoint === "/v1/hub-state" || row.endpoint === "/v1/usage" || row.endpoint === "/v1/usage/windows"
+            || row.endpoint === "/v1/key/info" || row.endpoint === "/v1/upstream-account";
           const live = row.endpoint === "/v1/live" || row.endpoint === "/v1/realtime/calls";
           const audio = row.endpoint === "/v1/audio/transcriptions" || live ? new FormData() : null;
           if (audio) {
@@ -764,6 +786,8 @@ describe("AUTH_MATRIX is true of the running server", () => {
           // "no such model", which is proof admission let it through.)
           expect(res.status).not.toBe(405);
           if (disposition === "rejected") expect(res.status).toBe(401);
+          // The role gate runs after admission and returns a specific 404 on this non-hub.
+          if (row.endpoint === "/v1/usage/windows" && disposition === "accepted") expect(res.status).toBe(404);
           if (res.status === 404) {
             // The fixture provider is disabled, so an ADMITTED request can still
             // 404 downstream on "no such model" — that is proof admission let it
@@ -780,6 +804,8 @@ describe("AUTH_MATRIX is true of the running server", () => {
             // admission proof. Pin its distinguishing code too.
             if (row.endpoint === "/v1/hub-state") expect(body.error?.code).toBe("hub_state_not_a_hub");
             if (row.endpoint === "/v1/usage") expect(body.error?.code).toBe("hub_usage_not_a_hub");
+            if (row.endpoint === "/v1/upstream-account") expect(body.error?.code).toBe("upstream_account_not_a_hub");
+            if (row.endpoint === "/v1/usage/windows") expect(body.error?.code).toBe("usage_windows_not_a_hub");
           }
           const admitted = res.status !== 401;
           expect({ endpoint: row.endpoint, headers: Object.keys(headers)[0], admitted })

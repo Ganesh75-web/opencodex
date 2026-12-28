@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { posix, win32 } from "node:path";
 
 /**
@@ -13,7 +13,7 @@ export interface CodingAgentProviderProfile {
   /** Canonical OpenCodex provider id this profile serves. */
   providerId: string;
   /** Vendor family; selects the arg/env builder in the family adapter. */
-  family: "claude" | "codebuddy" | "qoder";
+  family: "claude" | "codebuddy" | "qoder" | "step";
   /**
    * Region; drives the vendor's own region switch and keeps credentials deterministic.
    * A family with a single destination carries `global`.
@@ -79,9 +79,17 @@ export function clearCodingAgentBinaryCache(): void {
  * holds a native build of the same name. Only inside the winning directory does a same-stem `.exe`
  * beat the `.cmd` beside it.
  */
+function isExistingFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function whichFromPath(candidate: string, deps: PathLookupDeps = {}): string | undefined {
   const platform = deps.platform ?? process.platform;
-  const exists = deps.exists ?? existsSync;
+  const exists = deps.exists ?? (platform === "win32" ? existsSync : isExistingFile);
   const pathApi = platform === "win32" ? win32 : posix;
   const pathVar = (deps.env ?? process.env).PATH ?? "";
   if (!pathVar) return undefined;
@@ -117,7 +125,8 @@ export function resolveCodingAgentBinary(
   which: WhichFn = whichFromPath,
 ): string | undefined {
   const cached = binaryCache.get(profile.providerId);
-  if (cached) return cached;
+  // A package update can replace a previously resolved path with a launcher shim.
+  if (cached && (profile.providerId !== "claude-cli" || which("claude") === cached)) return cached;
   let dispatcher: string | undefined;
   for (const candidate of profile.binaryCandidates) {
     const resolved = which(candidate);

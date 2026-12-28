@@ -16,10 +16,12 @@ export type IntegrationTab =
   | "overview"
   | "keys"
   | "codex"
+  | "orca"
   | "claude"
   | "claudeDesktop"
   | "grok"
   | "cursor"
+  | "antigravity"
   | FileIntegrationClientId;
 
 export interface TabDefinition {
@@ -32,12 +34,14 @@ export const TABS: readonly TabDefinition[] = [
   { id: "overview", hash: "integrations", labelKey: "integrations.tab.overview" },
   { id: "keys", hash: "integrations/keys", labelKey: "integrations.tab.keys" },
   { id: "codex", hash: "integrations/codex", labelKey: "integrations.tab.codex" },
+  { id: "orca", hash: "integrations/orca", labelKey: "integrations.tab.orca" },
   // Claude keeps its own #claude/* hashes; Integrations maps that family onto this tab.
   { id: "claude", hash: "claude", labelKey: "nav.claude" },
   // Its own Connect tab; the hash is the one the Desktop sub-tab always had.
   { id: "claudeDesktop", hash: "claude/desktop", labelKey: "claudeDesktop.title" },
   { id: "grok", hash: "integrations/grok", labelKey: "integrations.tab.grok" },
   { id: "cursor", hash: "integrations/cursor", labelKey: "integrations.tab.cursor" },
+  { id: "antigravity", hash: "integrations/antigravity", labelKey: "gatewayClients.tab" },
   { id: "opencode", hash: "integrations/opencode", labelKey: "integrations.tab.opencode" },
   { id: "pi", hash: "integrations/pi", labelKey: "integrations.tab.pi" },
   { id: "gentle-shell", hash: "integrations/gentle-shell", labelKey: "integrations.tab.gentleShell" },
@@ -62,6 +66,8 @@ export const TABS: readonly TabDefinition[] = [
   { id: "kilo", hash: "integrations/kilo", labelKey: "integrations.tab.kilo" },
   { id: "droid", hash: "integrations/droid", labelKey: "integrations.tab.droid" },
   { id: "t3code", hash: "integrations/t3code", labelKey: "integrations.tab.t3code" },
+  { id: "github-copilot-app", hash: "integrations/github-copilot-app", labelKey: "integrations.tab.githubCopilotApp" },
+  { id: "github-copilot", hash: "integrations/github-copilot", labelKey: "integrations.tab.githubCopilot" },
 ] as const;
 
 export const FILE_CLIENTS = new Set<FileIntegrationClientId>([
@@ -89,4 +95,6 @@ export const FILE_CLIENTS = new Set<FileIntegrationClientId>([
   "workbuddy",
   "workbuddy-ai",
   "t3code",
+  "github-copilot-app",
+  "github-copilot",
 ]);

@@ -1,4 +1,6 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createTurnReplayState, runInTurnReplayScope } from "../../src/lib/turn-replay-gate";
+import * as retry from "../../src/lib/upstream-retry";
 import { runWebSearch as runOpenAiWebSearch } from "../../src/web-search/executor";
 import { listOpenAiForwardSidecarCandidates } from "../../src/providers/openai-sidecar";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
@@ -69,6 +71,65 @@ describe("web-search sidecar 429 replays", () => {
     });
     expect(calls).toBe(2);
     expect(outcome.error).toBeUndefined();
+  });
+
+  test("hardening: a no-retry sidecar 429 records quota and withholds diagnostics", async () => {
+    let calls = 0;
+    const recorded: Array<number | string> = [];
+    const outcome = await searchWith(async () => {
+      calls++;
+      if (calls > 1) return sseDone();
+      return new Response("provider-private-detail", {
+        status: 429, headers: { "x-should-retry": "false", "retry-after": "0" },
+      });
+    }, 30_000, value => recorded.push(value));
+    expect(calls).toBe(1);
+    expect(recorded).toEqual([429]);
+    expect(outcome).toEqual({ text: "", sources: [], error: "sidecar HTTP 429" });
+  });
+
+  test("round 4: a coded sidecar 429 records quota without another send", async () => {
+    let calls = 0;
+    const recorded: Array<number | string> = [];
+    const outcome = await searchWith(async () => {
+      if (++calls > 1) return sseDone();
+      return Response.json({ error: { code: "upstream_response_refused", message: "provider-private-detail" } }, {
+        status: 429, headers: { "retry-after": "0" },
+      });
+    }, 30_000, value => recorded.push(value));
+    expect(calls).toBe(1);
+    expect(recorded).toEqual([429]);
+    expect(outcome).toEqual({ text: "", sources: [], error: "sidecar HTTP 429" });
+  });
+
+  test("an inconclusive sidecar 429 records quota without another send", async () => {
+    let calls = 0;
+    const recorded: Array<number | string> = [];
+    const outcome = await searchWith(async () => {
+      if (++calls > 1) return sseDone();
+      return Response.json({ padding: "x".repeat(17_000), error: { code: "upstream_response_refused" } },
+        { status: 429, headers: { "retry-after": "0" } });
+    }, 30_000, value => recorded.push(value));
+    expect(calls).toBe(1);
+    expect(recorded).toEqual([429]);
+    expect(outcome).toEqual({ text: "", sources: [], error: "sidecar HTTP 429" });
+  });
+
+  test("web search honors a fractional Retry-After of 5.0 seconds", async () => {
+    const sleep = spyOn(retry, "sleepWithAbort").mockResolvedValue(undefined);
+    const random = spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      let calls = 0;
+      const outcome = await searchWith(async () => ++calls === 1
+        ? new Response("rate limited", { status: 429, headers: { "retry-after": "5.0" } })
+        : sseDone());
+      expect(calls).toBe(2);
+      expect(outcome.error).toBeUndefined();
+      expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([5_000]);
+    } finally {
+      random.mockRestore();
+      sleep.mockRestore();
+    }
   });
 
   test("a persistent 429 ends with the 429 after bounded attempts", async () => {
@@ -240,3 +301,23 @@ test.each([
   expect(sent!.get("chatgpt-account-id")).toBe("test-account");
   expect(sent!.get("x-custom-test")).toBe("forwarded");
 });
+
+describe("a search sidecar never seals the turn that called it", () => {
+  test("a vetoed, coded or inconclusive sidecar 429 leaves the parent turn free to fail over", async () => {
+    const provider = listOpenAiForwardSidecarCandidates({ port: 10100, defaultProvider: "routed", providers: { openai: {
+      adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "direct" } } } as OcxConfig)[0]!.provider;
+    const answers = [
+      () => new Response("provider-private-detail", { status: 429, headers: { "x-should-retry": "false" } }),
+      () => Response.json({ error: { code: "upstream_response_refused", message: "detail" } }, { status: 429 }),
+      () => Response.json({ padding: "x".repeat(70_000), error: { message: "detail" } }, { status: 429 }),
+    ];
+    for (const answer of answers) {
+      const turn = createTurnReplayState();
+      globalThis.fetch = (async () => answer()) as unknown as typeof fetch;
+      await runInTurnReplayScope(turn, () => runOpenAiWebSearch("current docs", { type: "web_search" }, provider,
+        new Headers({ authorization: "Bearer selected-token" }), { model: "gpt-5.6-luna", reasoning: "low", timeoutMs: 30_000 }));
+      expect(turn.seal).toBeUndefined();
+    }
+  });
+});
+

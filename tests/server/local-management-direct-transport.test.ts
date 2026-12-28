@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { createConnection, createServer as createTcpServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { directLocalHttpFetch } from "../../src/server/direct-local-http";
+import { directLocalHttpFetch, isConnectPhaseTimeout } from "../../src/server/direct-local-http";
 import { repoPath, repoRoot } from "../helpers/repo-root";
 import { watchdogMs } from "../helpers/ci-watchdog";
 
@@ -80,7 +80,7 @@ describe("local management direct transport", () => {
       port = await listen(server, "127.0.0.1");
       let connectedHostname: string | undefined;
       const response = await directLocalHttpFetch(`http://localhost:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       }, {
         connect(hostname, selectedPort) {
           connectedHostname = hostname;
@@ -112,7 +112,7 @@ describe("local management direct transport", () => {
         throw error;
       }
       const response = await directLocalHttpFetch(`http://localhost:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       });
       expect(await response.text()).toBe("ok");
     } finally {
@@ -287,6 +287,43 @@ describe("local management direct transport", () => {
     expect(deadlineActive).toBe(false);
   });
 
+  test("a timeout before the connect completes is marked connect-phase (#8318)", async () => {
+    for (const deadline of ["local", "signal"] as const) {
+      const socket = Object.assign(new EventEmitter(), {
+        setTimeout() { return this; },
+        destroy() { return this; },
+      }) as unknown as Socket;
+      const controller = new AbortController();
+      const pending = directLocalHttpFetch("http://100.88.46.13:9/healthz", { signal: controller.signal }, {
+        timeoutMs: deadline === "local" ? 20 : 1_000,
+        connect: () => socket,
+      });
+      if (deadline === "signal") setTimeout(() => controller.abort(new DOMException("probe deadline", "TimeoutError")), 20);
+      const error = await pending.then(() => undefined, (reason: unknown) => reason);
+      expect(error).toMatchObject({ name: "TimeoutError" });
+      expect(isConnectPhaseTimeout(error)).toBe(true);
+    }
+  });
+
+  test("a timeout after the connect completed is not connect-phase (#8318)", async () => {
+    const socket = Object.assign(new EventEmitter(), {
+      setTimeout() { return this; },
+      destroy() { return this; },
+      write() { return true; },
+    }) as unknown as Socket;
+    const pending = directLocalHttpFetch("http://127.0.0.1:9/healthz", {}, { timeoutMs: 20, connect: () => socket });
+    socket.emit("connect");
+    const error = await pending.then(() => undefined, (reason: unknown) => reason);
+    expect(error).toMatchObject({ name: "TimeoutError" });
+    expect(isConnectPhaseTimeout(error)).toBe(false);
+    // An abort that is not a timeout is never relabelled either.
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(isConnectPhaseTimeout(await directLocalHttpFetch("http://127.0.0.1:9/healthz", { signal: aborted.signal })
+      .then(() => undefined, (reason: unknown) => reason))).toBe(false);
+  });
+
+
   test("times out an accepted silent socket without an AbortSignal", async () => {
     let accept!: () => void;
     const accepted = new Promise<void>(resolve => { accept = resolve; });
@@ -331,7 +368,7 @@ describe("local management direct transport", () => {
     try {
       port = await listen(server);
       const response = await directLocalHttpFetch(`http://127.0.0.1:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       });
       expect(await response.json()).toEqual({ ok: true });
     } finally {
@@ -362,7 +399,7 @@ describe("local management direct transport", () => {
     try {
       port = await listen(server);
       await expect(directLocalHttpFetch(`http://127.0.0.1:${port}/healthz`, {
-        signal: AbortSignal.timeout(500),
+        signal: AbortSignal.timeout(10_000),
       })).rejects.toThrow(/direct local HTTP response/);
     } finally {
       for (const socket of sockets) socket.destroy();

@@ -1,4 +1,6 @@
 import type { QuotaFailureCode, QuotaUnknownReason } from "../../../../src/providers/quota-types";
+import type { AccountPauseEvidence } from "../../../../src/types/account-auto-pause";
+import type { OpenRouterProviderRouting } from "../../../../src/providers/openrouter-routing-contract";
 /**
  * provider-workspace/types.ts — shared view-model types for the Providers
  * workspace shell/rail/detail (WP080a). Data shapes only; no React.
@@ -69,14 +71,21 @@ export type OAuthAccountRow = AccountQuotaReading & {
   active: boolean;
   expiresAt?: number;
   needsReauth?: boolean;
+  /** `verify_account`: upstream asked to verify the account rather than refusing the refresh token. */
+  needsReauthReason?: string;
   autoSelectable?: boolean;
   skipReason?: "needs_reauth" | "paused" | "suspended" | "cooldown" | "quota_exhausted";
   paused?: boolean;
   pauseDetails?: { reason: string; pausedAt: number };
+  pauseEvidence?: AccountPauseEvidence;
   autoSwitchThresholdOverride?: number | null;
   autoSwitchThreshold?: number;
   effectiveAutoSwitchThreshold?: number;
+  /** Selection order; present only where the pool can be ordered (Anthropic OAuth). */
+  priority?: number;
   plan?: string | null;
+  /** Anthropic: display-only name of the organization the grant serves. */
+  organizationName?: string;
   health?: { status: OAuthAccountHealthStatus; reason?: string; until?: string };
   healthLabel?: string;
   healthSummary?: string;
@@ -113,6 +122,7 @@ export interface ProviderAuthHandlers {
   pendingAffinityResets?: Readonly<Record<string, { accountId: string }>>;
   onRetryAffinityReset?: (provider: string) => void | Promise<void>;
   onAccountThreshold?: (provider: string, account: OAuthAccountRow, threshold: number | null) => Promise<boolean>;
+  onAccountPriority?: (provider: string, account: OAuthAccountRow, priority: number) => Promise<boolean>;
   onAccountPoolThreshold?: (provider: string, threshold: number) => void | Promise<boolean>;
   onRemoveAccount: (provider: string, account: OAuthAccountRow) => void | Promise<void>;
   onRetryAccounts?: (provider: string) => void | Promise<void>;
@@ -130,6 +140,12 @@ export interface ProviderAuthHandlers {
   onRefreshQuota?: (provider: string) => Promise<boolean>;
 }
 
+export type SubscriptionRetryEdit = {
+  attempts?: number | null;
+  holdMaxMs?: number | null;
+  overloadBackoff?: "extended" | null;
+};
+
 export type ProviderUpdatePatch = {
   /** A standalone routing change; the management API rejects combinations with edits. */
   setDefault?: true;
@@ -146,12 +162,22 @@ export type ProviderUpdatePatch = {
   allowPrivateNetwork?: boolean;
   preserveResponsesReasoningContent?: boolean;
   liveModels?: boolean;
+  transientRetryOn5xx?: WorkspaceItem["transientRetryOn5xx"] | { edit: SubscriptionRetryEdit } | null;
   upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2" | null;
   requestPacing?: WorkspaceItem["requestPacing"] | null;
   /** Dedicated field: the API PATCHes it alone for the canonical `openai` provider. */
   codexAccountMode?: "direct" | "pool";
+  codexDaybreakModel?: string | null;
   /** Management-only write that atomically owns the two supported xAI Grok adapter rows. */
   xaiResponsesOptIn?: boolean;
+  /** Provider-wide OpenRouter routing preference; null clears it. */
+  openRouterRouting?: OpenRouterProviderRouting | null;
+  /** Merged per model: an entry replaces that model's rule, a null entry removes it. */
+  modelOpenRouterRouting?: Record<string, OpenRouterProviderRouting | null> | null;
+  /** Provider-wide auto-review reviewer selector; null clears it and keeps the per-model entries. */
+  autoReviewModel?: string | null;
+  /** Merged per model: an entry sets that model's reviewer, a null entry removes only that model. */
+  autoReviewModelOverrides?: Record<string, string | null> | null;
 };
 
 export type ProviderUpdateResult = {

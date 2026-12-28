@@ -1,5 +1,11 @@
 import type { OcxConfig, OcxClaudeCodeConfig } from "../../types";
+import {
+  CLAUDE_CLASSIFIER_EFFORTS,
+  isClaudeClassifierEffort,
+  normalizeClassifierStage1Target,
+} from "../../claude/classifier-routing";
 import { isAnthropicInstanceId, type AnthropicInstanceId } from "../../providers/anthropic-instance-id";
+import { parseClientModelVisibility } from "../../config/client-model-visibility";
 import { jsonResponse } from "../auth-cors";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -114,6 +120,12 @@ export function prepareClaudeCodePatch(config: OcxConfig, body: Record<string, u
     if (body.injectAgents) delete next.injectAgents;
     else next.injectAgents = false;
   }
+  if (body.nativePassthrough !== undefined) {
+    // Default-on boolean: true = drop the key, false = store. Off routes bare Claude ids.
+    if (typeof body.nativePassthrough !== "boolean") return jsonResponse({ error: "nativePassthrough must be a boolean" }, 400);
+    if (body.nativePassthrough) delete next.nativePassthrough;
+    else next.nativePassthrough = false;
+  }
   if (body.autoCompactWindow !== undefined) {
     // null resets to the 350k default; otherwise the binary-accepted range
     // 100_000..1_000_000 (2.1.207 pSo/yDs — audit 021 #1).
@@ -170,6 +182,28 @@ export function prepareClaudeCodePatch(config: OcxConfig, body: Record<string, u
     if (value.trim() === "") delete next[field];
     else next[field] = value.trim();
   }
+  if (body.classifierStage1 !== undefined) {
+    if (body.classifierStage1 === null) {
+      delete next.classifierStage1;
+    } else if (typeof body.classifierStage1 !== "string") {
+      return jsonResponse({ error: "classifierStage1 must be a string or null" }, 400);
+    } else {
+      const normalizedStage1 = normalizeClassifierStage1Target(body.classifierStage1);
+      if (normalizedStage1) next.classifierStage1 = normalizedStage1;
+      else delete next.classifierStage1;
+    }
+  }
+  for (const field of ["classifierEffort", "classifierStage1Effort"] as const) {
+    const value = body[field];
+    if (value === undefined) continue;
+    if (value === null || value === "") {
+      delete next[field];
+    } else if (isClaudeClassifierEffort(value)) {
+      next[field] = value;
+    } else {
+      return jsonResponse({ error: `${field} must be one of ${CLAUDE_CLASSIFIER_EFFORTS.join(", ")}, or null` }, 400);
+    }
+  }
   if (body.classifierFallbacks !== undefined) {
     if (body.classifierFallbacks === null) {
       delete next.classifierFallbacks;
@@ -204,6 +238,17 @@ export function prepareClaudeCodePatch(config: OcxConfig, body: Record<string, u
       }
       if (Object.keys(map).length > 0) next.modelMap = map;
       else delete next.modelMap;
+    }
+  }
+  if (body.cliModelVisibility !== undefined) {
+    if (body.cliModelVisibility === null) {
+      delete next.cliModelVisibility;
+    } else {
+      try {
+        next.cliModelVisibility = parseClientModelVisibility(body.cliModelVisibility, "cliModelVisibility");
+      } catch (error) {
+        return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 400);
+      }
     }
   }
 

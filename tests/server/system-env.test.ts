@@ -15,6 +15,9 @@ import {
   installShellHook as shellInstallHook,
 } from "../../src/server/system-env-shell";
 import { claudeKeychainReader } from "../../src/oauth/claude-keychain-read";
+import { buildClaudeEnv } from "../../src/cli/claude";
+import * as catalog from "../../src/codex/catalog";
+import * as claudeVersion from "../../src/claude/subagent-force-status";
 
 const originalFetch = globalThis.fetch;
 const originalPlatform = process.platform;
@@ -758,6 +761,94 @@ describe("systemEnv lever keys (devlog 136 B6)", () => {
       injectedKeys: ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", ...keys],
     });
   }
+
+  test("system-env defers automatic Fable to the launching CLI and sweeps a previously generated slot", async () => {
+    const fableSlot = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+    const fable52 = "claude-fable-5-2[1m]";
+    const fable51 = "claude-fable-5-1[1m]";
+    const rows = ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5"]
+      .map(id => ({ id, provider: "anthropic", contextWindow: 1_000_000 }));
+    const gather = spyOn(catalog, "gatherRoutedModels").mockResolvedValue(rows);
+    const probe = spyOn(claudeVersion, "probeInstalledClaudeCodeVersion").mockResolvedValue("2.1.290");
+    const writes = capturedWrites();
+    trackingFile = trackingWithLevers([fableSlot]);
+    launchctlBaseUrl = "http://127.0.0.1:4096";
+    launchctlEnvValues[fableSlot] = fable52;
+    const config = { ...baseConfig, claudeCode: { systemEnv: true, authMode: "subscription" } } satisfies OcxConfig;
+    const windows = Object.fromEntries(rows.map(row => [row.id, row.contextWindow]));
+    const deps = { claudeCodeVersion: "2.1.280" };
+    try {
+      expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+      const commands = launchctlCommands();
+      const inherited = commands.includes(`launchctl unsetenv ${fableSlot}`) ? {} : { [fableSlot]: fable52 };
+      expect(buildClaudeEnv(config, 4096, inherited, windows, deps)[fableSlot]).toBe(fable51);
+      const shell = writes.find(w => w.path.includes("claude-env.sh"))!.data;
+      expect(shell).not.toContain(fableSlot);
+      expect(commands).not.toContain(`launchctl setenv ${fableSlot} ${fable52}`);
+      expect(commands).toContain("launchctl setenv ANTHROPIC_DEFAULT_OPUS_MODEL claude-opus-5-5[1m]");
+      expect(buildClaudeEnv(config, 4096, { [fableSlot]: fable52 }, windows, deps)[fableSlot]).toBe(fable52);
+    } finally {
+      probe.mockRestore();
+      gather.mockRestore();
+    }
+  });
+
+  test.each([
+    ["2.1.353", "claude-opus-5-5[1m]"],
+    ["2.1.354", "claude-opus-5-6[1m]"],
+  ])("system-env fills Opus for the installed Claude Code %s and never the versioned Fable slot", async (version, expected) => {
+    const rows = ["claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6"].map(id => ({ id, provider: "anthropic", contextWindow: 1_000_000 }));
+    const gather = spyOn(catalog, "gatherRoutedModels").mockResolvedValue(rows);
+    const probe = spyOn(claudeVersion, "probeInstalledClaudeCodeVersion").mockResolvedValue(version);
+    capturedWrites();
+    try {
+      expect(await injectSystemEnv(4096, { ...baseConfig, claudeCode: { systemEnv: true, authMode: "subscription" } } satisfies OcxConfig)).toEqual({ injected: true });
+      const commands = launchctlCommands();
+      expect(commands).toContain("launchctl setenv ANTHROPIC_DEFAULT_OPUS_MODEL " + expected);
+      expect(commands.some(command => command.includes("setenv ANTHROPIC_DEFAULT_FABLE_MODEL"))).toBe(false);
+    } finally {
+      probe.mockRestore();
+      gather.mockRestore();
+    }
+  });
+
+  test("the shell file can lower only the automatic tiers for an older Claude Code (#10025)", async () => {
+    const rows = ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6"].map(id => ({ id, provider: "anthropic", contextWindow: 1_000_000 }));
+    const gather = spyOn(catalog, "gatherRoutedModels").mockResolvedValue(rows);
+    const probe = spyOn(claudeVersion, "probeInstalledClaudeCodeVersion").mockResolvedValue("2.1.354");
+    const writes = capturedWrites();
+    const shellFile = async (tierModels?: { opus: string }) => {
+      const claudeCode = { systemEnv: true, authMode: "subscription" as const, ...(tierModels ? { tierModels } : {}) };
+      expect(await injectSystemEnv(4096, { ...baseConfig, claudeCode } satisfies OcxConfig)).toEqual({ injected: true });
+      return writes.filter(w => w.path.includes("claude-env.sh")).at(-1)!.data;
+    };
+    try {
+      const automatic = await shellFile();
+      expect(launchctlCommands()).toContain("launchctl setenv ANTHROPIC_DEFAULT_OPUS_MODEL claude-opus-5-6[1m]");
+      expect(automatic).toContain("export ANTHROPIC_DEFAULT_OPUS_MODEL='claude-opus-5-5[1m]'");
+      expect(automatic).toContain("export ANTHROPIC_DEFAULT_SONNET_MODEL='claude-sonnet-5-5[1m]'");
+      expect(automatic.indexOf("export ANTHROPIC_DEFAULT_OPUS_MODEL='claude-opus-5-6[1m]'")).toBeLessThan(automatic.indexOf("claude-opus-5-5"));
+      const chosen = await shellFile({ opus: "claude-opus-5-6" });
+      expect(chosen).toContain("export ANTHROPIC_DEFAULT_OPUS_MODEL='claude-opus-5-6[1m]'");
+      expect(chosen).not.toContain("claude-opus-5-5");
+      expect(chosen).toContain("export ANTHROPIC_DEFAULT_SONNET_MODEL='claude-sonnet-5-5[1m]'");
+    } finally {
+      probe.mockRestore();
+      gather.mockRestore();
+    }
+  });
+
+  test("system-env exports an explicitly configured Fable 5.2 slot", async () => {
+    const writes = capturedWrites();
+    const config = {
+      ...baseConfig,
+      claudeCode: { systemEnv: true, tierModels: { fable: "claude-fable-5-2[1m]" } },
+    } satisfies OcxConfig;
+    expect(await injectSystemEnv(4096, config)).toEqual({ injected: true });
+    expect(launchctlCommands()).toContain("launchctl setenv ANTHROPIC_DEFAULT_FABLE_MODEL claude-fable-5-2[1m]");
+    expect(writes.find(w => w.path.includes("claude-env.sh"))!.data)
+      .toContain('export ANTHROPIC_DEFAULT_FABLE_MODEL=\'claude-fable-5-2[1m]\'');
+  });
 
   test("re-inject refreshes a tracked slot whose configured value changed", async () => {
     const writes = capturedWrites();

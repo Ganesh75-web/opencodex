@@ -26,6 +26,8 @@ function valid(name: typeof NAMES[number], value: string): boolean {
     return entrypoint === "cli" || entrypoint === "sdk-cli" || entrypoint === "sdk" || entrypoint === "sdk-ts"
       // T3 Code runs the genuine Claude Code binary through the Agent SDK under its own entrypoint name.
       || entrypoint === "t3-code"
+      // First-party project children use a wire label independent of the host routing surface.
+      || entrypoint === "local_projects"
       || (DESKTOP_ENTRYPOINTS as readonly string[]).includes(entrypoint ?? "");
   }
   if (name === "X-App") return CLAUDE_CODE_APPS.has(value);

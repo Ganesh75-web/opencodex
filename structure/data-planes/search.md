@@ -8,7 +8,9 @@ The opt-in key-auth Responses hosted-search bridge follows the
 for Combo child inference: generic HTTP/WS reports physical dispatch; fetchResponse receives the
 live adapter budget instead. Initial headers are acquired before Response return, so unsent failures
 remain with ingress cleanup. RunTurn search retains its ordinary producer owner; standalone search
-and direct callers keep their existing behavior.
+and direct callers keep their existing behavior. Direct Responses search, including Cursor runTurn, sizes its ingress allowance
+from the loop and transport bounds before dispatch. If sibling credential preparation fails,
+hidden-round usage is recorded on the sending attempt before the refusal is sealed.
 
 On Responses, RunTurn and passthrough-bridge requests, Anthropic helper queries also use the request's
 [auxiliary inference admission](../transports/responses-spend.md#auxiliary-search-inference).
@@ -53,6 +55,15 @@ entry. `tests/server/api-key-scope-alpha-search.test.ts` covers the two unrouted
 
 ## Standalone Search and exact account selectors
 
+Search accepts a validated data-plane admission key in `Authorization: Bearer` as well as the
+dedicated admission header. `src/server/search.ts` passes the validated admission to the existing
+OpenAI sidecar resolver, which never forwards the proxy bearer and uses the selected stored Pool
+or exact-account credential instead. Direct forwarding still requires intentional caller-owned
+ChatGPT auth. Missing or unusable credentials fail closed. A main-account hard lock on a proven routed session can use its configured search backend. Loopback admission does not validate a bearer key.
+Key attribution and destination scopes retain the admitted key's identity; requests without a
+validated bearer admission retain the forwarding guard. `tests/server/server-search-admission.test.ts`
+covers HTTP admission, egress credential separation, scopes, attribution and exact selection.
+
 `POST /v1/alpha/search` retains the selected model in its request body. When that value is an
 account-qualified native selector, the server resolves the public namespace, uses only the mapped
 stored Codex credential, and sends the bare native model upstream. That exact path is fail-closed:
@@ -61,6 +72,11 @@ the active Pool account. An account-wide credential failure still quarantines th
 clears stale ordinary Pool affinities so they cannot reappear after reauthentication. Quota and
 transient outcomes from an exact request leave Pool affinities untouched. Ordinary search requests
 keep the normal Direct/Pool sidecar behavior.
+
+Search has its own rate limit. On both paths a 429 cools the account down only when its body names an
+account, organization or project usage limit. Search checks the full response up to its 16 MiB relay
+limit. Larger responses return 502 without cooling down the account. Other search 429s pass through
+and leave the account available for model turns. The 64 KiB limit for reset decisions is unchanged.
 
 Standalone Images and Live requests currently carry neither the account-qualified model selector
 nor a trustworthy thread correlation from the Codex client. They therefore retain normal provider
@@ -79,6 +95,22 @@ Linking snapshots compare the accumulated content indexes of both candidate part
 
 Trailing source extraction in `src/web-search/parse.ts` pairs a pending title with a following URL only when the URL sits on an unmarked continuation line with no title of its own. A list item that cannot be paired, because another list item, a self-titled citation, or a URL that starts its own list item follows it, remains answer text, and extraction continues, so every later citation line, including one whose URL `appendSafeWebSearchSource` rejects, still leaves the answer. Non-HTTP URI-like text inside an inline code span of any backtick run, such as `mode:fast`, is not treated as a citation; an HTTP(S) URL is a citation even when code-formatted, and a closing code backtick is trimmed from it. Code spans are found by pairing backtick runs in one pass and the URI scheme length is bounded, so a long Sources line is scanned in linear time.
 
-Completed-output citations are deduplicated independently of streaming annotations, so an earlier copy of a URL cannot hide its final title. A safe final title takes precedence, including one carried by a later completed annotation for a URL whose first completed annotation had no usable title; the upgraded entry keeps its first position and must still fit the byte limit. When no safe final title exists, a safe streamed title for that URL is retained. Final sources are merged before streaming-only sources, with the existing count and byte limits applied to the merged records. `tests/web-search/web-search-sources.test.ts` covers metadata precedence, fallback, ordering and sanitization.
+Completed-output citations are deduplicated independently of streaming annotations, so an earlier copy of a URL cannot hide its final title. A safe final title takes precedence, including one carried by a later completed annotation for a URL whose first completed annotation had no usable title; the upgraded entry keeps its first position and must still fit the byte limit. `src/web-search/sources.ts` validates an offered title before inspecting the retained list, so invalid duplicates do not repeat source serialization. A valid replacement checks only its serialized UTF-8 byte delta against the retained list's aggregate size, without rebuilding or revalidating other sources. When no safe final title exists, a safe streamed title for that URL is retained. Final sources are merged before streaming-only sources, with the existing count and byte limits applied to the merged records. `tests/web-search/web-search-sources.test.ts` covers metadata precedence, fallback, ordering, sanitization, duplicate processing work and exact replacement-byte limits.
 
-Single-result query and answer truncation in `src/web-search/format-result.ts` uses the same surrogate-safe prefix as batched results. The existing UTF-16 limits and truncation markers remain unchanged.
+Single-result query and answer truncation in `src/web-search/format-result.ts` uses the same surrogate-safe prefix as batched results. The existing UTF-16 limits and truncation markers remain unchanged. Exa and Ollama excerpts and the fields of replayed search cells (`src/responses/web-search-replay.ts`) use that prefix too.
+
+## Chat empty completion recovery
+
+The global `emptyCompletionRetry` opt-in also covers clean empty final Chat iterations in `src/web-search/loop.ts`, including a turn that declares hosted search but never invokes it. One identical model-leg retry keeps gathered results without repeating hosted searches; another empty completion fails with `empty_completion_retry_failed`. The environment opt-out, combo/compaction exclusions, refusal, truncation, malformed/real tools and cancellation boundaries remain intact. Hidden attempt usage is accumulated. `tests/responses/search-empty-completion.test.ts` covers Responses requests with stream=true and stream=false.
+
+An authorized retry adds its own iteration on top of the ordinary `maxSearches + 3` bound, so repeat placeholders for a failed query cannot consume it; the ordinary bound is unchanged. Already streamed reasoning prevents an empty-completion resend. Once the search allowance is exhausted, the existing tools-disabled empty-answer recovery remains authoritative.
+
+## Chat terminal completion recovery
+
+The provider `terminalContinuationGuard` opt-in also covers final Chat iterations in `src/web-search/loop.ts`. The existing action/plan classifier performs one re-ask with gathered search results retained. Another short work announcement fails with `terminal_continuation_failed`, including ordinary Chat turns in `src/server/responses/terminal-guard.ts`. A zero continuation allowance remains off; Anthropic behavior is unchanged. Hidden usage is accumulated; explicit plans, questions, real tools, refusal, truncation and cancellation retain their existing boundaries. `tests/responses/search-terminal-continuation.test.ts` covers Responses requests with stream=true and stream=false.
+
+An authorized Chat terminal re-ask adds one iteration independently of empty-completion recovery. Ordinary iterations retain their existing allowance. Terminal analysis uses the effective iteration request, including disabled tools during empty forced-answer recovery; a tools-disabled announcement is not re-asked.
+
+The re-ask takes its history from the turn's persistent messages. If the search allowance is exhausted, the forced-answer instruction appears once, before the corrective instruction.
+
+The re-ask is an ordinary loop iteration, so it goes through the same guarded HTTP dispatch as the initial send: it is charged once against the shared request send budget, recorded as a send of the active attempt, admitted by the pool spend ledger, and refused before dispatch when the budget or a spend ceiling is exhausted. The default hosted allowance counts the re-ask's iteration; explicit and Combo caps never expand to fit it. `tests/responses/search-terminal-continuation-budget.test.ts` covers one- and two-send budgets, a one-token pool ceiling, ledger settlement and the default allowance with stream=true and stream=false.

@@ -8,8 +8,10 @@ import {
   openStableLockFile,
   type StableLockFile,
 } from "./native-main-lock-file";
+import { openWithSecretRepair } from "../lib/windows-secret-repair";
 import type { NativeProfileContext } from "./native-profile-store";
 import { NativeProfileError } from "./native-profile-types";
+import { invalidateRetainedNativeMainLogin } from "./native-main-credentials";
 
 export const NATIVE_MAIN_OWNER_RETRY_MS = 250;
 export const NATIVE_MAIN_OWNER_DB = ".opencodex-native-main.owner.sqlite";
@@ -92,6 +94,8 @@ export function nativeMainOwnerFilesystemSupported(
 }
 
 function publish(entry: OwnerEntry, snapshot: NativeMainOwnerSnapshot): void {
+  // Losing the cross-process owner lock ends a retained native-main login (#7345).
+  if (entry.snapshot.status === "held" && snapshot.status !== "held") invalidateRetainedNativeMainLogin("ownership-loss");
   entry.snapshot = snapshot;
   for (const listener of entry.listeners) {
     try { listener({ ...snapshot }); } catch { /* an observer cannot forfeit process ownership */ }
@@ -143,7 +147,7 @@ async function prepareOwnerDatabase(entry: OwnerEntry): Promise<void> {
   let file: StableLockFile | undefined;
   let database: Database | undefined;
   try {
-    file = openStableLockFile(entry.lockPath, entry.options.platform);
+    file = await openWithSecretRepair(entry.lockPath, () => openStableLockFile(entry.lockPath, entry.options.platform));
     database = new Database(entry.lockPath, { create: true });
     // The resolved platform is threaded into the DEFAULT hardener for the same
     // reason the claim path does it: otherwise a test that forces `platform`

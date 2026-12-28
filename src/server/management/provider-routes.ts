@@ -1,4 +1,6 @@
-import { contextTierRecordConfigError, modelCapabilitiesConfigError, mergeModelCapabilities } from "../../config/provider-validation";
+import { canonicalAutoReviewModelKey, carryModelCapabilityProbes, contextTierRecordConfigError, dropPatchedModelCapabilityProbes, mergeModelCapabilities, modelCapabilitiesConfigError } from "../../config/provider-validation";
+import { preserveOmittedLiveProviderFields } from "./provider-omitted-fields";
+import { carryUserReasoningLadders, markChangedEditorReasoningLadders } from "../../providers/user-reasoning-ladders";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy";
 import { randomUUID } from "node:crypto";
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers, snapshotProviderGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
@@ -40,9 +42,9 @@ import {
   upsertOAuthProvider,
 } from "../../oauth";
 import { commitProviderPatch } from "./provider-patch-transaction";
-import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
-import { canonicalAutoReviewModelKey, mergeModelPinnedEfforts, modelPinnedEffortsConfigError, pinnedReasoningEffortConfigError } from "../../config/provider-validation";
-import { replaceProviderAccountSet } from "../../oauth/store";
+import { applyProviderPatchFields } from "./provider-patch-fields";
+import { applyProviderPinFields } from "./provider-pin-fields";
+import { releaseRemovedProviderCredentials } from "./provider-credential-release";
 import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatches } from "../../oauth/model-discovery-auth";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
@@ -54,7 +56,7 @@ import { parseAntigravityAvailableModels } from "../../providers/antigravity-mod
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import {
   applyProviderCompatPatchFields,
-  carryProviderCompatFields,
+  carryProviderCompatFields, dropStaleEditorProbeProvenance,
   providerCompatFieldConfigError,
   providerOverwriteKeepsDestination,
   sampleProviderOverwrite,
@@ -71,17 +73,26 @@ import {
   readBoundedDiscoveryJson,
   resolveProviderModelDiscovery,
 } from "../../providers/model-discovery";
-import { extractGoogleAiStudioModelItems } from "../../providers/google-ai-studio-model-discovery";
+import {
+  buildVertexProviderModelsRequest,
+  collectVertexPublisherModelPages,
+  countDiscoveryResponseBytes,
+  extractGoogleNativeModelItems,
+  resolveVertexDiscoveryAuth,
+  vertexDiscoveryAuthIsCurrent,
+  vertexDiscoveryDeadline,
+  type VertexDiscoveryAuth,
+} from "../../providers/google-vertex-model-discovery";
 import { routedSlug, slugEquals } from "../../providers/slug-codec";
+import { isXaiGrokOAuth, readXaiLegacyPrivacyError, XAI_LEGACY_PRIVACY_MESSAGE } from "../../providers/xai-privacy-mode";
 import { clearAccountQuotaCache, clearProviderQuotaCache, fetchProviderQuotaReports } from "../../providers/quota";
-import { getCachedProviderRoutingQuota } from "../../providers/quota-routing-cache";
-import { PROVIDER_QUOTA_MAX_AGE_MS, type ProviderRoutingQuota } from "../../providers/quota-types";
-import { cachedProviderQuotaIsExhausted } from "../../combos/resolve";
+import { clearPassiveKeyLimits, listPassiveKeyLimits, passiveProviderOwnership } from "../../providers/passive-key-observation";
+import { providerRoutingQuota } from "./provider-routing-quota";
 import { probeJevDecisionProvider } from "../../combos/jev";
 import { comboDependsOnProviderRoute } from "./decision-model-validation";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor } from "../../providers/key-failover";
 import { handleProviderKeyPacingRoutes } from "./provider-key-pacing-routes";
-import { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
 import { codexAccountNamespaceProviderCollisionError } from "../../codex/account-namespace-match";
 import { clearThreadAccountMap } from "../../codex/routing";
 import { primeCodexPoolQuotas } from "../../codex/auth-api";
@@ -95,6 +106,7 @@ import { getUsageDebugLogEntries } from "../../usage/debug";
 import { parseRange, parseUsageSurface, summarizeUsage } from "../../usage/summary";
 import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";
 import { getProviderRegistryEntry } from "../../providers/registry";
+import { providerFastOptInEntry } from "../../providers/fast-opt-in";
 import { getDebugLogEntries } from "../../lib/debug-log-buffer";
 import { getInjectionDebugLogEntries } from "../../lib/injection-debug-log";
 import {
@@ -119,9 +131,10 @@ import {
   safeConfigDTO,
   type ProviderEditorConfigDTO,
 } from "../auth-cors";
-import { providerCatalogCapabilityConfigError } from "./provider-capability-config";
+import { codexDaybreakModelOptionsResponse, codexDaybreakProviderSummary, providerCatalogCapabilityConfigError } from "./provider-capability-config";
 import { providerEmptyToolOutputConfigError } from "../../config/provider-validation";
 import { applyThinkingDisplayPatchFields } from "./provider-thinking-display-patch";
+import { applyOpenRouterRoutingPatchFields } from "./provider-openrouter-routing-patch";
 import { applySystemEnvToggle } from "../system-env";
 import {
   LOCAL_PROVIDER_RELOAD_NAME_HEADER,
@@ -140,7 +153,7 @@ import { dropProviderCustomModels } from "../../providers/provider-id-rewrite";
 import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostReason, costResult, requestLogDto, stripRegistryOnlyStaticHeaders, fetchAllModels } from "./shared";
 import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
 import type { ManagementContext } from "./context";
-import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
+import { readManagementJsonBody, rethrowManagementBodyTooLarge, readManagementJsonObject } from "./body";
 import { anthropicInstancePublicationError, mergeProviderEditorRow, preserveAnthropicInstanceMarker } from "./provider-instance-ownership";
 import { providerTlsProfileDiagnostic } from "../../lib/provider-tls-profile";
 
@@ -255,6 +268,8 @@ function providerEditorCandidate(
     const namespaceCollision = codexAccountNamespaceProviderCollisionError(candidate.codexAccountNamespaces, name);
     if (namespaceCollision) return { ok: false, status: 409, error: namespaceCollision, code: "provider_namespace_conflict" };
     const merged = mergeProviderEditorRow(persisted.providers[name], baseline.providers[name], publicProvider);
+    markChangedEditorReasoningLadders(merged, persisted.providers[name]);
+    dropStaleEditorProbeProvenance(merged, persisted.providers[name]);
     const markerCollision = anthropicInstancePublicationError(name, merged, persisted.providers[name]);
     if (markerCollision) return { ok: false, status: 409, error: markerCollision, code: "anthropic_instance_collision" };
     const transportCandidate = providerTransportValidationCandidate(merged as unknown as Record<string, unknown>);
@@ -298,6 +313,8 @@ function providerEditorCandidate(
     else provider.autoReviewModelOverrides = normalized.autoReviewModelOverrides;
     if (normalized.modelCapabilities === undefined) delete provider.modelCapabilities;
     else provider.modelCapabilities = normalized.modelCapabilities;
+    if (normalized.githubCopilotHost === undefined) delete provider.githubCopilotHost;
+    else provider.githubCopilotHost = normalized.githubCopilotHost;
   }
   return { ok: true, config: candidate, removedProviders };
 }
@@ -320,524 +337,6 @@ function adoptProviderEditorCandidate(live: OcxConfig, persisted: OcxConfig): vo
   else live.disabledModels = [...persisted.disabledModels];
   if (persisted.modelDiscovery === undefined) delete live.modelDiscovery;
   else live.modelDiscovery = structuredClone(persisted.modelDiscovery);
-}
-
-/** Share pin merge/clear semantics between POST and the PATCH mask. */
-function applyProviderPinFields(
-  next: OcxProviderConfig,
-  patch: Record<string, unknown>,
-  current: OcxProviderConfig | undefined,
-): string | null {
-  const scalarError = pinnedReasoningEffortConfigError(patch.pinnedReasoningEffort, true);
-  const mapError = modelPinnedEffortsConfigError(patch.modelPinnedReasoningEfforts, "modelPinnedReasoningEfforts", true);
-  if (scalarError || mapError) return scalarError ?? mapError;
-  const scalar = Object.hasOwn(patch, "pinnedReasoningEffort")
-    ? patch.pinnedReasoningEffort : current?.pinnedReasoningEffort;
-  const map = Object.hasOwn(patch, "modelPinnedReasoningEfforts")
-    ? mergeModelPinnedEfforts(current?.modelPinnedReasoningEfforts, patch.modelPinnedReasoningEfforts)
-    : current?.modelPinnedReasoningEfforts;
-  if (scalar === undefined || scalar === null || scalar === "") delete next.pinnedReasoningEffort;
-  else next.pinnedReasoningEffort = scalar as string;
-  if (map === undefined) delete next.modelPinnedReasoningEfforts;
-  else next.modelPinnedReasoningEfforts = { ...map };
-  return null;
-}
-
-/**
- * Apply the recognized PATCH field mask onto a provider copy. The caller runs this once
- * for validation and again inside the config mutation lock against the newest provider,
- * so a concurrent PATCH cannot be erased by a save of a stale snapshot. Only synchronous
- * checks live here; the async destination probe stays in the route.
- */
-function applyProviderPatchFields(
-  name: string,
-  provider: OcxProviderConfig,
-  rawBody: Record<string, unknown>,
-  keys: string[],
-  config: OcxConfig,
-): ProviderPatchApplication {
-  const next: OcxProviderConfig = { ...provider };
-  let touched = false;
-  let headersTouched = false;
-
-  if (Object.hasOwn(rawBody, "disabled")) {
-    if (typeof rawBody.disabled !== "boolean") return { error: "disabled must be a boolean" };
-    if (rawBody.disabled && name === config.defaultProvider) {
-      return { error: "cannot disable the default provider; set another default first" };
-    }
-    next.disabled = rawBody.disabled;
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "adapter")) {
-    if (typeof rawBody.adapter !== "string" || !rawBody.adapter.trim()) return { error: "adapter must be a non-empty string" };
-    next.adapter = rawBody.adapter.trim();
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "baseUrl")) {
-    if (typeof rawBody.baseUrl !== "string" || !rawBody.baseUrl.trim()) return { error: "baseUrl must be a non-empty string" };
-    next.baseUrl = rawBody.baseUrl.trim();
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "defaultModel")) {
-    if (typeof rawBody.defaultModel !== "string") return { error: "defaultModel must be a string" };
-    const dm = rawBody.defaultModel.trim();
-    if (dm) next.defaultModel = dm;
-    else delete next.defaultModel;
-    touched = true;
-  }
-  for (const field of ["project", "location"] as const) {
-    if (!Object.hasOwn(rawBody, field)) continue;
-    const value = rawBody[field];
-    if (typeof value !== "string") return { error: `${field} must be a string` };
-    if (value.trim()) next[field] = value.trim();
-    else delete next[field];
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "authMode")) {
-    if (typeof rawBody.authMode !== "string") return { error: "authMode must be a string" };
-    const mode = rawBody.authMode.trim();
-    if (mode === "key" || mode === "forward" || mode === "oauth" || mode === "local") {
-      next.authMode = mode;
-      touched = true;
-    } else if (mode === "") {
-      delete next.authMode;
-      touched = true;
-    } else {
-      return { error: "authMode must be key, forward, oauth, or local" };
-    }
-  }
-  if (Object.hasOwn(rawBody, "apiKeyTransport")) {
-    const transport = rawBody.apiKeyTransport;
-    if (transport === "x-api-key" || transport === "bearer") {
-      next.apiKeyTransport = transport;
-      touched = true;
-    } else if (transport === "") {
-      delete next.apiKeyTransport;
-      touched = true;
-    } else {
-      return { error: "apiKeyTransport must be x-api-key, bearer, or empty to clear" };
-    }
-  }
-  if (Object.hasOwn(rawBody, "note")) {
-    if (typeof rawBody.note !== "string") return { error: "note must be a string" };
-    const note = rawBody.note.trim();
-    if (note) next.note = note;
-    else delete next.note;
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "allowPrivateNetwork")) {
-    if (typeof rawBody.allowPrivateNetwork !== "boolean") return { error: "allowPrivateNetwork must be a boolean" };
-    next.allowPrivateNetwork = rawBody.allowPrivateNetwork;
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "liveModels")) {
-    if (typeof rawBody.liveModels !== "boolean") return { error: "liveModels must be a boolean" };
-    next.liveModels = rawBody.liveModels;
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "annotateEmptyToolOutputs")) {
-    const value = rawBody.annotateEmptyToolOutputs;
-    if (value === null) {
-      delete next.annotateEmptyToolOutputs;
-    } else if (typeof value === "boolean") {
-      next.annotateEmptyToolOutputs = value;
-    } else {
-      return { error: "annotateEmptyToolOutputs must be a boolean or null" };
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "fastEnabled")) {
-    const value = rawBody.fastEnabled;
-    if (value === null) delete next.fastEnabled;
-    else if (typeof value === "boolean") next.fastEnabled = value;
-    else return { error: "fastEnabled must be a boolean or null" };
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "xaiResponsesOptIn")) {
-    if (name !== "xai") return { error: "xaiResponsesOptIn is valid only for provider xai" };
-    if (typeof rawBody.xaiResponsesOptIn !== "boolean") {
-      return { error: "xaiResponsesOptIn must be a boolean" };
-    }
-    const modelAdapters = { ...(next.modelAdapters ?? {}) };
-    for (const model of XAI_RESPONSES_OPT_IN_MODELS) {
-      if (rawBody.xaiResponsesOptIn) modelAdapters[model] = "openai-responses";
-      else modelAdapters[model] = "openai-chat";
-    }
-    if (Object.keys(modelAdapters).length > 0) next.modelAdapters = modelAdapters;
-    else delete next.modelAdapters;
-    next.xaiResponsesDefaultVersion = Math.max(next.xaiResponsesDefaultVersion ?? 0, XAI_RESPONSES_DEFAULT_VERSION);
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "requestPacing")) {
-    const value = rawBody.requestPacing;
-    if (value === null) {
-      delete next.requestPacing;
-    } else {
-      if (!isPlainRecord(value)) return { error: "requestPacing must be a plain object or null" };
-      const pacingError = requestPacingConfigError(value);
-      if (pacingError) return { error: pacingError };
-      // `requestPacingConfigError` is the runtime narrowing boundary above; keep the
-      // assertion explicit because a generic plain record cannot express `enabled`.
-      next.requestPacing = structuredClone(value) as unknown as OcxProviderConfig["requestPacing"];
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "upstreamHttpVersion")) {
-    const value = rawBody.upstreamHttpVersion;
-    if (value === null || value === "") {
-      delete next.upstreamHttpVersion;
-    } else {
-      const versionError = upstreamHttpVersionConfigError(value);
-      if (versionError) return { error: versionError };
-      // `upstreamHttpVersionConfigError` is the shared write boundary; the assertion is
-      // explicit because the incoming value is an unknown JSON scalar.
-      next.upstreamHttpVersion = value as OcxProviderConfig["upstreamHttpVersion"];
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "upstreamWebsocket")) {
-    if (typeof rawBody.upstreamWebsocket !== "boolean") return { error: "upstreamWebsocket must be a boolean" };
-    next.upstreamWebsocket = rawBody.upstreamWebsocket;
-    touched = true;
-  }
-  // The Models page edits the catalog hints in place; keep them on the existing
-  // provider mutation path so validation, cache invalidation, and convergence stay unified (#1073).
-  if (Object.hasOwn(rawBody, "contextWindow")) {
-    const value = rawBody.contextWindow;
-    if (value === null) {
-      delete next.contextWindow;
-    // `Number.isInteger(1e100)` is true, so an integer check alone admits a value that
-    // serializes into the catalog as an enormous number and can make Codex reject the whole
-    // file. Safe-integer is the real bound for something that ends up in a JSON int field.
-    } else if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
-      next.contextWindow = value;
-    } else {
-      return { error: "contextWindow must be a positive safe integer or null" };
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "modelCapabilities")) {
-    const error = modelCapabilitiesConfigError(rawBody.modelCapabilities, true);
-    if (error) return { error };
-    const capabilities = mergeModelCapabilities(next.modelCapabilities, rawBody.modelCapabilities);
-    if (capabilities === undefined) delete next.modelCapabilities;
-    else next.modelCapabilities = capabilities;
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "modelContextTiers")) {
-    const error = contextTierRecordConfigError(rawBody.modelContextTiers, true);
-    if (error) return { error };
-    if (rawBody.modelContextTiers === null) delete next.modelContextTiers;
-    else next.modelContextTiers = Object.assign(Object.create(null), next.modelContextTiers ?? {}, rawBody.modelContextTiers);
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "modelContextWindows")) {
-    const value = rawBody.modelContextWindows;
-    if (value === null) {
-      delete next.modelContextWindows;
-    } else {
-      if (!isPlainRecord(value)) return { error: "modelContextWindows must be a plain object or null" };
-      // A prototype-named model id must survive the merge: assigning
-      // "__proto__" on an ordinary object invokes the inherited setter instead
-      // of creating an own property, so the PATCH would report success while
-      // silently dropping that override.
-      const windows: Record<string, number> = Object.assign(
-        Object.create(null),
-        next.modelContextWindows ?? {},
-      );
-      for (const [model, window] of Object.entries(value)) {
-        if (!model.trim()) return { error: "modelContextWindows keys must be nonblank model ids" };
-        if (window === null) {
-          delete windows[model];
-          continue;
-        }
-        if (typeof window !== "number" || !Number.isSafeInteger(window) || window <= 0) {
-          return { error: "modelContextWindows values must be positive safe integers or null" };
-        }
-        windows[model] = window;
-      }
-      if (Object.keys(windows).length > 0) next.modelContextWindows = windows;
-      else delete next.modelContextWindows;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "pinnedReasoningEffort") || Object.hasOwn(rawBody, "modelPinnedReasoningEfforts")) {
-    const error = applyProviderPinFields(next, rawBody, provider);
-    if (error) return { error };
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "autoReviewModel")) {
-    const value = rawBody.autoReviewModel;
-    if (value === null || value === "") {
-      delete next.autoReviewModel;
-    } else if (typeof value === "string" && value.trim()) {
-      next.autoReviewModel = value.trim();
-    } else {
-      return { error: "autoReviewModel must be a catalog selector string or null" };
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "autoReviewModelOverrides")) {
-    const value = rawBody.autoReviewModelOverrides;
-    if (value === null) {
-      delete next.autoReviewModelOverrides;
-    } else if (isPlainRecord(value)) {
-      const merged: Record<string, string> = { ...(next.autoReviewModelOverrides ?? {}) };
-      const existingByCanonical = new Map<string, string>();
-      for (const existingKey of Object.keys(merged)) {
-        existingByCanonical.set(canonicalAutoReviewModelKey(existingKey), existingKey);
-      }
-      const submittedCanonicalKeys = new Set<string>();
-      for (const [model, target] of Object.entries(value)) {
-        const key = model.trim();
-        if (["__proto__", "prototype", "constructor"].includes(key)) {
-          return { error: "autoReviewModelOverrides keys must be non-reserved model ids" };
-        }
-        const canonicalKey = canonicalAutoReviewModelKey(model);
-        // Uniqueness is enforced before the tombstone branch: a clear and a set that normalize to
-        // the same key would otherwise resolve in object order instead of being rejected.
-        if (submittedCanonicalKeys.has(canonicalKey)) {
-          return { error: "autoReviewModelOverrides keys must be unique after trimming and slash normalization" };
-        }
-        submittedCanonicalKeys.add(canonicalKey);
-        if (target === null || target === "") {
-          const previousKey = existingByCanonical.get(canonicalKey);
-          if (previousKey !== undefined) delete merged[previousKey];
-          if (Object.hasOwn(merged, key)) delete merged[key];
-          continue;
-        }
-        if (typeof target !== "string" || !target.trim()) {
-          return { error: "autoReviewModelOverrides values must be catalog selectors, null, or empty to remove" };
-        }
-        const previousKey = existingByCanonical.get(canonicalKey);
-        if (previousKey !== undefined && previousKey !== key) delete merged[previousKey];
-        merged[key] = target.trim();
-        existingByCanonical.set(canonicalKey, key);
-      }
-      if (Object.keys(merged).length > 0) next.autoReviewModelOverrides = merged;
-      else delete next.autoReviewModelOverrides;
-    } else {
-      return { error: "autoReviewModelOverrides must be a plain object or null" };
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "modelAutoCompactTokenLimits")) {
-    const value = rawBody.modelAutoCompactTokenLimits;
-    const error = modelAutoCompactTokenLimitsConfigError(value, {
-      allowTombstones: true,
-      requireNativeIds: name === "openai",
-    });
-    if (error) return { error };
-    if (value === null) {
-      delete next.modelAutoCompactTokenLimits;
-    } else {
-      const budgets: Record<string, number> = Object.assign(
-        Object.create(null) as Record<string, number>,
-        next.modelAutoCompactTokenLimits ?? {},
-      );
-      for (const [model, budget] of Object.entries(value as Record<string, number | null>)) {
-        if (budget === null) delete budgets[model];
-        else budgets[model] = budget;
-      }
-      if (Object.keys(budgets).length > 0) next.modelAutoCompactTokenLimits = budgets;
-      else delete next.modelAutoCompactTokenLimits;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "modelSupportsServiceTier")) {
-    const value = rawBody.modelSupportsServiceTier;
-    if (value === null) {
-      delete next.modelSupportsServiceTier;
-    } else {
-      if (!isPlainRecord(value)) return { error: "modelSupportsServiceTier must be a plain object or null" };
-      const capabilities: Record<string, boolean> = { ...(next.modelSupportsServiceTier ?? {}) };
-      for (const [model, supported] of Object.entries(value)) {
-        if (!model.trim()) return { error: "modelSupportsServiceTier keys must be nonblank model ids" };
-        if (supported === null) {
-          delete capabilities[model];
-          continue;
-        }
-        if (typeof supported !== "boolean") {
-          return { error: "modelSupportsServiceTier values must be booleans or null" };
-        }
-        capabilities[model] = supported;
-      }
-      if (Object.keys(capabilities).length > 0) next.modelSupportsServiceTier = capabilities;
-      else delete next.modelSupportsServiceTier;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "modelSuppressSyntheticMax")) {
-    const value = rawBody.modelSuppressSyntheticMax;
-    if (value === null) {
-      delete next.modelSuppressSyntheticMax;
-    } else {
-      if (!isPlainRecord(value)) return { error: "modelSuppressSyntheticMax must be a plain object or null" };
-      const capabilities: Record<string, boolean> = { ...(next.modelSuppressSyntheticMax ?? {}) };
-      for (const [model, suppressed] of Object.entries(value)) {
-        if (!model.trim()) return { error: "modelSuppressSyntheticMax keys must be nonblank model ids" };
-        if (suppressed === null) {
-          delete capabilities[model];
-          continue;
-        }
-        if (typeof suppressed !== "boolean") {
-          return { error: "modelSuppressSyntheticMax values must be booleans or null" };
-        }
-        capabilities[model] = suppressed;
-      }
-      if (Object.keys(capabilities).length > 0) next.modelSuppressSyntheticMax = capabilities;
-      else delete next.modelSuppressSyntheticMax;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "thinkingDisplay") || Object.hasOwn(rawBody, "modelThinkingDisplay")) {
-    const displayError = applyThinkingDisplayPatchFields(next, rawBody);
-    if (displayError) return displayError;
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "noStructuredOutputModels")) {
-    const value = rawBody.noStructuredOutputModels;
-    if (value === null) {
-      delete next.noStructuredOutputModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "noStructuredOutputModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.noStructuredOutputModels = models;
-      else delete next.noStructuredOutputModels;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "noJsonSchemaModels")) {
-    const value = rawBody.noJsonSchemaModels;
-    if (value === null) {
-      delete next.noJsonSchemaModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "noJsonSchemaModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.noJsonSchemaModels = models;
-      else delete next.noJsonSchemaModels;
-    }
-    touched = true;
-  }
-  // The conditional list (#8204) shares the unconditional list's vocabulary and clearing rules.
-  for (const field of ["unsupportedHostedTools", "unsupportedHostedToolsWithClientTools"] as const) {
-    if (!Object.hasOwn(rawBody, field)) continue;
-    const value = rawBody[field];
-    if (value === null) {
-      delete next[field];
-    } else {
-      const error = nonBlankStringArrayConfigError(value, field);
-      if (error) return { error };
-      const tools = normalizeNonBlankStringArray(value as string[]);
-      const unknownTool = tools.find(tool => !DECLARABLE_HOSTED_TOOL_TYPES.has(tool));
-      if (unknownTool !== undefined) {
-        return {
-          error: `${field} must name only hosted tool types: `
-            + `${[...DECLARABLE_HOSTED_TOOL_TYPES].join(", ")}`,
-        };
-      }
-      if (tools.length > 0) next[field] = tools;
-      else delete next[field];
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "retainModels")) {
-    const value = rawBody.retainModels;
-    if (value === null) {
-      delete next.retainModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "retainModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.retainModels = models;
-      else delete next.retainModels;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "omitReasoningEffortWithToolsModels")) {
-    const value = rawBody.omitReasoningEffortWithToolsModels;
-    if (value === null) {
-      delete next.omitReasoningEffortWithToolsModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "omitReasoningEffortWithToolsModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.omitReasoningEffortWithToolsModels = models;
-      else delete next.omitReasoningEffortWithToolsModels;
-    }
-    touched = true;
-  }
-  // The reasoning-replay lists, foldDeveloperRoleToSystem and reasoningWireFormat (#5563).
-  const compat = applyProviderCompatPatchFields(rawBody, next);
-  if ("error" in compat) return { error: compat.error };
-  if (compat.touched) touched = true;
-
-  // headers is the one object-valued field in the mask. PATCH semantics merge it
-  // shallowly into the existing block so a single fingerprint header can be added
-  // without wiping the rest; null or an empty object clears user-managed headers.
-  if (Object.hasOwn(rawBody, "headers")) {
-    const headersValue = rawBody.headers;
-    if (headersValue === null || (isPlainRecord(headersValue) && Object.keys(headersValue).length === 0)) {
-      // Registry-owned static metadata (e.g. meta-muse's x-api-version marker)
-      // is not user-managed: restoring it keeps the upstream transport intact after a
-      // clear instead of deleting the whole block.
-      const entry = getProviderRegistryEntry(name);
-      if (entry?.staticHeaders && providerMatchesRegistryTransport(name, next)) {
-        next.headers = { ...entry.staticHeaders };
-      } else {
-        delete next.headers;
-      }
-    } else {
-      if (!isPlainRecord(headersValue)) return { error: "headers must be an object" };
-      const headersError = providerHeadersConfigError(headersValue);
-      if (headersError) return { error: headersError };
-      // Header names are case-insensitive on the wire. Drop any existing key whose
-      // lowercase name collides with an incoming one, or Headers normalization would
-      // send a combined "x-custom: v1, v2" value upstream.
-      const incoming = new Map(
-        Object.entries(headersValue as Record<string, string>).map(([key, value]) => [key.toLowerCase(), [key, value] as const]),
-      );
-      const merged: Record<string, string> = {};
-      for (const [key, value] of Object.entries(next.headers ?? {})) {
-        if (!incoming.has(key.toLowerCase())) merged[key] = value;
-      }
-      for (const [key, value] of incoming.values()) merged[key] = value;
-      next.headers = merged;
-    }
-    touched = true;
-    headersTouched = true;
-  }
-
-  if (!touched) return { error: "no recognized fields to update" };
-
-  // A disabled-only toggle preserves the v2 fast lane for non-openai providers: it changes
-  // routing eligibility, not the provider shape. Re-enabling `openai` is different — a
-  // malformed disabled row must not come back online unchanged, so canonicalize/reject
-  // against the same built-in gate used by mode PATCH and POST.
-  const editorTouched = keys.some(key => key !== "disabled");
-  const enablingOpenAi = name === "openai"
-    && Object.hasOwn(rawBody, "disabled")
-    && rawBody.disabled === false
-    && provider.disabled === true;
-  if (!editorTouched && enablingOpenAi) {
-    if (!isCanonicalOpenAiForwardProvider(next)) {
-      return { error: "provider openai must be the canonical built-in provider" };
-    }
-    // Persist the byte-identical canonical URL so config.ts startup checks (case-sensitive)
-    // accept the row after we fill mode. Equivalent hosts like CHATGPT.com/:443 normalize here.
-    next.baseUrl = CODEX_FORWARD_BASE_URL;
-    // Fill missing mode so a disabled canonical row becomes a complete live openai entry.
-    if (next.codexAccountMode !== "pool" && next.codexAccountMode !== "direct") {
-      next.codexAccountMode = "pool";
-    }
-    if (next.disabled === false) delete next.disabled;
-    // Canonical openai never uses private-network opt-in; drop a stale flag that
-    // was ignored for the DNS probe so it cannot linger on the live row.
-    delete next.allowPrivateNetwork;
-  }
-  return { next, touched, editorTouched, enablingOpenAi, headersTouched };
 }
 
 /** Validate the canonical OpenAI soft-budget overlay against a fresh registry seed. */
@@ -863,40 +362,6 @@ function canonicalOpenAiBudgetPatchError(
     ?? providerEmptyToolOutputConfigError("openai", applied.next);
 }
 
-function providerRoutingQuota(config: OcxConfig, name: string, now: number): ProviderRoutingQuota {
-  const provider = hasOwnProvider(config.providers, name) ? config.providers[name] : undefined;
-  const quota = getCachedProviderRoutingQuota(name, provider, now);
-  if (!quota || !Number.isFinite(quota.updatedAt) || quota.updatedAt < 0 || quota.updatedAt > now
-    || now >= quota.updatedAt + PROVIDER_QUOTA_MAX_AGE_MS) return { state: "unknown" };
-
-  // Removing search/MCP windows may leave only a timestamp. That is not inference evidence.
-  const percentages = [quota.fiveHourPercent, quota.weeklyPercent, quota.monthlyPercent,
-    ...(quota.customWindows ?? []).filter(window => window.modelId === undefined).map(window => window.percent)];
-  const hasPercentage = percentages.some(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
-  const credits = quota.creditsUsd;
-  const hasCredits = credits !== undefined && Number.isFinite(credits.percent)
-    && credits.percent >= 0 && Number.isFinite(credits.remaining);
-  if (!hasPercentage && !hasCredits) return { state: "unknown" };
-
-  const state = cachedProviderQuotaIsExhausted(quota, now) ? "exhausted" : "available";
-  let validUntil = quota.updatedAt + PROVIDER_QUOTA_MAX_AGE_MS;
-  if (state === "exhausted") {
-    const resets = [quota.fiveHourResetAt, quota.weeklyResetAt, quota.monthlyResetAt,
-      ...(quota.customWindows ?? []).filter(window => window.modelId === undefined).map(window => window.resetAt)]
-      .filter((reset): reset is number => typeof reset === "number" && Number.isFinite(reset)
-        && reset > now && reset < validUntil)
-      .sort((left, right) => left - right);
-    // Reuse dispatch's predicate: another exhausted window or USD cap may still block.
-    for (const reset of resets) {
-      if (!cachedProviderQuotaIsExhausted(quota, reset)) {
-        validUntil = reset;
-        break;
-      }
-    }
-  }
-  return { state, updatedAt: quota.updatedAt, validUntil };
-}
-
 export async function handleProviderRoutes(ctx: ManagementContext): Promise<Response | null> {
   const { req, url, config, deps, principal, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
 
@@ -906,6 +371,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const now = Date.now();
     return jsonResponse({
       ...snapshot,
+      passiveKeyLimits: listPassiveKeyLimits(config),
       reports: snapshot.reports.map(report => ({
         ...report,
         routingQuota: providerRoutingQuota(config, report.provider, now),
@@ -916,6 +382,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
   const keyPacingResponse = handleProviderKeyPacingRoutes(ctx);
   if (keyPacingResponse) return keyPacingResponse;
 
+  if (url.pathname === "/api/providers/daybreak-models" && req.method === "GET") return jsonResponse(await codexDaybreakModelOptionsResponse(config), 200, req, config);
   if (url.pathname === "/api/providers" && req.method === "GET") {
     return jsonResponse(Object.entries(config.providers).map(([name, p]) => ({
       name, adapter: p.adapter, baseUrl: publicProviderBaseUrl(p.baseUrl), defaultModel: p.defaultModel,
@@ -923,38 +390,39 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       // Presence only (#959 review): header names and values never leave the process.
       hasHeaders: !!p.headers && Object.keys(p.headers).length > 0,
       allowPrivateNetwork: p.allowPrivateNetwork === true,
+      ...(p.videoApi ? { videoApi: p.videoApi } : {}),
       preserveResponsesReasoningContent: p.preserveResponsesReasoningContent,
       promoteAdditionalTools: p.promoteAdditionalTools,
       forwardAdvisorTool: p.forwardAdvisorTool,
       liveModels: p.liveModels !== false,
       requestPacing: p.requestPacing,
       models: p.models ?? [],
-      contextWindow: p.contextWindow,
-      inferContextWindow: p.inferContextWindow,
-      modelContextWindows: p.modelContextWindows,
-      modelContextTiers: p.modelContextTiers,
-      modelCapabilities: p.modelCapabilities,
-      pinnedReasoningEffort: p.pinnedReasoningEffort,
-      modelPinnedReasoningEfforts: p.modelPinnedReasoningEfforts,
-      modelAutoCompactTokenLimits: p.modelAutoCompactTokenLimits,
-      modelSupportsServiceTier: p.modelSupportsServiceTier,
-      modelSuppressSyntheticMax: p.modelSuppressSyntheticMax,
-      noStructuredOutputModels: p.noStructuredOutputModels,
+      contextWindow: p.contextWindow, inferContextWindow: p.inferContextWindow,
+      modelContextWindows: p.modelContextWindows, modelContextTiers: p.modelContextTiers, githubCopilotHost: p.githubCopilotHost,
+      modelCapabilities: p.modelCapabilities, modelCapabilityProbes: p.modelCapabilityProbes,
+      pinnedReasoningEffort: p.pinnedReasoningEffort, modelPinnedReasoningEfforts: p.modelPinnedReasoningEfforts,
+      modelAutoCompactTokenLimits: p.modelAutoCompactTokenLimits, modelSupportsServiceTier: p.modelSupportsServiceTier,
+      modelSuppressSyntheticMax: p.modelSuppressSyntheticMax, noStructuredOutputModels: p.noStructuredOutputModels,
       noJsonSchemaModels: p.noJsonSchemaModels,
       unsupportedHostedTools: p.unsupportedHostedTools,
       unsupportedHostedToolsWithClientTools: p.unsupportedHostedToolsWithClientTools,
-      retainModels: p.retainModels,
+      retainModels: p.retainModels, embeddingModels: p.embeddingModels,
       omitReasoningEffortWithToolsModels: p.omitReasoningEffortWithToolsModels,
       upstreamHttpVersion: p.upstreamHttpVersion,
-      // As configured: unset on canonical `openai` means upstream WebSocket, so never coerce to false.
-      upstreamWebsocket: p.upstreamWebsocket,
+      transientRetryOn5xx: p.transientRetryOn5xx,
+      upstreamWebsocket: p.upstreamWebsocket, // Unset keeps upstream WebSocket enabled for canonical OpenAI.
+      upstreamWebsocketCooldown: p.upstreamWebsocketCooldown,
       authMode: p.authMode,
       apiKeyTransport: p.apiKeyTransport,
       disabled: p.disabled === true,
       codexAccountMode: providerCodexAccountMode(name, p),
+      ...(supportsNativeResponsesCompactEndpoint(name, p) && supportsNativeResponsesCompactionTrigger(p)
+        ? { nativeOnlyCompaction: true }
+        : {}),
+      ...codexDaybreakProviderSummary(name, p),
       ...(name === "xai" ? { xaiResponsesOptInState: xaiResponsesOptInState(p) } : {}),
       // Only opt-in Fast lanes (Anthropic fast mode bills usage credits) get a dashboard switch.
-      ...(getProviderRegistryEntry(name)?.fastOptIn === true ? { fastOptIn: { enabled: p.fastEnabled === true } } : {}),
+      ...(providerFastOptInEntry(name, p) ? { fastOptIn: { enabled: p.fastEnabled === true } } : {}),
       discovery: p.liveModels === false ? undefined : getProviderDiscoveryStatus(name), ...providerTlsProfileDiagnostic(name, p),
       ...(name === "openai" && isCanonicalOpenAiForwardProvider(p)
         ? { entitlement: getCodexModelEntitlementStatus(config) }
@@ -1027,6 +495,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (sourceChanged || currentDiskConfig === null) {
       return jsonResponse({ error: "provider reload source changed" }, 409);
     }
+    clearPassiveKeyLimits(name);
     reconcileLiveStateStores();
     // The complete disk snapshot owns display overlays, including providers that this
     // live routing instance deliberately does not adopt.
@@ -1134,6 +603,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
 
     cleanupRemovedGcpCredentials(removedCredentials);
     adoptProviderEditorCandidate(config, outcome.value.config);
+    clearPassiveKeyLimits();
     reconcileLiveStateStores();
     refreshConfigDerivedRegistries(outcome.value.config);
     clearGatherRoutedModelsInflight();
@@ -1153,7 +623,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
   // Provider POST merges directly; existing secrets never round-trip through masked DTOs.
   if (url.pathname === "/api/providers" && req.method === "POST") {
     let body: { name?: unknown; provider?: unknown; setDefault?: boolean };
-    try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
+    try { body = await readManagementJsonObject(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!isPlainRecord(body.provider)) return jsonResponse({ error: "provider must be a plain object" }, 400);
     const credentialResponse = providerGcpCredentialInputResponse(body.provider);
@@ -1178,6 +648,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const rawProvider = body.provider as Record<string, unknown>;
     if (rawProvider.upstreamWebsocket !== undefined && typeof rawProvider.upstreamWebsocket !== "boolean") {
       return jsonResponse({ error: "upstreamWebsocket must be a boolean" }, 400);
+    }
+    if (rawProvider.upstreamWebsocketCooldown !== undefined && typeof rawProvider.upstreamWebsocketCooldown !== "boolean") {
+      return jsonResponse({ error: "upstreamWebsocketCooldown must be a boolean" }, 400);
     }
     const catalogCapabilityError = providerCatalogCapabilityConfigError(name, transportCandidate);
     if (catalogCapabilityError) return jsonResponse({ error: catalogCapabilityError }, 400);
@@ -1246,6 +719,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // erase hand-edited per-model prices from Logs/Usage estimates.
     const existingCosts = config.providers[name]?.modelCosts;
     if (existingCosts && !prov.modelCosts) prov.modelCosts = existingCosts;
+    const existingPriceRefs = config.providers[name]?.modelPriceReferences;
+    if (existingPriceRefs && !prov.modelPriceReferences) prov.modelPriceReferences = existingPriceRefs;
+    if (prov.priceMultiplier === undefined && config.providers[name]?.priceMultiplier !== undefined) prov.priceMultiplier = config.providers[name]!.priceMultiplier;
     // The add/edit form also omits auto-review selectors. Preserve hand-configured
     // provider-wide and per-model targets across an unrelated overwrite; clearing is
     // explicit through PATCH with null.
@@ -1275,6 +751,10 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // An overwrite must not spend a second subscription account's quota as a side effect.
     const existingFailover = config.providers[name]?.oauthAccountFailover;
     if (existingFailover && !prov.oauthAccountFailover) prov.oauthAccountFailover = existingFailover;
+
+    if (!Object.hasOwn(body.provider, "cacheAffinity") && config.providers[name]?.cacheAffinity !== undefined) {
+      prov.cacheAffinity = config.providers[name]!.cacheAffinity;
+    }
     // ...and to hand-edited context windows. `ProviderPayload` (gui/src/provider-payload.ts)
     // has no member for either field, so the add/edit form structurally cannot send them:
     // absence in the request means "not carried", never "the user deleted it". Deletion goes
@@ -1334,6 +814,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       : mergeModelCapabilities(config.providers[name]?.modelCapabilities, undefined);
     if (capabilities === undefined) delete prov.modelCapabilities;
     else prov.modelCapabilities = capabilities;
+    carryModelCapabilityProbes(prov, rawProvider, config.providers[name], providerOverwriteKeepsDestination(prov, config.providers[name], overwriteSample));
     // The add/edit form omits wire choices. Read after DNS so a concurrent switch
     // remains authoritative, including the marker that protects it on the next boot.
     if (name === "xai") {
@@ -1357,9 +838,6 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const latest = config.providers[name];
     const latestPinError = applyProviderPinFields(prov, body.provider, latest);
     if (latestPinError) return jsonResponse({ error: latestPinError }, 400);
-    const pinsOwned = Object.hasOwn(body.provider, "pinnedReasoningEffort")
-      || Object.hasOwn(body.provider, "modelPinnedReasoningEfforts")
-      || latest?.pinnedReasoningEffort !== undefined || latest?.modelPinnedReasoningEfforts !== undefined;
     // Stage new-registration discovery state in a draft until validation passes.
     const registrationDraft = !latest ? {
       ...config,
@@ -1367,8 +845,6 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     } : undefined;
     initializeProviderModelSelection(name, prov, latest, registrationDraft ?? config);
     const candidate = stripRegistryOnlyStaticHeaders(name, prov);
-    const previous = Object.getOwnPropertyDescriptor(config.providers, name);
-    const rollback = pinsOwned ? captureConfigTopLevelRollback(config, ["defaultProvider", "modelDiscovery", "disabledModels"]) : undefined;
     let validationError: string | undefined, removedCredentials: string[] = [];
     withConfigMutationLockSync(() => {
       validationError = anthropicInstancePublicationError(name, candidate, config.providers[name]);
@@ -1377,21 +853,15 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       if (submittedModelContextTiers && liveTiers) candidate.modelContextTiers = Object.assign(Object.create(null), liveTiers, candidate.modelContextTiers ?? {});
       else if (!submittedModelContextTiers && liveTiers) candidate.modelContextTiers = { ...liveTiers };
       else if (!submittedModelContextTiers) delete candidate.modelContextTiers;
-      // Read omitted policy at publication time, after any concurrent operator edit.
-      if (!Object.hasOwn(rawProvider, "accountAutoPause")) {
-        const livePolicy = config.providers[name]?.accountAutoPause;
-        if (livePolicy === undefined) delete candidate.accountAutoPause;
-        else candidate.accountAutoPause = structuredClone(livePolicy);
-      }
-      // Full forms omit the opt-in; preserve the latest value, including a concurrent clear.
-      if (!Object.hasOwn(rawProvider, "inferContextWindow")) {
-        const liveInference = config.providers[name]?.inferContextWindow;
-        if (liveInference === undefined) delete candidate.inferContextWindow;
-        else candidate.inferContextWindow = liveInference;
-      }
+      preserveOmittedLiveProviderFields(candidate, rawProvider, config.providers[name]);
+      const preset = getProviderRegistryEntry(name);
+      validationError = carryUserReasoningLadders(candidate, rawProvider,
+        providerOverwriteKeepsDestination(prov, config.providers[name], overwriteSample) ? config.providers[name] : undefined,
+        preset && providerConfigSeed(preset).modelReasoningEfforts);
+      if (validationError) return;
       const draft = { ...(registrationDraft ?? config), providers: { ...config.providers, [name]: candidate }, ...(body.setDefault === true ? { defaultProvider: name } : {}) };
       const validation = validateConfigCandidate(draft); if (!validation.ok) { validationError = validation.error; return; }
-      try {
+      commitProviderPatch(config, () => {
         if (registrationDraft) {
           for (const key of ["modelDiscovery", "disabledModels"] as const) {
             if (Object.hasOwn(registrationDraft, key)) Object.defineProperty(config, key, {
@@ -1402,17 +872,10 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         removedCredentials = snapshotProviderGcpCredentialMarkers(name, config.providers[name]);
         config.providers[name] = candidate;
         if (body.setDefault === true) config.defaultProvider = name;
-        (deps.saveConfigPreservingClaudeCode ?? save)(config);
-      } catch (error) {
-        if (rollback) {
-          if (previous) Object.defineProperty(config.providers, name, previous);
-          else delete config.providers[name];
-          rollback();
-        }
-        throw error;
-      }
+      }, deps.saveConfigPreservingClaudeCode ?? save);
     });
     if (validationError !== undefined) return jsonResponse({ error: validationError }, 400);
+    clearPassiveKeyLimits(name);
     cleanupRemovedGcpCredentials(removedCredentials);
     reconcileLiveStateStores();
     if (prov.apiKey && prov.apiKeyPool) {
@@ -1604,9 +1067,18 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         const validation = validateConfigCandidate({ ...config, providers: { ...config.providers, [name]: candidate } });
         if (!validation.ok) { replayError = validation.error; return; }
       }
-      commitProviderPatch(config, () => {
-        config.providers[name] = candidate;
-      }, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+      const previousOwnership = passiveProviderOwnership(config.providers[name]);
+      try {
+        commitProviderPatch(config, () => {
+          config.providers[name] = candidate;
+        }, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+      } finally {
+        // Persistence may rebase the row or publish before throwing. Compare the resulting
+        // live owner under the lock, after rollback when the save did not publish.
+        if (!isDeepStrictEqual(previousOwnership, passiveProviderOwnership(config.providers[name]))) {
+          clearPassiveKeyLimits(name);
+        }
+      }
     });
     if (replayError !== undefined) return jsonResponse({ error: replayError }, 409);
     reconcileLiveStateStores();
@@ -1628,7 +1100,11 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     });
   }
 
+  if (url.pathname === "/api/providers/openrouter-endpoints" && req.method === "GET") {
+    return (await import("./openrouter-endpoints-route")).handleOpenRouterEndpointsRoute(ctx);
+  }
   if (url.pathname === "/api/providers/test-completion" && req.method === "POST") return (await import("./provider-completion-test")).handleProviderCompletionTestRoute(ctx);
+  if (url.pathname === "/api/providers/probe-capabilities" && req.method === "POST") return (await import("./provider-capability-probe")).handleProviderCapabilityProbeRoute(ctx);
 
   // Lightweight connectivity probe: perform the provider's live /models fetch DIRECTLY and
   // report only real upstream evidence. The catalog aggregate (fetchAllModels) deliberately
@@ -1659,21 +1135,37 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       }
       return jsonResponse(await probeJevDecisionProvider(config, name, { signal: req.signal }));
     }
-    if (prov.liveModels === false) {
-      // A static catalog has no live discovery endpoint to test. This is neither
-      // positive connectivity evidence nor an outage, and it must stay before
-      // credential resolution/network access for providers such as Antigravity.
-      return jsonResponse({ applicable: false, reason: "static_catalog", latencyMs: 0 });
+    if (prov.liveModels === false || prov.adapter === "vibe-acp") {
+      // No live discovery endpoint. Only Vertex ADC still has a credential to verify; every other
+      // static catalog must stay before credential resolution/network access (e.g. Antigravity).
+      const { staticCatalogConnectionTest } = await import("./static-catalog-probe");
+      return jsonResponse(await staticCatalogConnectionTest(name, prov, req.signal));
     }
+    if (name === "kiro" && prov.adapter === "kiro" && prov.liveModels === true) {
+      const started = Date.now();
+      const { refreshKiroRoster } = await import("../../providers/kiro-model-catalog");
+      const models = await refreshKiroRoster(prov, true);
+      return jsonResponse({ ok: models > 0, models, latencyMs: Date.now() - started,
+        ...(models ? {} : { error: "Kiro model discovery unavailable" }) });
+    }
+    if (prov.adapter === "agy-acp") return jsonResponse(await (await import("../../adapters/agy-acp/live-models")).testAgyProvider(prov));
+    if (prov.adapter === "cursor-acp") return jsonResponse(await (await import("../../adapters/cursor-acp/probe")).testCursorAcpProvider(prov));
     const { buildModelsRequest, getModelsOAuthAccessSnapshot, resolveModelsAuthToken } = await import("../../oauth");
     const antigravity = effectiveGoogleMode(name, prov) === "cloud-code-assist";
     const snapshot = prov.authMode === "oauth" && mayResolveModelsOAuth(name, config.providers[name])
       ? await getModelsOAuthAccessSnapshot(name, prov).catch(() => undefined)
       : undefined;
-    const apiKey = prov.authMode === "oauth" ? snapshot?.accessToken : await resolveModelsAuthToken(name, prov);
-    if (prov.authMode === "oauth" && !apiKey) {
+    const vertexDeadline = effectiveGoogleMode(name, prov) === "vertex" ? vertexDiscoveryDeadline(req.signal) : undefined;
+    let vertexAuth: VertexDiscoveryAuth | undefined;
+    const apiKey = prov.authMode === "oauth"
+      ? snapshot?.accessToken
+      : vertexDeadline
+        ? (vertexAuth = await resolveVertexDiscoveryAuth(prov, vertexDeadline))?.token
+        : await resolveModelsAuthToken(name, prov);
+    if ((prov.authMode === "oauth" || effectiveGoogleMode(name, prov) === "vertex") && !apiKey) {
       return jsonResponse({ ok: false, latencyMs: 0, error: "static catalog only — upstream not verified (not logged in)" });
     }
+    if (prov.adapter === "m365-copilot") return (await import("./m365-copilot-provider-probe")).probeM365CopilotProvider(name, prov, snapshot, req.signal);
     if (prov.adapter === "zed") return (await import("./zed-provider-probe")).probeZedProvider(prov, apiKey, snapshot?.providerUserId);
     if (prov.adapter === "cursor") {
       const started = Date.now();
@@ -1727,29 +1219,29 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (antigravity && !project) {
       return jsonResponse({ ok: false, latencyMs: 0, error: "Antigravity project unavailable — re-run `ocx login google-antigravity`" });
     }
-    const { method, url: modelsUrl, headers } = buildModelsRequest(prov, apiKey, name, {
-      oauthApiBaseUrl: snapshot?.apiBaseUrl, workbuddy: snapshot?.workbuddy,
-    });
+    const { method, url: modelsUrl, headers } = buildVertexProviderModelsRequest(name, prov, apiKey)
+      ?? buildModelsRequest(prov, apiKey, name, { oauthApiBaseUrl: snapshot?.apiBaseUrl, workbuddy: snapshot?.workbuddy });
     const discovery = resolveProviderModelDiscovery(name, prov);
     const started = Date.now();
     try {
       // Same canonical-URL TUN transparency as catalog discovery: the registry's
       // own fixed discovery URL survives purely-benchmark (Clash/Surge/Mihomo
       // fake-IP) DNS without proxy env.
-      const outboundDependencies = { isCanonicalUrl: isRegistryModelDiscoveryUrl,
-        beforeSend: () => prov.authMode !== "oauth" || (mayResolveModelsOAuth(name, config.providers[name])
+      const outboundDependencies = (requestUrl: string) => ({ isCanonicalUrl: isRegistryModelDiscoveryUrl,
+        beforeSend: () => (!vertexAuth || vertexDiscoveryAuthIsCurrent(prov, vertexAuth, headers, requestUrl))
+          && (prov.authMode !== "oauth" || (mayResolveModelsOAuth(name, config.providers[name])
           && modelsOAuthTargetMatches(name, config.providers[name], authorizedTarget)
-          && (name !== "anthropic2" || new URL(modelsUrl).href === authorizedTarget)) };
+          && (name !== "anthropic2" || new URL(requestUrl).href === authorizedTarget))) });
       const res = method === "POST"
         ? await providerOutboundPost(name, prov, modelsUrl, {
           headers,
           body: JSON.stringify({ project }),
           signal: AbortSignal.timeout(8000),
-        }, outboundDependencies)
+        }, outboundDependencies(modelsUrl))
         : await providerOutboundGet(name, prov, modelsUrl, {
           headers,
-          signal: AbortSignal.timeout(8000),
-        }, outboundDependencies);
+          signal: vertexDeadline ?? AbortSignal.timeout(8000),
+        }, outboundDependencies(modelsUrl));
       const latencyMs = Date.now() - started;
       const redirectError = await providerRedirectError(res, modelsUrl);
       if (redirectError) {
@@ -1760,6 +1252,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         });
       }
       if (!res.ok) {
+        if (isXaiGrokOAuth(name, prov) && await readXaiLegacyPrivacyError(res)) {
+          return jsonResponse({ ok: false, latencyMs, error: XAI_LEGACY_PRIVACY_MESSAGE });
+        }
         try {
           void res.body?.cancel().catch(() => undefined);
         } catch {
@@ -1767,7 +1262,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         }
         return jsonResponse({ ok: false, latencyMs, error: `upstream model discovery returned ${res.status}` });
       }
-      const bounded = await readBoundedDiscoveryJson(res, discovery.maxResponseBytes);
+      const vertexFirstPage = vertexDeadline ? countDiscoveryResponseBytes(res) : undefined;
+      const bounded = await readBoundedDiscoveryJson(vertexFirstPage?.response ?? res, discovery.maxResponseBytes);
       if (!bounded.ok) {
         return jsonResponse({
           ok: false,
@@ -1781,23 +1277,27 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       if (antigravity && !ccaModels) {
         return jsonResponse({ ok: false, latencyMs, error: "upstream CCA model discovery returned an unexpected shape" });
       }
+      const listing = !ccaModels && vertexDeadline
+        ? await collectVertexPublisherModelPages(modelsUrl, bounded.value,
+          { ...discovery, firstPageBytes: vertexFirstPage?.bytes(), signal: vertexDeadline },
+          (pageUrl, signal) => providerOutboundGet(name, prov, pageUrl, { headers, signal }, outboundDependencies(pageUrl)))
+        : { ok: true as const, value: bounded.value };
+      if (!listing.ok) return jsonResponse({ ok: false, latencyMs, error: `upstream Vertex model listing is incomplete: ${listing.diagnostic}` });
       // OpenAI-style lists (and Together top-level arrays) use the same validation/dedupe/filter
       // as catalog discovery. Google AI Studio parses the native `models[]` envelope and filters to
       // `generateContent`, while other providers fall back to generic envelope rows if they return `models[]`.
-      const record = bounded.value !== null && typeof bounded.value === "object" && !Array.isArray(bounded.value)
-        ? bounded.value as Record<string, unknown>
+      const record = listing.value !== null && typeof listing.value === "object" && !Array.isArray(listing.value)
+        ? listing.value as Record<string, unknown>
         : undefined;
-      const isAiStudio = effectiveGoogleMode(name, prov) === "ai-studio";
-      const googleAiStudio = !ccaModels && isAiStudio
-        ? extractGoogleAiStudioModelItems(bounded.value, discovery.maxModels)
+      const googleNative = !ccaModels
+        ? extractGoogleNativeModelItems(name, prov, listing.value, discovery.maxModels)
         : undefined;
       const extracted = ccaModels
         ? undefined
-        : googleAiStudio?.ok
-        ? googleAiStudio
-        : Array.isArray(bounded.value) || Array.isArray(record?.data)
-        ? extractProviderModelItems(bounded.value, discovery)
-        : extractModelEnvelopeRows(bounded.value, discovery.maxModels, ["models"]);
+        : googleNative
+        ?? (Array.isArray(listing.value) || Array.isArray(record?.data)
+          ? extractProviderModelItems(listing.value, discovery)
+          : extractModelEnvelopeRows(listing.value, discovery.maxModels, ["models"]));
       if (extracted && !extracted.ok) {
         return jsonResponse({
           ok: false,
@@ -1859,7 +1359,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // Deleting still succeeds; the response names the shadow-call target left without a provider.
     const shadowDependency = shadowInterceptProviderDependency(config, name);
     const droppedCustomModels = removeProviderWithGcpCredentials(config, name, fallbackDefault, save);
-    await replaceProviderAccountSet(name, null);
+    await releaseRemovedProviderCredentials(config, name);
     reconcileLiveStateStores();
     const { clearModelCache: clearCache } = await import("../../codex/model-cache");
     clearCache(name);
@@ -1984,8 +1484,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     return jsonResponse({ error: "provider string and enabled boolean are required" }, 400);
   }
 
-  // Complete GUI picker presets, derived from the canonical provider registry. The GUI is a
-  // standalone Vite package, so it consumes this runtime view instead of importing repo-root src.
+  // The standalone Vite GUI consumes these canonical registry presets through the API.
   if (url.pathname === "/api/provider-presets" && req.method === "GET") {
     return jsonResponse({ providers: deriveProviderPresets() });
   }

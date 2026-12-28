@@ -7,6 +7,14 @@ const now = Date.UTC(2026, 8, 23, 3);
 const name = (provider: string) => provider;
 
 describe("quota summary", () => {
+  test("unknown Mistral budgets are listed without a fabricated percentage", () => {
+    const reports = freshQuotaReportsFromResponse([{ provider: "mistral", updatedAt: now, quota: {
+      updatedAt: now, unknownBudgetWindows: [{ label: "API budget (EDU)" }, { label: "Vibe budget (EDU)" }],
+    } }], now);
+    const row = buildQuotaSummary(reports, name)[0];
+    expect(row?.headline.percent).toBeUndefined();
+    expect(row?.windows.map(window => window.label)).toEqual(["API budget (EDU)", "Vibe budget (EDU)"]);
+  });
   test("severity thresholds are 70% warn and 90% critical", () => {
     expect(quotaSeverity(undefined)).toBe("normal");
     expect(quotaSeverity(69.9)).toBe("normal");
@@ -102,6 +110,23 @@ describe("quota summary", () => {
       { provider: "below", updatedAt: now, quota: { updatedAt: now, workbuddyCredits: balance(0.93500000001) } },
     ], now);
     expect(buildQuotaSummary(reports, name).map(row => formatQuotaPercent(row.headline.percent))).toEqual(["7%", "6%"]);
+  });
+
+  test("exact WorkBuddy decimals separate a below-half share from an exact tie after transport", () => {
+    const balance = (...remaining: string[]) => JSON.parse(JSON.stringify(parseWorkBuddyCredits({ Packages: remaining.map(value => ({
+      CycleTotalCapacity: "0.5", CycleUsedCapacity: "0", CycleRemainCapacity: value,
+    })) })));
+    const reports = freshQuotaReportsFromResponse([
+      { provider: "below", updatedAt: now, quota: { updatedAt: now, workbuddyCredits: balance("0.4975", "0.49750000000000005") } },
+      { provider: "tie", updatedAt: now, quota: { updatedAt: now, workbuddyCredits: balance("0.4975", "0.4975") } },
+      { provider: "above", updatedAt: now, quota: { updatedAt: now, workbuddyCredits: balance("0.4975", "0.49749999999999995") } },
+      { provider: "full", updatedAt: now, quota: { updatedAt: now, workbuddyCredits: balance("0.5", "0.5") } },
+      { provider: "over-total", updatedAt: now, quota: { updatedAt: now, weeklyPercent: 25, workbuddyCredits: balance("0.5", "0.50000000000000001") } },
+    ], now);
+    const rows = buildQuotaSummary(reports, name);
+    expect(rows.map(row => [row.provider, formatQuotaPercent(row.headline.percent)]))
+      .toEqual([["below", "0%"], ["tie", "1%"], ["above", "1%"], ["full", "0%"], ["over-total", "25%"]]);
+    expect(rows[4]!.windows.map(window => window.labelKey)).toEqual(["quota.weeklyLimit"]);
   });
 
   test("WorkBuddy rounds an exact half percent up and a smaller share down", () => {
@@ -205,5 +230,25 @@ describe("quota summary", () => {
     expect(rows[0]!.windows.filter(window => window.labelKey === "quotaSummary.credits")).toHaveLength(1);
     expect(rows[1]!.windows.some(window => window.labelKey === "quotaSummary.credits")).toBe(false);
     expect(rows[2]!.windows.some(window => window.labelKey === "quotaSummary.credits")).toBe(false);
+  });
+
+  test("active full standard windows (5h, weekly, 30-day monthly) take headline precedence while expired resets and vendor custom windows do not", () => {
+    const future = now + 3_600_000;
+    const past = now - 60_000;
+    const reports = freshQuotaReportsFromResponse([
+      { provider: "short-full", updatedAt: now, quota: { fiveHourPercent: 100, fiveHourResetAt: future, weeklyPercent: 30, weeklyResetAt: future, updatedAt: now } },
+      { provider: "monthly-full", updatedAt: now, quota: { fiveHourPercent: 20, monthlyPercent: 100, monthlyResetAt: future, weeklyPercent: 40, updatedAt: now } },
+      { provider: "short-expired", updatedAt: now, quota: { fiveHourPercent: 100, fiveHourResetAt: past, weeklyPercent: 30, weeklyResetAt: future, updatedAt: now } },
+      { provider: "weekly-expired", updatedAt: now, quota: { fiveHourPercent: 25, fiveHourResetAt: future, weeklyPercent: 100, weeklyResetAt: past, updatedAt: now } },
+      { provider: "vendor-custom", updatedAt: now, quota: { fiveHourPercent: 10, weeklyPercent: 30, customWindows: [{ label: "Opus", percent: 100, resetAt: future }], updatedAt: now } },
+    ], now);
+    const rows = buildQuotaSummary(reports, name, now);
+    expect(rows.map(row => [row.provider, row.headline.labelKey, row.headline.percent, row.severity])).toEqual([
+      ["short-full", "quota.fiveHourLimit", 100, "critical"],
+      ["monthly-full", "quota.monthlyLimit", 100, "critical"],
+      ["short-expired", "quota.weeklyLimit", 30, "normal"],
+      ["weekly-expired", "quota.fiveHourLimit", 25, "normal"],
+      ["vendor-custom", "quota.weeklyLimit", 30, "normal"],
+    ]);
   });
 });

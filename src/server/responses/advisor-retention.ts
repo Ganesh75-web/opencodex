@@ -16,6 +16,7 @@ export class AdvisorRetention {
   private historyBytes = 0;
   private copyBytes = 0;
   private usageBytes = 0;
+  private dispatchedLegs = 0;
   private events = 0;
   private calls = 0;
 
@@ -28,19 +29,28 @@ export class AdvisorRetention {
     this.shared?.chargeRetained(bytes, { kind });
   }
 
-  /** Usage can alias a terminal payload. Keep its own owner after the raw leg ends. */
-  usage(first: OcxUsage | undefined, second: OcxUsage | undefined): OcxUsage | undefined {
-    if (!second) return first;
+  /**
+   * Usage can alias a terminal payload. Keep its own owner after the raw leg ends.
+   * `sent: false` marks a leg refused before any physical send, which owes no charge reading.
+   */
+  usage(first: OcxUsage | undefined, second: OcxUsage | undefined, sent = true): OcxUsage | undefined {
+    const hasEarlierLeg = sent && this.dispatchedLegs > 0;
+    if (sent) this.dispatchedLegs++;
+    const snapshot = second ?? first;
+    if (!snapshot) return undefined;
+    const missingReading = hasEarlierLeg && (!first || !second)
+      && (snapshot.providerCost !== undefined || (snapshot.providerCredits !== undefined && snapshot.providerCredits !== -1));
+    if (!second && !missingReading) return first;
     // Two-input merge materializes a new object. Reserve before merging, including
     // a conservative bound for concatenation if a provider supplied malformed scalars.
-    const bytes = first
+    const bytes = first && second
       ? (jsonUtf8Bytes(first) + jsonUtf8Bytes(second)) * 2 + 256
-      : jsonUtf8Bytes(second) + 1;
+      : jsonUtf8Bytes(snapshot) + (missingReading ? 3 : 1);
     this.charge(bytes, "request_copies");
     this.copyBytes += bytes;
     let retained = 0;
     try {
-      const merged = mergeUsage(first, second);
+      const merged = mergeUsage(first, second, hasEarlierLeg);
       const measured = jsonUtf8Bytes(merged, bytes) + 1;
       if (measured > bytes) throw new TranslatorBudgetExceededError("request_copies", TRANSLATOR_MAX_TURN_BYTES);
       retained = measured;

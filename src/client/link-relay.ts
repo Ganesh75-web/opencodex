@@ -8,9 +8,28 @@ import {
   validateHubRelayRequestHeaders,
 } from "./hub-relay";
 import type { LinkDiagnosticRecord, LinkDiagnosticSink } from "../link/diagnostics";
-import { linkRouteAllowed } from "../link/routes";
+import { linkRouteAllowed, UPSTREAM_ACCOUNT_PATH } from "../link/routes";
+import { LINK_RELAY_AUTH_FAILED_CODE } from "../link/relay-auth";
 import { isLinkPort } from "../link/ports";
 import { resolveInboundBodyLimitBytes } from "../server/request-decompress";
+import type { LinkTrafficBook } from "../link/traffic";
+import { LINK_REQUEST_ZSTD_FEATURE } from "../link/request-compression";
+import { linkHomeAcceptsRequestZstd } from "./link-home-features";
+import {
+  chooseLinkBody, compressLinkBody, linkRequestCompressible, linkRequestPrepareBudget, readDeclaredBody, type LinkBodyCompressor,
+  type PreparedLinkBody,
+} from "./link-request-compression";
+import type { InboundBodyBudget } from "../server/inbound-body-budget";
+import { linkChildRelayWaitObserver } from "./link-websocket-limits";
+import {
+  REPLAY_REFUSAL_MESSAGE,
+  replayRefusalClientHeaders,
+  replayRefusedStatus,
+  retainReplayRefusal,
+  type ReplayRefusalCode,
+  UPSTREAM_RESPONSE_REFUSED_CODE,
+  UPSTREAM_RESET_REPLAY_REFUSED_CODE,
+} from "../lib/upstream-retry";
 
 export interface LinkRelayTarget {
   tunnelPort: number;
@@ -52,6 +71,13 @@ export interface LinkTunnelGate {
    * when the tunnel stops being re-established (failed or stopped), or when too many requests wait.
    */
   waitForConnected(timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
+  /**
+   * Optional: `listener` runs once, synchronously, when the gate's owner starts stopping, before the
+   * tunnel goes away: the supervisor's stop(), or the link ending (its sidecar gone, naming another link,
+   * or the connected link id unreadable for several checks in a row) before the runtime recycles. The link
+   * WebSocket drains its sockets here.
+   */
+  onStopping?(listener: () => void): void;
 }
 
 /**
@@ -87,6 +113,14 @@ export interface LinkRelayDeps {
    * authenticated management relay passes the read-only management table (#6957).
    */
   routeAllowed?: (url: URL, req: Request) => boolean;
+  /** Where the link transport counts the bodies it carries; this process's Child book by default. */
+  traffic?: LinkTrafficBook;
+  /**
+   * Per-body zstd toward the Home (#3023). On by default; it applies only when the Home named
+   * `link-request-zstd/1` on its last verified answer and again on the connection carrying the body.
+   * Test seams: the compressor and the Home's last answer.
+   */
+  requestCompression?: { enabled?: boolean; compress?: LinkBodyCompressor; homeAccepts?: (linkId: string) => boolean; budget?: InboundBodyBudget };
 }
 
 export const LINK_RELAY_RETRY_AFTER_SECONDS = 1;
@@ -139,13 +173,34 @@ function homeUnreachable(error: string): Response {
  * `home_unreachable`, which GOAT's device-local fallback keys on. The status and Retry-After it
  * carried before OCX-11 are kept: a lost bound socket can succeed on a fresh connection.
  */
-export const LINK_RELAY_AUTH_FAILED_CODE = "link_relay_auth_failed";
+export { LINK_RELAY_AUTH_FAILED_CODE };
 
 function relayAuthenticationFailed(error: string): Response {
   return Response.json({ error, code: LINK_RELAY_AUTH_FAILED_CODE }, {
     status: 503,
     headers: { "Retry-After": String(LINK_RELAY_RETRY_AFTER_SECONDS) },
   });
+}
+
+/**
+ * The fetch seam may already have carried the turn to Home when it failed ambiguously. A
+ * `home_unreachable` verdict there is a false "nothing was sent": GOAT's device-local
+ * fallback and a combo hop both key on that code, and either would dispatch the same turn
+ * to a second target while the first may still be running. The answer restates the
+ * replay refusal contract instead — the client status and corresponding retry directive,
+ * a non-replayable code that
+ * survives JSON re-wrapping, and the in-process markers for relay-internal re-wraps.
+ */
+function linkReplayRefusal(code: ReplayRefusalCode): Response {
+  const response = new Response(JSON.stringify({ error: {
+    type: "upstream_error",
+    code,
+    message: REPLAY_REFUSAL_MESSAGE,
+  } }), {
+    status: replayRefusedStatus(code),
+    headers: { "content-type": "application/json", ...replayRefusalClientHeaders(code) },
+  });
+  return retainReplayRefusal(response);
 }
 
 /** Preserve path/query on a fixed IPv4 loopback origin; throw when the tunnel port is invalid. */
@@ -180,6 +235,24 @@ export function forwardLinkRequestHeaders(source: Headers, admissionKey: string,
   return linkRequestHeaders(source, admissionKey, pathname, validation.connectionNamed);
 }
 
+/** The handshake headers of Codex's own upgrade, which the Home leg replaces with its own (link-ws-transport.ts). */
+const UPGRADE_HANDSHAKE_HEADERS = ["connection", "upgrade", "origin", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"];
+
+/**
+ * The headers a link WebSocket's upgrade sends to the Home: Codex's headers without its handshake, then
+ * the same filter an HTTP request gets (hop-by-hop, Connection-nominated and caller credentials dropped)
+ * and the link key as a Bearer. Null when the rest would be refused as malformed or too large.
+ */
+export function forwardLinkUpgradeHeaders(source: Headers, admissionKey: string): Headers | null {
+  const connectionNamed = new Set((source.get("connection") ?? "").split(",").map(token => token.trim().toLowerCase()).filter(Boolean));
+  const rest = new Headers(source);
+  for (const name of UPGRADE_HANDSHAKE_HEADERS) rest.delete(name);
+  const validation = validateHubRelayRequestHeaders(linkFramingHeaders(rest));
+  if (!validation.ok) return null;
+  const headers = linkRequestHeaders(rest, admissionKey, "/v1/responses", new Set([...validation.connectionNamed, ...connectionNamed]));
+  return headersWithinLimit(headers) ? headers : null;
+}
+
 function linkRequestHeaders(
   source: Headers,
   admissionKey: string,
@@ -188,7 +261,7 @@ function linkRequestHeaders(
 ): Headers {
   const omitted = new Set<string>([...REQUEST_OMITTED_HEADERS, ...CALLER_CREDENTIAL_HEADERS, ...connectionNamed]);
   const headers = filterRelayHeaders(source, undefined, omitted);
-  if (pathname === "/v1/usage") headers.set("x-opencodex-api-key", admissionKey);
+  if (pathname === "/v1/usage" || pathname === UPSTREAM_ACCOUNT_PATH) headers.set("x-opencodex-api-key", admissionKey);
   else headers.set("authorization", `Bearer ${admissionKey}`);
   return headers;
 }
@@ -343,6 +416,61 @@ function idleBoundedStream(
 }
 
 /**
+ * Test-only (link-websocket-limits.ts): the relayed body passed through unchanged, with the observer told from each
+ * chunk handed over until the reader asks again, and when the body ends, errors or is cancelled. A high-water mark of 0
+ * means it reads only when the reader does, so the wait it reports is the reader's. `ended` runs from the relay's own
+ * cleanup, so a relay that ends underneath a reader holding a chunk (a caller abort, the SSE idle limit) stops being
+ * reported as waiting at once and is never reported again. The signal follows the relay's own lifetime: a Home
+ * failure the relay has not read yet (its read-ahead chunk is queued and nothing reads the Home) keeps it reported as
+ * waiting, as the Home's signal does, because the relay still holds that chunk and its request until its next read, a
+ * reader cancel, a caller abort or (SSE) the idle limit ends it. Used only while a test sets an observer.
+ */
+function waitObservation(observer: (waiting: boolean) => void) {
+  let waiting = false;
+  let ended = false;
+  const tell = (value: boolean): void => {
+    if (waiting === value || (value && ended)) return;
+    waiting = value;
+    try { observer(value); } catch { /* a test observer never breaks the relay */ }
+  };
+  const end = (): void => { ended = true; tell(false); };
+  const stream = (body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> => {
+    const reader = body.getReader();
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        tell(false);
+        try {
+          const next = await reader.read();
+          if (next.done) { controller.close(); return; }
+          controller.enqueue(next.value);
+          tell(true);
+        } catch (error) {
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        tell(false);
+        try { await reader.cancel(reason); } catch { /* best effort */ }
+      },
+    }, { highWaterMark: 0 });
+  };
+  return { ended: end, stream };
+}
+
+/**
+ * The fetch seam has no relay-auth answer, so a prepared body is chosen from the Home's last
+ * recorded features, as the transport would choose it from this connection's.
+ */
+function seamInit(init: RequestInit, select: ((features: readonly string[] | null) => { body: Uint8Array<ArrayBuffer>; headers: Record<string, string> }) | undefined,
+  linkId: string | undefined): RequestInit {
+  if (!select) return init;
+  const chosen = select(linkId && linkHomeAcceptsRequestZstd(linkId) ? [LINK_REQUEST_ZSTD_FEATURE] : null);
+  const headers = new Headers(init.headers);
+  for (const [name, value] of Object.entries(chosen.headers)) headers.set(name, value);
+  return { ...init, headers, body: chosen.body };
+}
+
+/**
  * Admit an allowlisted route and stream it through the authenticated tunnel with bounded bodies.
  * Owner/auth preflight deadlines share one recovery attempt before data dispatch; an ambiguous
  * post-dispatch failure never earns that recovery. Diagnostic failures cannot change admission.
@@ -393,20 +521,54 @@ export async function relayLinkDataRequest(
   };
   const onClientAbort = () => relayAbort.abort(req.signal.reason);
   req.signal.addEventListener("abort", onClientAbort, { once: true });
+  let releasePrepared = () => {};
   const cleanup = () => {
+    releasePrepared();
     stopHeaderDeadline();
     req.signal.removeEventListener("abort", onClientAbort);
   };
   if (req.signal.aborted) onClientAbort();
 
+  // Per-body zstd (#3023): a compressible body for a Home that named the capability is read into
+  // one buffer of its declared length (at most LINK_REQUEST_COMPRESSION_MAX_BYTES) and compressed
+  // once; every other body streams exactly as before.
+  const compression = deps.requestCompression;
+  let prepared: PreparedLinkBody | null = null;
+  // A shared allowance bounds the bodies held at once; without room now, the body streams unchanged.
+  const lease = compression?.enabled !== false && target.linkId && declaredLength !== null && Number(declaredLength) <= bodyLimit
+    && linkRequestCompressible(url, req, declaredLength) && (compression?.homeAccepts ?? linkHomeAcceptsRequestZstd)(target.linkId)
+    ? await (compression?.budget ?? linkRequestPrepareBudget).acquire(2 * Number(declaredLength), relayAbort.signal, 0).catch(() => null)
+    : null;
+  releasePrepared = () => { lease?.release(); };
+  // The allowance covers the prepared bytes for as long as anything here can still send them: until
+  // the Home answered (a refused or timed-out preflight sends them again) and the transport settled
+  // the upload. Then the references go with the charge.
+  let uploadSettled = false, answered = false;
+  const releaseWhenSent = () => {
+    if (!uploadSettled || !answered) return;
+    prepared = null;
+    releasePrepared();
+  };
+  if (lease) {
+    let raw: Uint8Array<ArrayBuffer>;
+    try {
+      raw = await readDeclaredBody(req.body!, Number(declaredLength), relayAbort.signal);
+    } catch {
+      cleanup();
+      // An aborted caller or the header deadline: the same answer a wait for the tunnel ends with.
+      return relayAbort.signal.aborted ? homeUnreachable("link tunnel unavailable") : jsonError(400, "link relay request body unreadable");
+    }
+    prepared = { raw, zstd: await compressLinkBody(raw, compression?.compress) };
+  }
   let bodyOverflow = false;
   let bodyCancelled = false;
-  const body = req.method === "GET" || req.method === "HEAD" || !req.body
+  const body = prepared || req.method === "GET" || req.method === "HEAD" || !req.body
     ? null
     : byteCappedRequestBody(req.body, bodyLimit, () => { bodyOverflow = true; }, () => { bodyCancelled = true; });
   // A streamed body keeps the caller's Content-Length, so the Home sees the same framing a
   // buffered body produced instead of a chunked upload.
   if (body && declaredLength !== null) headers.set("content-length", declaredLength);
+  if (prepared) headers.set("content-length", String(prepared.raw.byteLength));
 
   // The hold: only while the tunnel is connecting or reconnecting, and at most `holdMs` from the
   // first wait. A positive connected verdict is required again before every fetch.
@@ -423,14 +585,27 @@ export async function relayLinkDataRequest(
     reason: LinkDiagnosticRecord["outcome"] = admission.kind === "match" ? "unavailable" : admission.kind,
     message = "link tunnel unavailable",
     elapsedMs?: number,
+    dispatched = false,
   ): Promise<Response> => {
     diagnostic("relay_failure", relayAbort.signal.aborted
       ? req.signal.aborted ? "client_abort" : "header_timeout" : reason, elapsedMs);
     cleanup();
     try { await body?.cancel(); } catch { /* best effort */ }
-    const response = reason === "auth_failed" ? relayAuthenticationFailed(message) : homeUnreachable(message);
+    // dispatched marks the failures that can no longer prove nothing reached Home: a
+    // home_unreachable label would authorize a second send of a possibly-running turn,
+    // so the ambiguous failure settles as the shared non-replayable refusal instead.
+    const response = dispatched
+      ? linkReplayRefusal(reason === "transport_error" ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : UPSTREAM_RESPONSE_REFUSED_CODE)
+      : reason === "auth_failed" ? relayAuthenticationFailed(message) : homeUnreachable(message);
     response.headers.set("x-opencodex-link-request-id", requestId);
     return response;
+  };
+  // A Home answer the relay refuses to carry (over a relay limit) is already-run work: a
+  // retryable 5xx would send the same turn again, so it settles as the non-replayable refusal.
+  const relayResponseRefusal = (): Response => {
+    const refused = linkReplayRefusal(UPSTREAM_RESPONSE_REFUSED_CODE);
+    refused.headers.set("x-opencodex-link-request-id", requestId);
+    return refused;
   };
   const retryPreflight = (reason: "deadline" | "auth_timeout", elapsedMs?: number): boolean => {
     if (recoveryAttempts >= 1 || relayAbort.signal.aborted || bodyOverflow || bodyCancelled || body?.locked) return false;
@@ -455,20 +630,29 @@ export async function relayLinkDataRequest(
   };
 
   let upstream: Response | undefined;
+  // Only a method that can carry a turn may settle as an already-dispatched refusal.
+  const unsafeMethod = req.method.toUpperCase() !== "GET" && req.method.toUpperCase() !== "HEAD";
   while (!upstream) {
     if (!await readyForFetch()) return await tunnelUnavailable();
     const fetchStartedAt = performance.now();
+    let dataRequestStarted = deps.fetchImpl !== undefined;
     try {
       const init: RequestInit & { duplex?: "half" } = {
         method: req.method,
         headers,
         redirect: "manual",
         signal: relayAbort.signal,
-        ...(body ? { body, duplex: "half" } : {}),
+        ...(body ? { body, duplex: "half" } : prepared ? { body: prepared.raw } : {}),
       };
-      upstream = await (deps.fetchImpl ? deps.fetchImpl(destination, init) : fetchBoundLinkRelay(target, destination, init));
+      const selectBody = prepared ? (features: readonly string[] | null) => chooseLinkBody(prepared!, features) : undefined;
+      upstream = await (deps.fetchImpl
+        ? deps.fetchImpl(destination, seamInit(init, selectBody, target.linkId))
+        : fetchBoundLinkRelay(target, destination, init, {
+          onDataRequestStarted: () => { dataRequestStarted = true; },
+          traffic: deps.traffic, ...(selectBody ? { selectBody, onBodySettled: () => { uploadSettled = true; releaseWhenSent(); } } : {}),
+        }));
     } catch (error) {
-      if (error instanceof LinkRelayAuthenticationError) {
+      if (!dataRequestStarted && error instanceof LinkRelayAuthenticationError) {
         return await tunnelUnavailable("auth_failed", error.message);
       }
       if (bodyOverflow) {
@@ -482,15 +666,26 @@ export async function relayLinkDataRequest(
         if (retryPreflight("auth_timeout", elapsedMs)) continue;
         return await tunnelUnavailable("auth_timeout", "link tunnel unavailable", elapsedMs);
       }
-      // A refused connection sent nothing, and an untouched body can go again once the tunnel
-      // is back inside the same hold window. Anything else is never replayed.
-      const resendable = connectionRefused(error) && (body === null || (!body.locked && !bodyCancelled));
-      if (!tunnel || !resendable || !tunnel.pending() || !await holdForTunnel(tunnel)) return await tunnelUnavailable("transport_error");
+      // A refused connection or failed credential-free challenge never carried the turn, so home_unreachable stays the honest verdict
+      // whether or not this relay can still stream the body again; an untouched body can also go
+      // again once the tunnel is back inside the same hold window. Anything else may already
+      // have carried the turn: answering home_unreachable would authorize a second send to
+      // another target while the first may still be running, so it settles as the replay refusal.
+      // GET and HEAD carry no turn, so a failure there keeps the honest home_unreachable verdict.
+      if (dataRequestStarted && unsafeMethod && !connectionRefused(error)) return await tunnelUnavailable("transport_error", "link tunnel unavailable", undefined, true);
+      const resendable = body === null || (!body.locked && !bodyCancelled);
+      if (!resendable || !tunnel || !tunnel.pending() || !await holdForTunnel(tunnel)) return await tunnelUnavailable("transport_error");
     }
   }
+  // The fetch seam has no socket to wait for; the transport settles the upload itself.
+  answered = true;
+  if (deps.fetchImpl) uploadSettled = true;
+  releaseWhenSent();
   if (relayAbort.signal.aborted) {
     try { await upstream.body?.cancel(); } catch { /* best effort */ }
-    return await tunnelUnavailable();
+    // The dispatch already resolved; the abort only closed the caller-facing exchange. A safe
+    // method carried no turn, so it keeps the previous answer.
+    return await tunnelUnavailable(undefined, undefined, undefined, unsafeMethod);
   }
 
   const sse = isSse(upstream.headers);
@@ -498,14 +693,16 @@ export async function relayLinkDataRequest(
   if (!headersWithinLimit(responseHeaders)) {
     cleanup();
     try { await upstream.body?.cancel(); } catch { /* best effort */ }
-    return jsonError(502, "link relay response headers too large");
+    // The Home answered, so an unsafe turn already ran: a retryable 5xx would send it again.
+    return unsafeMethod ? relayResponseRefusal() : jsonError(502, "link relay response headers too large");
   }
   const responseLength = upstream.headers.get("content-length");
   if (!sse && responseLength !== null && (!/^\d+$/.test(responseLength)
     || Number(responseLength) > bodyLimit)) {
     cleanup();
     try { await upstream.body?.cancel(); } catch { /* best effort */ }
-    return jsonError(502, "link relay response body too large");
+    // The Home answered, so an unsafe turn already ran: a retryable 5xx would send it again.
+    return unsafeMethod ? relayResponseRefusal() : jsonError(502, "link relay response body too large");
   }
   if (recoveryAttempts > 0 && upstream.ok) diagnostic("relay_recovered", "recovered");
   if (req.method === "HEAD" || !upstream.body) {
@@ -516,9 +713,13 @@ export async function relayLinkDataRequest(
 
   // The header deadline ends once a response exists. The body owns cleanup after that.
   stopHeaderDeadline();
+  const waitObserver = linkChildRelayWaitObserver();
+  const observed = waitObserver ? waitObservation(waitObserver) : null;
+  const bodyCleanup = observed ? () => { observed.ended(); cleanup(); } : cleanup;
   const responseBody = sse
     ? idleBoundedStream(upstream.body, relayAbort.signal, clock,
-      deps.sseIdleTimeoutMs ?? LINK_RELAY_SSE_IDLE_TIMEOUT_MS, () => relayAbort.abort(new DOMException("link relay SSE idle timeout", "TimeoutError")), cleanup)
-    : boundedRelayResponseStream(upstream.body, bodyLimit, relayAbort.signal, cleanup);
-  return new Response(responseBody, { status: upstream.status, statusText: upstream.statusText, headers: responseHeaders });
+      deps.sseIdleTimeoutMs ?? LINK_RELAY_SSE_IDLE_TIMEOUT_MS, () => relayAbort.abort(new DOMException("link relay SSE idle timeout", "TimeoutError")), bodyCleanup)
+    : boundedRelayResponseStream(upstream.body, bodyLimit, relayAbort.signal, bodyCleanup);
+  return new Response(observed ? observed.stream(responseBody) : responseBody,
+    { status: upstream.status, statusText: upstream.statusText, headers: responseHeaders });
 }

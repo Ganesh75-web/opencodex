@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { navigateHash } from "../hash-routing";
-import { canonicalHashPath } from "../app-routing";
+import { canonicalHashPath, type Page } from "../app-routing";
 import { useT } from "../i18n/shared";
 import ClientMark from "../components/ClientMark";
 import { INTEGRATION_MARKS } from "../components/integration-marks";
@@ -9,7 +9,9 @@ import Claude from "./Claude";
 import ClaudeDesktop from "./ClaudeDesktop";
 import Grok from "./Grok";
 import CursorIntegrationPage from "./integrations/CursorIntegrationPage";
+import GatewayClientsPage from "./integrations/GatewayClientsPage";
 import IntegrationsOverview from "./integrations/IntegrationsOverview";
+import OrcaRoute from "./integrations/OrcaRoute";
 import AsideProfilesPage from "./integrations/AsideProfilesPage";
 import HermesProfilesPage from "./integrations/HermesProfilesPage";
 import LazyCodexRoleModels from "./integrations/LazyCodexRoleModels";
@@ -17,6 +19,8 @@ import FileIntegrationPage, {
   type FileIntegrationClientId,
 } from "./integrations/FileIntegrationPage";
 import { FILE_CLIENTS, TABS, type IntegrationTab } from "./integrations/integration-tabs";
+
+const ORCA_ACTIVITY_PAGES = ["usage", "logs"] as const satisfies readonly Page[];
 
 function readIntegrationTab(hash = window.location.hash): IntegrationTab {
   // Read the destination, not a legacy spelling the route hook is about to replace.
@@ -122,6 +126,12 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
     }
   };
 
+  const openOverviewLink = (hash: string) => {
+    const target = TABS.find(candidate => candidate.hash === hash);
+    if (target) selectTab(target.id, true);
+    else navigateHash(hash);
+  };
+
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const index = TABS.findIndex(candidate => candidate.id === tab);
     let nextIndex: number | null = null;
@@ -189,7 +199,7 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
             hidden={!active}
           >
             {definition.id === "overview" && (
-              <IntegrationsOverview apiBase={apiBase} active={active} />
+              <IntegrationsOverview apiBase={apiBase} active={active} onOpen={openOverviewLink} />
             )}
             {definition.id === "keys" && <ApiKeys apiBase={apiBase} active={active} />}
             {definition.id === "codex" && (
@@ -205,6 +215,20 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
                 </button>
               </section>
             )}
+            {definition.id === "orca" && (
+              <section className="integration-native-page" aria-labelledby="orca-integration-title">
+                <h3 id="orca-integration-title">{t("integrations.tab.orca")}</h3>
+                <OrcaRoute apiBase={apiBase} active={active} />
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn btn-ghost" onClick={() => selectTab("codex", true)}>
+                    {t("integrations.tab.codex")}
+                  </button>
+                  {ORCA_ACTIVITY_PAGES.map(page => (
+                    <a key={page} className="btn btn-ghost" href={`#${page}`}>{t(`nav.${page}`)}</a>
+                  ))}
+                </div>
+              </section>
+            )}
             {definition.id === "grok" && <Grok apiBase={apiBase} active={active} />}
             {definition.id === "claude" && <Claude apiBase={apiBase} active={active} embedded />}
             {definition.id === "claudeDesktop" && (
@@ -214,6 +238,7 @@ export default function Integrations({ apiBase, machineApiBase = apiBase, connec
               </div>
             )}
             {definition.id === "cursor" && <CursorIntegrationPage apiBase={apiBase} active={active} />}
+            {definition.id === "antigravity" && <GatewayClientsPage apiBase={apiBase} active={active} />}
             {FILE_CLIENTS.has(definition.id as FileIntegrationClientId) && (
               definition.id === "aside" ? <AsideProfilesPage apiBase={apiBase} active={active} />
               : definition.id === "hermes" ? <HermesProfilesPage apiBase={apiBase} active={active} /> : <FileIntegrationPage

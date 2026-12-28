@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   fetchWithTransientRetry,
+  hasClientReplayVeto,
   isNonReplayableResponse,
   isNonReplayableUpstreamCode,
   isTransientUpstreamStatus,
   markResponseNonReplayable,
+  markAuthoritativePreOutputRefusal,
 } from "../../src/lib/upstream-retry";
 import { transientRetryPolicyFor } from "../../src/providers/key-failover";
 import { handleChatCompletions } from "../../src/server/chat-completions";
@@ -12,13 +14,27 @@ import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 function bodyResponse(status: number, headers?: Record<string, string>): Response {
-  // ReadableStream body so cancel() is observable.
+  // Ordinary failures must finish so the bounded refusal probe can authorize a retry.
+  const res = new Response(status === 204 ? null : "upstream fixture", { status, headers });
   let cancelled = false;
-  const stream = new ReadableStream({
-    cancel() { cancelled = true; },
+  const observeCancellation = () => {
+    const body = res.body;
+    if (!body) return;
+    const cancel = body.cancel.bind(body);
+    body.cancel = reason => { cancelled = true; return cancel(reason); };
+  };
+  observeCancellation();
+  const clone = res.clone.bind(res);
+  return Object.assign(res, {
+    clone() {
+      const copy = clone();
+      // Real clone() can replace the original body with a tee branch. Observe that
+      // branch, not the probe reader's cancellation or a stream that is already closed.
+      observeCancellation();
+      return copy;
+    },
+    __wasCancelled: () => cancelled,
   });
-  const res = new Response(status === 204 ? null : stream, { status, headers });
-  return Object.assign(res, { __wasCancelled: () => cancelled });
 }
 
 describe("isTransientUpstreamStatus", () => {
@@ -37,11 +53,13 @@ describe("transientRetryPolicyFor", () => {
   });
 
   test("a bare object opts in with defaults", () => {
-    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: {} })).toEqual({ enabled: true, attempts: 3 });
-    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5 } })).toEqual({ enabled: true, attempts: 5 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: {} })).toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5 } })).toEqual({ enabled: true, attempts: 5, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5, holdMaxMs: 90_000 } }))
+      .toEqual({ enabled: true, attempts: 5, holdMaxMs: 90_000 });
   });
 
-  test("only key-auth openai-chat and openai-responses qualify", () => {
+  test("key-auth adapters and canonical ChatGPT forward qualify", () => {
     // The Responses passthrough lane reads this policy now, so a key-auth provider on that
     // adapter can tune its own ladder. Before #4893 it was rejected here AND ignored there,
     // so the option was inert in both directions while the same provider on `openai-chat`
@@ -50,25 +68,41 @@ describe("transientRetryPolicyFor", () => {
       ...base,
       adapter: "openai-responses",
       transientRetryOn5xx: { attempts: 1 },
-    } as unknown as OcxProviderConfig)).toEqual({ enabled: true, attempts: 1 });
+    } as unknown as OcxProviderConfig)).toEqual({ enabled: true, attempts: 1, holdMaxMs: 10_000 });
     // The adapter gate is the accepted scope, not an incidental detail: without it any
     // generic key-auth provider would inherit the policy.
     for (const adapter of ["anthropic", "google"]) {
       expect(transientRetryPolicyFor({ ...base, adapter, transientRetryOn5xx: {} } as unknown as OcxProviderConfig)).toBeNull();
     }
-    // Fail closed on credential shape: OAuth/forward/local are never replayed here. Asserted for
-    // both admitted adapters, because this is what keeps the ChatGPT forward pool on the default
-    // ladder now that the Responses lane consults the policy at all.
+    expect(transientRetryPolicyFor({
+      ...base, adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
+      transientRetryOn5xx: { attempts: 6 },
+    })).toEqual({ enabled: true, attempts: 6, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({
+      ...base, adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
+      transientRetryOn5xx: { enabled: true },
+    })).toBeNull();
+    // A custom forward destination does not gain an opt-in retry ladder.
     for (const adapter of ["openai-chat", "openai-responses"]) {
       for (const authMode of ["oauth", "forward", "local"]) {
         expect(transientRetryPolicyFor({
-          ...base, adapter, authMode, transientRetryOn5xx: {},
+          ...base, adapter, authMode, baseUrl: "https://custom.example/v1", transientRetryOn5xx: {},
         } as unknown as OcxProviderConfig)).toBeNull();
       }
     }
     // An omitted authMode is the documented key-auth default for custom providers.
     expect(transientRetryPolicyFor({ adapter: "openai-chat", transientRetryOn5xx: {} } as unknown as OcxProviderConfig))
-      .toEqual({ enabled: true, attempts: 3 });
+      .toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
+  });
+
+  test("extended overload waits require an enabled, explicitly budgeted canonical subscription", () => {
+    const canonical = { ...base, adapter: "openai-responses", authMode: "forward",
+      baseUrl: "https://chatgpt.com/backend-api/codex" } as const;
+    const policy = { attempts: 3, overloadBackoff: "extended" } as const;
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: policy })).toEqual({ ...policy, enabled: true, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: { overloadBackoff: "extended" } })).toBeNull();
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: { ...policy, enabled: false } })).toBeNull();
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: policy })).toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
   });
 });
 
@@ -100,10 +134,37 @@ describe("fetchWithTransientRetry", () => {
     expect(res.status).toBe(504);
   });
 
+  test("an inconclusive never-closing body forbids resend and requires the client veto", async () => {
+    let sends = 0;
+    const reported: number[] = [];
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(value) { controller = value; },
+    }), { status: 503 });
+    try {
+      const result = await fetchWithTransientRetry(async () => {
+        sends += 1;
+        return response;
+      }, { attempts: 3, slowAttemptMs: 60_000, onSendsConsumed: count => reported.push(count) });
+      expect(sends).toBe(1);
+      expect(reported).toEqual([1]);
+      expect(result).toBe(response);
+      expect(result.status).toBe(503);
+      expect(isNonReplayableResponse(result)).toBe(true);
+      expect(hasClientReplayVeto(result)).toBe(true);
+      expect(result.bodyUsed).toBe(false);
+      expect(result.body?.locked).toBe(false);
+    } finally {
+      controller.close();
+      await response.body?.cancel();
+    }
+  });
+
   test("the structured codes name the post-send verdicts and the proxy's own refusal", () => {
     expect(isNonReplayableUpstreamCode("upstream_no_response")).toBe(true);
     expect(isNonReplayableUpstreamCode("upstream_closed_before_response")).toBe(true);
     expect(isNonReplayableUpstreamCode("upstream_reset_replay_refused")).toBe(true);
+    expect(isNonReplayableUpstreamCode("upstream_response_refused")).toBe(true);
     expect(isNonReplayableUpstreamCode("upstream_error")).toBe(false);
     expect(isNonReplayableUpstreamCode(undefined)).toBe(false);
   });
@@ -123,6 +184,7 @@ describe("fetchWithTransientRetry", () => {
     expect(res.status).toBe(503);
     // Exhaustion returns the last response with its body intact.
     expect((res as Response & { __wasCancelled: () => boolean }).__wasCancelled()).toBe(false);
+    expect(await res.text()).toBe("upstream fixture");
   });
 
   test("onSendsConsumed reports the real count so callers can share one budget", async () => {
@@ -208,6 +270,41 @@ describe("fetchWithTransientRetry", () => {
     expect(calls).toBe(2);
     expect(res.status).toBe(200);
     expect(first.__wasCancelled()).toBe(true);
+    expect(first.bodyUsed).toBe(true);
+  });
+
+  test("a slow attempt is returned, unless it is an authoritative pre-output refusal", async () => {
+    const slow = async () => { await new Promise(resolve => setTimeout(resolve, 150)); return bodyResponse(503); };
+    let calls = 0;
+    const slowSend = async () => { calls++; return slow(); };
+    const returned = await fetchWithTransientRetry(slowSend, { attempts: 5, slowAttemptMs: 50 });
+    expect(returned.status).toBe(503);
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const retried = await fetchWithTransientRetry(async () => {
+      calls++;
+      const response = await slow();
+      if (calls === 1) markAuthoritativePreOutputRefusal(response);
+      return response;
+    }, { attempts: 5, slowAttemptMs: 50 });
+    expect(retried.status).toBe(503);
+    expect(calls).toBe(2);
+  });
+
+  test("an authoritative pre-output marker still respects a terminal replay refusal in the body", async () => {
+    const payload = { error: { code: "upstream_response_refused" } };
+    const response = Response.json(payload, { status: 503 });
+    markAuthoritativePreOutputRefusal(response);
+    let calls = 0;
+    const result = await fetchWithTransientRetry(async () => {
+      calls++;
+      await Bun.sleep(20);
+      return response;
+    }, { attempts: 2, slowAttemptMs: 5 });
+    expect(calls).toBe(1);
+    expect(result).toBe(response);
+    expect(await result.json()).toEqual(payload);
   });
 
   test("exhausts attempts on persistent 502 and returns the final 502 with body intact", async () => {
@@ -216,6 +313,7 @@ describe("fetchWithTransientRetry", () => {
     expect(calls).toBe(3);
     expect(res.status).toBe(502);
     expect(res.body).not.toBeNull();
+    expect(await res.text()).toBe("upstream fixture");
   });
 
   test("does not retry non-transient statuses", async () => {
@@ -285,6 +383,7 @@ describe("native Chat completions and the replay refusal", () => {
         "replay-refusal-fixture": {
           adapter: "openai-chat",
           baseUrl: "https://replay-refusal.example.test/v1",
+          proxy: "direct",
           authMode: "key",
           apiKey: "sk-replay-refusal",
         },

@@ -11,7 +11,7 @@ description: Listener, удалённый доступ, admission key, тайм�
 | Поле | Тип | По умолчанию | Значение |
 | --- | --- | --- | --- |
 | `port` | `number` | `10100` | Порт, который слушает прокси. |
-| `hostname?` | `string` | `"127.0.0.1"` | Адрес bind'а. Не-loopback bind требует `OPENCODEX_API_AUTH_TOKEN`. |
+| `hostname?` | `string` | `"127.0.0.1"` | Адрес привязки. Вне loopback нужен клиентский ключ из `config.apiKeys` либо общий токен данных: `OPENCODEX_API_AUTH_TOKEN`, затем `OCX_API_TOKEN_FILE`, затем установленный файл `service-api-token`, доступный только владельцу. См. [Удалённый доступ](#remote-access). |
 | `proxy?` | `string` | — | URL исходящего HTTP(S) или SOCKS5-прокси (`socks5://host:port`) или `${ENV_VAR}`. HTTP URL пишутся в `HTTP_PROXY` / `HTTPS_PROXY`, если те не заданы. SOCKS5 используют встроенный SOCKS5-туннель и также пишутся в `ALL_PROXY` (`ocx start --socks5`); унаследованные `HTTP(S)_PROXY` сбрасываются в этом процессе. Loopback всегда остаётся в `NO_PROXY`. |
 | `emptyCompletionRetry?` | `boolean` | `false` | Явно включает один идентичный повтор Responses, если в turn нет ни текста, ни tool call, включая случай, когда stream завершается до terminal event. Повтор может тарифицироваться. `OCX_EMPTY_COMPLETION_RETRY=0` отключает его без изменения config; combo и routed-compaction turn исключены. |
 | `dropCodexSafetyBuffering?` | `boolean` | `false` | Удаляет подсказки Codex safety-buffering из passthrough-ответов Codex Responses: заголовки `x-codex-safety-buffering-enabled` / `x-codex-safety-buffering-faster-model`, SSE-события `response.metadata` типа `safety_buffering` и поле `safety_buffering` в других SSE-событиях. Codex TUI отображает их как предложение повторить запрос с более быстрой моделью, действие по умолчанию в котором переключает сессию на более слабую модель. Остальные заголовки `x-codex-*` и содержимое других SSE-событий передаются без изменений, кроме удаления этого поля. По умолчанию выключено. |
@@ -44,19 +44,18 @@ native-provider history.
 
 Нативный Chat также использует `stallTimeoutSec` при ожидании вывода upstream. Непустой текст, рассуждения, отказ, обновления инструментов и события завершения обновляют время ожидания; комментарии keepalive, только роль и только статистика использования его не обновляют. Ожидание чтения медленным клиентом приостанавливает отсчёт. При зависании возникает `upstream_stall_timeout`: событие ошибки для потокового клиента или HTTP 502 без потоковой передачи. Отмена до конечного результата возвращает ошибку отмены вместо успешного частичного ответа. Непотоковый Chat поддерживает SSE с LF, CRLF и многострочными полями data.
 
+<a id="remote-access"></a>
+
 ## Удалённый доступ
 
-По умолчанию bind `127.0.0.1` доступен только на loopback. Не-loopback-адрес, например
-`0.0.0.0`, требует token-auth и для `/api/*`, и для data plane. Экспортируйте токен перед стартом:
+Привязка по умолчанию `127.0.0.1` ограничена loopback. Вне loopback, например на `0.0.0.0`, запросы моделей требуют клиентского ключа из `config.apiKeys` или общего токена данных. Маршруты управления `/api/*` используют отдельный `OPENCODEX_ADMIN_AUTH_TOKEN` или созданный токен администратора, в том числе на loopback. Учётные данные плоскости данных не дают доступа к управлению; не передавайте токен администратора модельному клиенту.
 
 ```bash
 export OPENCODEX_API_AUTH_TOKEN="your-secret-token"
 ocx start
 ```
 
-Без этой переменной прокси откажется подниматься на удалённом bind'е. Для фоновой службы
-экспортируйте её до `ocx service install`, чтобы launchd, systemd или Task Scheduler получили
-значение. Затем клиенты должны отправлять:
+В примере используется токен окружения. Экспорт не нужен, если уже есть токен из `OCX_API_TOKEN_FILE` или приватного `service-api-token` либо настроен действующий клиентский ключ. `ocx service install` может создать отсутствующий файл токена и не требует обязательного экспорта этой переменной. Модельные клиенты могут отправлять:
 
 ```text
 x-opencodex-api-key: your-secret-token
@@ -64,15 +63,13 @@ x-opencodex-api-key: your-secret-token
 
 | Эндпоинт | `Authorization: Bearer` | `x-opencodex-api-key` | `x-api-key` |
 | --- | --- | --- | --- |
-| `/v1/responses` | not accepted | **required** | not accepted |
-| `/v1/chat/completions` | not accepted | **required** | not accepted |
+| `/v1/responses` | принимается | принимается | не принимается |
+| `/v1/chat/completions` | принимается | принимается | не принимается |
 | `/v1/messages` | accepted | accepted | accepted |
 | `/v1/messages/count_tokens` | accepted | accepted | accepted |
 | `/v1/models` | accepted | accepted | accepted |
 
-Responses и Chat Completions резервируют `Authorization` под возможный passthrough Codex Direct,
-поэтому там принимается только dedicated admission-header. Сгенерированные в дашборде `apiKeys`
-могут после старта заменить env-token; сравнение кандидатов выполняется constant-time.
+Responses и Chat Completions принимают распознанные учётные данные плоскости данных в `x-opencodex-api-key` либо, если этот заголовок отсутствует или пуст после удаления пробелов, в `Authorization: Bearer`. Непустой после удаления пробелов выделенный заголовок приоритетен даже с неверным значением; действующий bearer не отменяет отказ. Посторонний bearer не даёт доступа к прокси, а `x-api-key` на этих маршрутах не принимается. Сгенерированные `apiKeys` и общий токен данных сравниваются за постоянное время; административные данные не дают доступа к моделям.
 
 Messages и `count_tokens` ради совместимости routed-клиентов по-прежнему принимают все три формы admission. Но на
 non-loopback bind нативный passthrough Anthropic принимает proxy admission только через
@@ -160,7 +157,7 @@ ssh -L 20100:localhost:10100 -L 1455:localhost:1455 you@remote
 | `claudeCode.bodyMaxBytes?` | `number` | `67108864` | Совокупный лимит native-passthrough тела для stream- и buffered-ответов. Ровно `0` отключает. |
 | `claudeCode.authMode?` | `"proxy" \| "subscription"` | auto | Как launcher управляет `ANTHROPIC_AUTH_TOKEN`. Auto каждый запуск заново определяет auth; явно заданное значение не переопределяется. |
 | `claudeCode.authModeMigratedAt?` | `string` | unset | Внутренний одноразовый маркер миграции. Не задавайте вручную. |
-| `claudeCode.subagentEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max"` | inherit | Effort, записываемый в сгенерированные `~/.claude/agents/ocx-*.md`; это отдельно от guidance Codex и proxy cap'ов. Чтобы перегенерировать файлы, перезапускайте через `ocx claude`. |
+| `claudeCode.subagentEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max" \| "persistent"` | inherit | Effort, записываемый в сгенерированные `~/.claude/agents/ocx-*.md`; это отдельно от guidance Codex и proxy cap'ов. Чтобы перегенерировать файлы, перезапускайте через `ocx claude`. |
 
 Авто-режим аутентификации выбирает subscription, если найдена сохранённая auth Claude, proxy —
 если auth нет, и subscription с предупреждением, если детектировать однозначно не удалось. См.
@@ -199,6 +196,7 @@ Codex использует маленькие helper-model'и для задач 
 | --- | --- | --- | --- |
 | `provider?` | `string` | automatic OpenAI selection | Явный custom API-key провайдер `openai-responses` для `/v1/images/generations` и `/v1/images/edits`. Registry-managed id отклоняются. |
 | `timeoutMs?` | `number` | `300000` | Полный таймаут одного standalone Images-запроса. |
+| `videoProvider?` | `string` | xAI | Провайдер с API-ключом, который обслуживает мост `video_gen` внутри хода через свой `baseUrl` и ключ. `xai` закреплён за `https://api.x.ai/v1`, другие идентификаторы реестра отклоняются. Непригодное значение возвращает ошибку на каждый вызов `video_gen` и ничего не отправляет. См. [Видеомост](/ru/guides/video-bridge/#выбор-видеопровайдера). |
 
 Явный выбор закрывается с ошибкой, если провайдер отсутствует, отключён, несовместим или не имеет
 рабочего ключа; fallback на другой платный upstream здесь невозможен. Endpoint должен
@@ -210,7 +208,7 @@ Codex использует маленькие helper-model'и для задач 
 | --- | --- | --- | --- |
 | `enabled?` | `boolean` | on when usable | Главный переключатель. При `false` OpenCodex перестаёт перехватывать `web_search`, а интеграция Codex записывает `web_search = "disabled"` в `~/.codex/config.toml`. |
 | `backend?` | `"openai" \| "anthropic" \| "xai" \| "gemini" \| "exa"` | `openai` | Явный выбор выигрывает; отсутствие значения всегда означает `openai`. `anthropic` и `xai` запускаются только при явной настройке; `gemini` и `exa` зарезервированы до появления executor. |
-| `model?` | `string` | backend-dependent | `gpt-5.6-luna` для OpenAI, `claude-sonnet-5` для Anthropic или `grok-4.6` для xAI. Старый явный `gpt-5.4-mini` мигрирует при старте. |
+| `model?` | `string` | backend-dependent | `gpt-6-luna` для OpenAI, `claude-sonnet-5` для Anthropic или `grok-4.6` для xAI. Старый явный `gpt-5.4-mini` мигрирует при старте. |
 | `exaApiKey?` | `string` | отсутствует | Ключ оператора для backend `exa`. Только для записи: management-read никогда не возвращает сохранённое значение. |
 | `xSearch?` | `object` | отсутствует | Опциональный hosted `x_search` только для xAI: `enabled`, взаимоисключающие массивы `allowedXHandles` / `excludedXHandles` (не более 20) и ISO-даты `fromDate` / `toDate` (`YYYY-MM-DD`). |
 | `reasoning?` | `string` | `low` | Effort sidecar'а. Значение `minimal` с web search отклоняется. |
@@ -239,7 +237,7 @@ routed-model и hosted-search timeout. Эффективный watchdog мост�
 | --- | --- | --- | --- |
 | `enabled?` | `boolean` | on when usable | Главный переключатель описания изображений. |
 | `backend?` | `"openai" \| "anthropic"` | auto | Явное значение имеет приоритет; если оно не задано, предпочтение отдаётся пригодным сохранённым учётным данным Anthropic OAuth, иначе используется `openai`. |
-| `model?` | `string` | backend-dependent | `gpt-5.6-luna` для OpenAI или `claude-sonnet-5` для Anthropic. |
+| `model?` | `string` | backend-dependent | `gpt-6-luna` для OpenAI или `claude-sonnet-5` для Anthropic. |
 | `reasoning?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | Уровень рассуждений OpenAI Responses. Anthropic его игнорирует. |
 | `maxDescriptionsPerTurn?` | `number` | `8` | Максимум новых промахов description-cache за один main turn. `0` отключает вызовы; некорректные значения возвращают дефолт. |
 | `timeoutMs?` | `number` | `45000` | Таймаут запроса sidecar'а. Целое число 1–2147483647. |
@@ -343,3 +341,6 @@ The dashboard warns about old or unknown CLI versions, unavailable targets, and 
 Отключение срока заголовков сохраняет отмену клиентом и внешний общий срок. Явный положительный `stallTimeoutSec` ограничивает тишину локального тела. Без локальных header/stall настроек автоматического срока до заголовков нет. Локальный JSON native Chat/Messages использует stall-бюджет; публичный JSON сохраняет `max(connectTimeoutMs ?? 200000, 5000)`. Compact сохраняет 300 секунд для тела даже локально. Бюджеты image/search sidecar не меняются.
 
 Необязательный `opencodeClientExport` принимает `headerTimeoutMs`, `chunkTimeoutMs`, `timeoutMs`: положительные миллисекунды или `false` для отключения. Отсутствующие значения сохраняют настройки OpenCode, неверные поля пропускаются. Настройки действуют на весь provider в V1 options и V2 settings. См. [медленные локальные модели](/guides/opencode/#slow-local-models-prefill-timeouts).
+
+
+Защита основной учётной записи использует независимые короткое и длинное окна с порогом 98% по умолчанию для каждого: целые числа от 80 до 100, где `short <= long`. Каждое окно блокирует отдельно. После известного времени сброса окно перестаёт блокировать и запрашивается новое чтение; без времени сброса наблюдавшаяся блокировка сохраняется до новых данных. `use-remaining` для `__main__` и разрешённые доступные кредиты после лимита обходят блокировку. На карточке основной учётной записи можно временно разрешить использование окна до 100%; также доступны `PUT /api/settings` с `codexMainAccountHardLockUnlock` или `codexMainAccountHardLockResume` и `ocx system settings --main-account-hard-lock-unlock short` / `--main-account-hard-lock-resume short` (значения `short`, `long`, `both` передаются отдельно). Пороги меняются в карточке или флагами `--main-account-hard-lock-short N` и `--main-account-hard-lock-long N`. Разблокировка заканчивается при сбросе окна, смене основного входа, наблюдении другого сброса или перезапуске OpenCodex; если сброс неизвестен, она длится не более одного окна. При 100% Codex Desktop отключает отправку для всех моделей. Ошибочные настройки видны в диагностике запуска и `mainAccountHardLock.configIssues`.

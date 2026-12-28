@@ -1,21 +1,25 @@
-import { carryProxyError } from "../lib/client-error-body";
+import {
+  carryProxyError,
+  proxyErrorCode,
+} from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
-  cyberPolicyErrorType,
-  CYBER_POLICY_ERROR_CODE,
-  CYBER_POLICY_FALLBACK_MESSAGE,
   isCyberPolicyCode,
-  isCyberPolicyMessage,
   isTerminalRefusalCode,
   recognizedUpstreamError,
-  safetyRefusalCodeFromMessage,
-  terminalRefusalFallbackMessage,
-  upstreamErrorMessageFromPayload,
+  responsesCompletionError,
 } from "../lib/errors";
 import { redactSecretString } from "../lib/redact";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
-import { carryReplayRefusal, isReplayRefusalResponse } from "../lib/upstream-retry";
+import { ExplicitBodyStallError } from "../lib/response-body-inactivity";
+import {
+  carryPacedStream,
+  pacedQueuingStrategy,
+} from "../lib/paced-stream";
+import { carryReplayRefusal } from "../lib/upstream-retry";
+import { recordSyntheticReplayRefusal } from "./request-log-failure-detail";
 import { isUsageDebugEnabled } from "../usage/debug";
+import { ESTIMATED_USAGE_HEADER } from "./responses/estimated-usage";
 import {
   addRequestLog,
   addFinalRequestLog,
@@ -34,13 +38,42 @@ import {
   SseFrameCountLimitError,
   sseDelimiterLengthAt,
 } from "./sse-frame-buffer";
-import { replaceSseDataPayload, splitSseBlock, sseDataPayload } from "./sse-payload-rewrite";
+import { sseDataPayload } from "./sse-payload-rewrite";
 import { createBoundedResponseLogBody } from "./response-log-body";
 import { clientWireLogOf } from "./inference/client-wire";
 import { knownModelIdentity } from "../lib/model-identity";
 import { recordClientWireRequestLog } from "./inference/client-wire-log";
 import { nativeResponseFingerprint } from "./responses/native-response-json";
 import { nativeResponseOutput } from "./responses/native-response-output";
+import {
+  bareUpstreamError,
+  isUntypedBareUpstreamError,
+  MAX_BARE_ERROR_MESSAGE_CHARS,
+  reduceBareUpstreamEvidence,
+  type BareUpstreamError,
+  type BareUpstreamEvidence,
+} from "./bare-upstream-error";
+
+import {
+  asJsonRecord,
+  cyberPolicyTerminalError,
+  parseSsePayload,
+  isPolicyRewriteType,
+  codexSafetyBufferingBlockAction,
+  stripCodexSafetyBufferingField,
+  rewritePolicyTerminalBlock,
+  policyFailurePayload,
+  createFirstOutputReporter,
+  terminalStatusFromParsed,
+  createTerminalStatusTracker,
+} from "./relay-sse-policy";
+export {
+  terminalStatusFromSsePayload,
+  isFirstOutputSsePayload,
+  firstOutputFromParsed,
+  terminalStatusFromParsed,
+  createTerminalStatusTracker,
+} from "./relay-sse-policy";
 
 const nativePassthroughSseResponses = new WeakSet<Response>();
 const eagerRelaySseResponses = new WeakSet<Response>();
@@ -49,7 +82,7 @@ const preinspectedJsonResponses = new WeakSet<Response>();
 export const MAX_INSPECTION_SSE_FRAME_BYTES = MAX_CLIENT_SSE_FRAME_BYTES;
 export const MAX_COMPLETED_OUTPUT_ITEMS = 256;
 export const MAX_COMPLETED_OUTPUT_ITEM_SOURCE_BYTES = 8 * 1024 * 1024;
-export const MAX_TAIL_ERROR_MESSAGE_CHARS = 512;
+export const MAX_TAIL_ERROR_MESSAGE_CHARS = MAX_BARE_ERROR_MESSAGE_CHARS;
 const ADAPTER_EOF_INCOMPLETE_PAYLOAD = JSON.stringify({
   type: "response.incomplete",
   response: {
@@ -58,6 +91,15 @@ const ADAPTER_EOF_INCOMPLETE_PAYLOAD = JSON.stringify({
   },
 });
 const DONE_SSE_FRAME_TEXT = "data: [DONE]\n\n";
+
+export function adapterEofIncompleteFrame(encoder: TextEncoder): Uint8Array {
+  return encoder.encode(`event: response.incomplete\ndata: ${ADAPTER_EOF_INCOMPLETE_PAYLOAD}\n\n`);
+}
+
+export function doneFrame(encoder: TextEncoder): Uint8Array {
+  return encoder.encode(DONE_SSE_FRAME_TEXT);
+}
+
 const FAILED_TAIL_FALLBACK_PAYLOAD = JSON.stringify({
   type: "response.failed",
   response: {
@@ -134,13 +176,18 @@ export function relayWithAbort(
 
 export function buildFailedTailPayload(err: unknown, maskCredential?: (text: string) => string): string {
   const translatorOverflow = isTranslatorBudgetExceededError(err);
-  const diagnostic = redactSecretString((translatorOverflow
+  // The operator's explicit stall budget expired: report the stall terminal the adapter paths use.
+  // A guard on a default budget (reset selection with the field unset) keeps its earlier reset tail.
+  const stalled = err instanceof ExplicitBodyStallError;
+  const raw = translatorOverflow
     ? "upstream translation buffer exceeded the safe limit"
-    : `Upstream stream terminated unexpectedly: ${err instanceof Error ? err.message : String(err)}`));
-  const message = (maskCredential?.(diagnostic) ?? diagnostic).slice(0, MAX_TAIL_ERROR_MESSAGE_CHARS);
+    : stalled ? err.message
+    : `Upstream stream terminated unexpectedly: ${err instanceof Error ? err.message : String(err)}`;
+  // Exact mask before pattern redaction, which could split a credential and hide it from the mask.
+  const message = redactSecretString(maskCredential?.(raw) ?? raw).slice(0, MAX_TAIL_ERROR_MESSAGE_CHARS);
   const failure = {
     type: "upstream_error",
-    code: translatorOverflow ? "translation_buffer_limit" : "upstream_reset",
+    code: translatorOverflow ? "translation_buffer_limit" : stalled ? "upstream_stall_timeout" : "upstream_reset",
     message,
   };
   return JSON.stringify({
@@ -181,19 +228,53 @@ export function upstreamErrorTailFrame(
   maskCredential?: (text: string) => string,
   errorType?: string,
   errorCode?: string,
+  verdict?: BareUpstreamError,
+  onPayload?: (payload: string, verdict?: BareUpstreamError) => void,
 ): Uint8Array {
-  return encoder.encode(
-    `event: response.failed\ndata: ${upstreamErrorFailedPayload(message, refusalCode, maskCredential, errorType, errorCode)}\n\n`,
-  );
+  const payload = upstreamErrorFailedPayload(message, tailIdentity({ refusalCode, errorType, errorCode }, verdict), maskCredential);
+  onPayload?.(payload, verdict);
+  return encoder.encode(`event: response.failed\ndata: ${payload}\n\n`);
 }
 
-function upstreamErrorFailedPayload(message: string, refusalCode?: string, maskCredential?: (text: string) => string, errorType?: string, errorCode?: string): string {
-  const diagnostic = redactSecretString(message);
-  const recognized = recognizedUpstreamError({ type: errorType, code: errorCode });
+/**
+ * The wire identity for a bare verdict. A frame the relay parsed uses the identity derived once in
+ * `bareUpstreamError`, so the client tail, the request row and the account inspector cannot
+ * disagree. A caller that states the fields directly (the exported frame builder) derives them by
+ * the same rule.
+ */
+function tailIdentity(
+  verdict: Pick<BareUpstreamError, "refusalCode" | "errorType" | "errorCode">,
+  derived?: BareUpstreamError,
+): { type: string; code: string; retryable: boolean } {
+  if (derived !== undefined) {
+    return { type: derived.terminalType, code: derived.terminalCode, retryable: verdict.refusalCode === undefined };
+  }
+  // A caller that states the fields directly gets the exported frame builder's original mapping:
+  // recognized client/rate-limit/overload classes keep their identity, and anything else stays
+  // the generic retryable upstream failure.
+  const recognized = recognizedUpstreamError({ type: verdict.errorType, code: verdict.errorCode });
+  return {
+    type: verdict.refusalCode === undefined ? recognized?.type ?? "upstream_error" : "invalid_request_error",
+    code: verdict.refusalCode ?? recognized?.code ?? "upstream_server_error",
+    retryable: verdict.refusalCode === undefined,
+  };
+}
+
+function upstreamErrorFailedPayload(
+  message: string,
+  identity: { type: string; code: string; retryable: boolean },
+  maskCredential?: (text: string) => string,
+): string {
+  // The identity is protocol vocabulary (a recognized class, a refusal code or the generic upstream
+  // failure): masking it hides nothing and would blur the class a client acts on. Anything else is
+  // still masked.
+  const vocabulary = (value: string): boolean => value === "upstream_error" || value === "upstream_server_error"
+    || value === "invalid_request_error" || isTerminalRefusalCode(value) || isCyberPolicyCode(value)
+    || recognizedUpstreamError({ type: value }) !== undefined || recognizedUpstreamError({ code: value }) !== undefined;
   const error = {
-    type: refusalCode === undefined ? (recognized?.type ?? "upstream_error") : "invalid_request_error",
-    code: refusalCode === undefined ? (recognized?.code ?? "upstream_server_error") : (maskCredential?.(refusalCode) ?? refusalCode),
-    message: (maskCredential?.(diagnostic) ?? diagnostic).slice(0, MAX_TAIL_ERROR_MESSAGE_CHARS),
+    type: vocabulary(identity.type) ? identity.type : maskCredential?.(identity.type) ?? identity.type,
+    code: vocabulary(identity.code) ? identity.code : maskCredential?.(identity.code) ?? identity.code,
+    message: redactSecretString(maskCredential?.(message) ?? message).slice(0, MAX_TAIL_ERROR_MESSAGE_CHARS),
   };
   return JSON.stringify({
     type: "response.failed",
@@ -201,7 +282,7 @@ function upstreamErrorFailedPayload(message: string, refusalCode?: string, maskC
       status: "failed",
       error,
       last_error: error,
-      ...(refusalCode === undefined ? {} : { retryable: false }),
+      ...(identity.retryable ? {} : { retryable: false }),
     },
   });
 }
@@ -218,75 +299,18 @@ function upstreamErrorFailedPayload(message: string, refusalCode?: string, maskC
 export function refusalFailedTailFrame(
   encoder: TextEncoder,
   message: string,
-  refusalCode: string,
+  refusalCode: string | undefined,
   maskCredential?: (text: string) => string,
+  errorType?: string,
+  errorCode?: string,
+  verdict?: BareUpstreamError,
+  onPayload?: (payload: string, verdict?: BareUpstreamError) => void,
 ): Uint8Array {
-  const payload = upstreamErrorFailedPayload(message, refusalCode, maskCredential);
+  const payload = upstreamErrorFailedPayload(message, tailIdentity({ refusalCode, errorType, errorCode }, verdict), maskCredential);
+  onPayload?.(payload, verdict);
   return encoder.encode(
     `\n\nevent: response.failed\ndata: ${payload}\n\n${DONE_SSE_FRAME_TEXT}`,
   );
-}
-
-function boundedBareUpstreamErrorMessage(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)
-    || (payload as { type?: unknown }).type !== "error") return undefined;
-  const message = upstreamErrorMessageFromPayload(payload);
-  return message ? redactSecretString(message).slice(0, MAX_TAIL_ERROR_MESSAGE_CHARS) : undefined;
-}
-
-/**
- * A bare upstream `error` event reduced to what the synthesized terminal needs.
- *
- * The structured code is authoritative whenever the upstream sent one: a code
- * that is not a refusal means the upstream did not refuse, whatever its
- * diagnostic text happens to quote. Recognized refusal copy is read only when
- * no code was carried anywhere on the event, which is the shape #5176 reports.
- * A refusal code with no message still yields a terminal, because Codex accepts
- * that shape and supplies its own copy for it.
- *
- * The candidate topology mirrors {@link upstreamErrorMessageFromPayload}: code
- * and message must be read from the same places, or an event whose message is
- * nested under `response.error` would contribute text while its verdict went
- * unseen.
- */
-function boundedBareUpstreamError(payload: unknown): {
-  message: string;
-  refusalCode: string | undefined;
-  errorType: string | undefined;
-  errorCode: string | undefined;
-} | undefined {
-  const root = asJsonRecord(payload);
-  if (!root || root.type !== "error") return undefined;
-  const message = boundedBareUpstreamErrorMessage(payload);
-  const response = asJsonRecord(root.response);
-  // Precedence is {@link upstreamErrorMessageFromPayload}'s, so the envelope
-  // that supplied the message also supplies the verdict. Taking the FIRST code
-  // rather than searching for a refusal is what stops a refusal nested below a
-  // transient one from overruling it.
-  const candidates = [
-    asJsonRecord(root.error),
-    asJsonRecord(root.last_error),
-    asJsonRecord(response?.error),
-    asJsonRecord(response?.incomplete_details),
-    root,
-  ];
-  const code = candidates.map(candidate => stringField(candidate, "code"))
-    .find(candidate => candidate !== undefined)?.slice(0, 128);
-  // Root `type` is the SSE event discriminator (`"error"`), not an error class. Only nested
-  // error records can authoritatively name classes such as rate_limit_error or server_error.
-  const errorType = candidates.slice(0, -1).map(candidate => stringField(candidate, "type"))
-    .find(candidate => candidate !== undefined)?.slice(0, 128);
-  const refusalCode = code !== undefined
-    ? (isTerminalRefusalCode(code) ? code : undefined)
-    : message === undefined ? undefined : safetyRefusalCodeFromMessage(message);
-  if (message !== undefined) return { message, refusalCode, errorType, errorCode: code };
-  if (refusalCode === undefined) return undefined;
-  return {
-    message: terminalRefusalFallbackMessage(refusalCode),
-    refusalCode,
-    errorType,
-    errorCode: code,
-  };
 }
 
 export type SseTerminalOutputBoundary = {
@@ -298,6 +322,14 @@ export type SseTerminalOutputBoundary = {
   upstreamRefusalCode(): string | undefined;
   upstreamErrorType(): string | undefined;
   upstreamErrorCode(): string | undefined;
+  /** The winning bare verdict, already reduced; every synthetic tail is framed from it. */
+  upstreamVerdict(): BareUpstreamError | undefined;
+  /**
+   * The winning bare verdict carries a provider status (recognized class, explicit refusal, or a
+   * stated wrapper status), so a synthetic tail carries it instead of the read failure that
+   * followed. A verdict without one keeps the transport failure.
+   */
+  recognizedBareError(): boolean;
   dispose(): void;
 };
 
@@ -318,6 +350,13 @@ export type SseTerminalOutputBoundaryOptions = CodexSafetyBufferingFilterOptions
   maxOutputBytes?: number;
   /** Optional aggregate frame count through the first terminal. */
   maxFrames?: number;
+  /** Per-request outbound mask, applied to upstream copy before the boundary bounds it. */
+  maskCredential?: (text: string) => string;
+  /**
+   * Redaction for a typed bare `error` frame this boundary forwards, applied after the frame's
+   * verdict is reduced from the original so every relay classifies the provider's own words.
+   */
+  redactForwardedEvidence?: (block: string) => string;
 };
 
 /**
@@ -349,11 +388,14 @@ export function createSseTerminalOutputBoundary(
   let terminal = false;
   let done = false;
   let pendingDone: { block: Uint8Array; delimiter: Uint8Array } | null = null;
+  // One sentinel per turn: a [DONE] repeated after the terminal is dropped.
+  let doneEmitted = false;
   let disposed = false;
   let upstreamError: string | undefined;
   let upstreamRefusalCode: string | undefined;
   let upstreamErrorType: string | undefined;
   let upstreamErrorCode: string | undefined;
+  let bareEvidence: BareUpstreamEvidence | undefined;
   let inputBytes = 0;
   let outputBytes = 0;
   let framesSeen = 0;
@@ -381,36 +423,58 @@ export function createSseTerminalOutputBoundary(
     for (const frame of frames) {
       const payload = sseDataPayload(decoder.decode(frame.block));
       const isDone = payload === "[DONE]";
+      if (responsesTerminal && !isDone) continue;
       const parsed = payload === null ? undefined : parseSsePayload(payload);
       // Observe on the client reader itself: a tee inspection branch may lag
       // behind EOF, so its log context cannot determine the outgoing terminal.
-      const bare = boundedBareUpstreamError(parsed);
-      if (bare !== undefined) {
-        upstreamError = bare.message;
-        upstreamRefusalCode = bare.refusalCode;
-        upstreamErrorType = bare.errorType;
-        upstreamErrorCode = bare.errorCode;
+      const evidence = reduceBareUpstreamEvidence(bareEvidence, parsed, options?.maskCredential);
+      const replay = evidence !== bareEvidence ? evidence?.verdict.replayProjection : undefined;
+      if (evidence !== undefined && evidence !== bareEvidence) {
+        bareEvidence = evidence;
+        upstreamError = evidence.verdict.message;
+        upstreamRefusalCode = evidence.verdict.refusalCode;
+        upstreamErrorType = evidence.verdict.errorType;
+        upstreamErrorCode = evidence.verdict.errorCode;
       }
       const safetyBuffering = dropSafetyBuffering && parsed !== undefined
         ? codexSafetyBufferingBlockAction(parsed) : "keep";
       if (safetyBuffering === "drop") continue;
-      const policyError = parsed !== undefined && isPolicyRewriteType(parsed)
+      // An untyped policy envelope that loses to earlier typed evidence is not the turn's verdict.
+      const typedBareSeen = bareEvidence?.typed === true;
+      const policyError = parsed !== undefined && isPolicyRewriteType(parsed, typedBareSeen)
         ? cyberPolicyTerminalError(parsed)
         : undefined;
-      const policyPayload = policyError ? policyFailurePayload(policyError, parsed) : undefined;
-      let outboundBlock = policyPayload !== undefined
-        ? encoder.encode(rewritePolicyTerminalBlock(decoder.decode(frame.block), policyPayload))
-        : frame.block;
+      const terminalPayload = replay
+        ? JSON.stringify({ type: "response.failed", response: { status: "failed", ...replay.fields } })
+        : policyError ? policyFailurePayload(policyError, parsed, options?.maskCredential) : undefined;
+      // An untyped envelope is evidence, not a Responses event: the client receives the terminal it
+      // decides (as the WebSocket bridge already does), never the provider's raw diagnostic frame.
+      // Its verdict was reduced above; a winning refusal is emitted as a terminal.
+      if (terminalPayload === undefined && parsed !== undefined && isUntypedBareUpstreamError(parsed)) continue;
+      let outboundBlock = terminalPayload !== undefined
+        // A replay veto or untyped refusal gets a fresh block so upstream diagnostics in extension
+        // lines cannot accompany the public error. A typed policy frame keeps its guarded lines.
+        ? encoder.encode(replay || (parsed !== undefined && isUntypedBareUpstreamError(parsed))
+          ? `event: response.failed\ndata: ${terminalPayload}`
+          // A typed source keeps its own lines, so they pass the same redaction as a forwarded frame.
+          : (options?.redactForwardedEvidence ?? ((block: string) => block))(rewritePolicyTerminalBlock(decoder.decode(frame.block), terminalPayload)))
+        : options?.redactForwardedEvidence !== undefined && asJsonRecord(parsed)?.type === "error"
+          ? encoder.encode(options.redactForwardedEvidence(decoder.decode(frame.block)))
+          : frame.block;
       if (safetyBuffering === "strip") {
         outboundBlock = encoder.encode(stripCodexSafetyBufferingField(
           decoder.decode(outboundBlock),
-          policyPayload !== undefined ? parseSsePayload(policyPayload) : parsed,
+          terminalPayload !== undefined ? parseSsePayload(terminalPayload) : parsed,
         ));
       }
       if (isDone) {
         done = true;
+        // The sentinel is protocol: a [DONE] block carrying extra upstream lines (comments, fields)
+        // is emitted as the bare sentinel, so nothing provider-written rides along with it.
+        if (!/^data:[ \t]*\[DONE\][ \t]*$/.test(decoder.decode(outboundBlock).trim())) outboundBlock = encoder.encode("data: [DONE]");
         if (responsesTerminal) {
-          appendOutput(outboundBlock, frame.delimiter);
+          if (!doneEmitted) appendOutput(outboundBlock, frame.delimiter);
+          doneEmitted = true;
         } else if (!pendingDone) {
           // Do not expose a sentinel before a Responses terminal. If EOF
           // follows, the synthetic incomplete path owns the one sentinel;
@@ -422,11 +486,13 @@ export function createSseTerminalOutputBoundary(
       // Preserve every frame through the first Responses terminal. Every
       // later non-DONE frame is dropped.
       if (!responsesTerminal) appendOutput(outboundBlock, frame.delimiter);
-      if (!responsesTerminal && payload && terminalStatusFromParsed(parsed)) {
+      // An emitted failure ends the turn at this frame.
+      if (!responsesTerminal && payload && (terminalPayload !== undefined || terminalStatusFromParsed(parsed, typedBareSeen))) {
         responsesTerminal = true;
         if (pendingDone) {
           appendOutput(pendingDone.block, pendingDone.delimiter);
           pendingDone = null;
+          doneEmitted = true;
         }
       }
     }
@@ -479,6 +545,8 @@ export function createSseTerminalOutputBoundary(
     upstreamRefusalCode: () => upstreamRefusalCode,
     upstreamErrorType: () => upstreamErrorType,
     upstreamErrorCode: () => upstreamErrorCode,
+    upstreamVerdict: () => bareEvidence?.verdict,
+    recognizedBareError: () => bareEvidence?.verdict.httpStatus !== undefined,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -500,11 +568,15 @@ export function relaySseWithFailedTail(
   body: ReadableStream<Uint8Array>,
   upstream: AbortController,
   onClientGone?: (reason?: unknown) => void,
-  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string },
+  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string;
+    /** See {@link SseTerminalOutputBoundaryOptions.redactForwardedEvidence}. */
+    redactForwardedEvidence?: (block: string) => string;
+    /** Receives the exact payload of every synthesized bare-verdict tail, so a client-stream log can tell it from upstream. */
+    onSyntheticTail?: (payload: string, verdict?: BareUpstreamError) => void },
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
-  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary);
+  const terminalBoundary = createSseTerminalOutputBoundary({ ...opts?.terminalBoundary, maskCredential: opts?.maskCredential, redactForwardedEvidence: opts?.redactForwardedEvidence });
   let closed = false;
   const relayChunk = (
     controller: ReadableStreamDefaultController<Uint8Array>,
@@ -533,7 +605,7 @@ export function relaySseWithFailedTail(
     terminalBoundary.dispose();
     return "terminal";
   };
-  return new ReadableStream<Uint8Array>({
+  return carryPacedStream(body, new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         for (;;) {
@@ -557,6 +629,8 @@ export function relaySseWithFailedTail(
                   opts?.maskCredential,
                   terminalBoundary.upstreamErrorType(),
                   terminalBoundary.upstreamErrorCode(),
+                  terminalBoundary.upstreamVerdict(),
+                  opts?.onSyntheticTail,
                 ));
               controller.enqueue(doneFrame(encoder));
             }
@@ -588,8 +662,8 @@ export function relaySseWithFailedTail(
             // Leading blank line terminates a partial SSE block so the failed frame parses cleanly.
             const refusalCode = terminalBoundary.upstreamRefusalCode();
             const refusalMessage = terminalBoundary.upstreamError();
-            controller.enqueue(refusalCode !== undefined && refusalMessage !== undefined
-              ? refusalFailedTailFrame(encoder, refusalMessage, refusalCode, opts?.maskCredential)
+            controller.enqueue((refusalCode !== undefined || terminalBoundary.recognizedBareError()) && refusalMessage !== undefined
+              ? refusalFailedTailFrame(encoder, refusalMessage, refusalCode, opts?.maskCredential, terminalBoundary.upstreamErrorType(), terminalBoundary.upstreamErrorCode(), terminalBoundary.upstreamVerdict(), opts?.onSyntheticTail)
               : failedTailFrame(encoder, err, opts?.maskCredential));
           }
           controller.close();
@@ -603,219 +677,10 @@ export function relaySseWithFailedTail(
       else upstream.abort(reason);
       reader.cancel(reason).catch(() => {});
     },
-  });
+  }, pacedQueuingStrategy(body)));
 }
 
 export { nextSseBlock, sseDataPayload } from "./sse-payload-rewrite";
-
-type JsonRecord = Record<string, unknown>;
-
-function asJsonRecord(value: unknown): JsonRecord | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as JsonRecord
-    : null;
-}
-
-function stringField(record: JsonRecord | null, key: string): string | undefined {
-  const value = record?.[key];
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-/**
- * Return a high-confidence policy error carried by an upstream terminal shape.
- * Deliberately inspect structured error fields and known refusal copy only — a
- * bare `cyber_policy` token in an unrelated payload is not sufficient.
- */
-function cyberPolicyTerminalError(parsed: unknown): { message: string; type?: string } | undefined {
-  const root = asJsonRecord(parsed);
-  if (!root) return undefined;
-  const response = asJsonRecord(root.response);
-  const candidates = [
-    asJsonRecord(root.error),
-    asJsonRecord(root.last_error),
-    asJsonRecord(response?.error),
-    asJsonRecord(response?.incomplete_details),
-    root,
-    response,
-  ];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    if (isCyberPolicyCode(stringField(candidate, "code"))) {
-      return {
-        message: stringField(candidate, "message")
-          ?? CYBER_POLICY_FALLBACK_MESSAGE,
-        ...(stringField(candidate, "type") ? { type: stringField(candidate, "type") } : {}),
-      };
-    }
-  }
-  for (const candidate of candidates) {
-    const message = stringField(candidate, "message");
-    if (message && isCyberPolicyMessage(message)) {
-      return {
-        message,
-        ...(stringField(candidate, "type") ? { type: stringField(candidate, "type") } : {}),
-      };
-    }
-  }
-  return undefined;
-}
-
-function parseSsePayload(payload: string): unknown | undefined {
-  if (payload === "[DONE]") return undefined;
-  try {
-    return JSON.parse(payload);
-  } catch {
-    return undefined;
-  }
-}
-
-function isPolicyRewriteType(parsed: unknown): boolean {
-  const type = asJsonRecord(parsed)?.type;
-  return type === "response.failed" || type === "response.incomplete" || type === "error";
-}
-
-/**
- * Codex emits its safety-buffering hint in the SSE body as well as in headers:
- * a `response.metadata` event whose `metadata.type` is `safety_buffering`, or a
- * `safety_buffering` field on another event. The metadata event is dropped whole;
- * the field is stripped so the carrying event is otherwise relayed unchanged.
- */
-function codexSafetyBufferingBlockAction(parsed: unknown): "keep" | "drop" | "strip" {
-  const root = asJsonRecord(parsed);
-  if (!root) return "keep";
-  if (root.type === "response.metadata") {
-    const metadata = asJsonRecord(root.metadata);
-    if (metadata?.type === "safety_buffering") return "drop";
-  }
-  return Object.hasOwn(root, "safety_buffering") ? "strip" : "keep";
-}
-
-function stripCodexSafetyBufferingField(block: string, parsed: unknown): string {
-  const root = asJsonRecord(parsed);
-  if (!root) return block;
-  const { safety_buffering: _safetyBuffering, ...rest } = root;
-  return replaceSseDataPayload(block, JSON.stringify(rest));
-}
-
-function rewritePolicyTerminalBlock(block: string, payload: string): string {
-  const rewritten = replaceSseDataPayload(block, payload);
-  const { newline, lines } = splitSseBlock(rewritten);
-  let eventRewritten = false;
-  const withEvent = lines.map(line => {
-    if (!eventRewritten && line.startsWith("event:")) {
-      eventRewritten = true;
-      return "event: response.failed";
-    }
-    return line;
-  });
-  if (!eventRewritten) withEvent.unshift("event: response.failed");
-  return withEvent.join(newline);
-}
-
-function policyFailurePayload(policyError: { message: string; type?: string }, parsed: unknown): string {
-  const error = {
-    type: cyberPolicyErrorType(policyError.type),
-    code: CYBER_POLICY_ERROR_CODE,
-    message: redactSecretString(policyError.message).slice(0, MAX_TAIL_ERROR_MESSAGE_CHARS),
-  };
-  const root = asJsonRecord(parsed);
-  const originalResponse = asJsonRecord(root?.response);
-  const preservedResponse = Object.fromEntries(
-    Object.entries(originalResponse ?? {}).filter(([key]) => key !== "incomplete_details"),
-  );
-  const response = {
-    ...preservedResponse,
-    status: "failed",
-    error,
-    last_error: error,
-    retryable: false,
-  };
-  // Responses event metadata such as sequence_number is normally top-level.
-  // Keep it (and any other non-error, non-response fields) while replacing only
-  // the protocol type and error envelope.
-  const preservedRoot = root
-    ? Object.fromEntries(Object.entries(root).filter(([key]) => (
-      key !== "type"
-      && key !== "response"
-      && key !== "error"
-      && key !== "last_error"
-      && key !== "retryable"
-    )))
-    : {};
-  return JSON.stringify({
-    ...preservedRoot,
-    type: "response.failed",
-    retryable: false,
-    response,
-  });
-}
-
-export function adapterEofIncompleteFrame(encoder: TextEncoder): Uint8Array {
-  return encoder.encode(`event: response.incomplete\ndata: ${ADAPTER_EOF_INCOMPLETE_PAYLOAD}\n\n`);
-}
-
-export function doneFrame(encoder: TextEncoder): Uint8Array {
-  return encoder.encode(DONE_SSE_FRAME_TEXT);
-}
-
-export function terminalStatusFromSsePayload(payload: string): ResponsesTerminalStatus | null {
-  if (payload === "[DONE]") return null;
-  return terminalStatusFromParsed(parseSsePayload(payload));
-}
-
-/** True when a native Responses SSE payload carries the FIRST kind of non-empty model output. */
-export function isFirstOutputSsePayload(payload: string | null): boolean {
-  if (!payload || payload === "[DONE]") return false;
-  try {
-    return firstOutputFromParsed(JSON.parse(payload));
-  } catch {
-    return false;
-  }
-}
-
-export function firstOutputFromParsed(parsed: unknown): boolean {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  const event = parsed as { type?: unknown; delta?: unknown };
-  return (event.type === "response.output_text.delta"
-    || event.type === "response.reasoning_summary_text.delta"
-    || event.type === "response.reasoning_text.delta"
-    || event.type === "response.function_call_arguments.delta"
-    || event.type === "response.custom_tool_call_input.delta")
-    && typeof event.delta === "string"
-    && event.delta.length > 0;
-}
-
-function createFirstOutputReporter(onFirstOutput?: () => void): {
-  payload: (payload: string | null) => void;
-  parsed: (parsed: unknown) => void;
-} {
-  let reported = false;
-  const report = (isFirst: boolean) => {
-    if (reported || !isFirst) return;
-    reported = true;
-    try { onFirstOutput?.(); } catch { /* metrics must not break the stream */ }
-  };
-  return {
-    payload: payload => report(isFirstOutputSsePayload(payload)),
-    parsed: parsed => report(firstOutputFromParsed(parsed)),
-  };
-}
-
-export function terminalStatusFromParsed(parsed: unknown): ResponsesTerminalStatus | null {
-  const type = asJsonRecord(parsed)?.type;
-  switch (type) {
-    case "response.completed":
-      return "completed";
-    case "response.failed":
-      return "failed";
-    case "response.incomplete":
-      return cyberPolicyTerminalError(parsed) ? "failed" : "incomplete";
-    case "error":
-      return cyberPolicyTerminalError(parsed) ? "failed" : null;
-    default:
-      return null;
-  }
-}
 
 /** Extract the response object from a `response.completed` SSE payload, or null. */
 export function completedResponseFromSsePayload(payload: string): { id?: unknown; output?: unknown; status?: unknown } | null {
@@ -833,7 +698,7 @@ export function completedResponseFromParsedEvent(
   json: unknown,
 ): { id?: unknown; output?: unknown; status?: unknown } | null {
   if (!json || typeof json !== "object" || Array.isArray(json)
-    || (json as { type?: unknown }).type !== "response.completed") return null;
+    || (json as { type?: unknown }).type !== "response.completed" || responsesCompletionError(json) != null) return null;
   const response = (json as { response?: unknown }).response;
   if (!response || typeof response !== "object" || Array.isArray(response)) return null;
   return response as { id?: unknown; output?: unknown; status?: unknown };
@@ -861,6 +726,7 @@ export function trackSseForRequestLog(
     onTerminal: reportTerminal,
     logCtx,
     onFirstOutput,
+    collectUsage: () => logCtx?.clientSseUsageAlreadyInspected !== true,
   });
 
   return new ReadableStream<Uint8Array>({
@@ -907,11 +773,7 @@ export function responseWithDeferredRequestLog(
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   inspectionSource?: string,
 ): Response {
-  // A synthetic 429 is a transport verdict, not evidence that the provider declined the turn.
-  if (isReplayRefusalResponse(response)) {
-    logCtx.causeHint = "transport-ambiguous";
-    logCtx.terminalSource = "synthetic";
-  }
+  recordSyntheticReplayRefusal(logCtx, response);
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (isUsageDebugEnabled() && !logCtx.usageDebugContentType && contentType) {
     logCtx.usageDebugContentType = contentType;
@@ -942,6 +804,7 @@ export function responseWithDeferredRequestLog(
           // Preserve wire status; request history follows the adjacent SSE
           // convention for a client cancellation or upstream read failure.
           const status = reason === "cancel" ? 499 : reason === "read_error" ? 502 : response.status;
+          if (reason === "eof") logCtx.errorCode = proxyErrorCode(response) ?? logCtx.errorCode;
           addFinalRequestLog(requestId, start, logCtx, status, {
             ...(reason === "eof" && logCtx.observedTerminalStatus
               ? { terminalStatus: logCtx.observedTerminalStatus }
@@ -962,6 +825,7 @@ export function responseWithDeferredRequestLog(
     if (isUsageDebugEnabled() && logCtx.usageDebugBodyKind === undefined) {
       logCtx.usageDebugBodyKind = response.body ? "other" : "none";
     }
+    logCtx.errorCode = proxyErrorCode(response) ?? logCtx.errorCode;
     addFinalRequestLog(requestId, start, logCtx, response.status, { closeReason: "non_stream" }, addLog);
     return response;
   }
@@ -1111,6 +975,8 @@ export type SseInspector = {
 export type SseInspectorHandlers = {
   onTerminal?: (status: ResponsesTerminalStatus, httpStatusOverride?: number) => void;
   logCtx?: RequestLogContext;
+  /** Client-side reinspection leaves usage to the native raw-body observer. */
+  collectUsage?: boolean | (() => boolean);
   onCompletedResponse?: (response: { id?: unknown; output?: unknown; status?: unknown }) => void;
   /** A reconstructed snapshot for any valid terminal kind; unlike persistence, includes failures. */
   onTerminalResponse?: (
@@ -1134,6 +1000,8 @@ export type SseInspectorHandlers = {
    * with an empty `output`.
    */
   onParsedPayload?: (payload: unknown) => void;
+  /** Opt-in access to the original bounded frame before payload classification. */
+  onFrame?: (frame: string) => void;
   /**
    * A complete data payload that did not parse as a JSON event, `[DONE]` included.
    *
@@ -1181,6 +1049,9 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
   let decoder: TextDecoder | null = new TextDecoder();
   let reported = false;
   let sawTerminal = false;
+  // A later completion after a provider verdict cannot become continuation state.
+  let completionBlocked = false;
+  const classifyTerminal = createTerminalStatusTracker();
   let disposed = false;
   let delimiterTail: Uint8Array = EMPTY_BYTES;
   let pendingLineFeed = false;
@@ -1330,7 +1201,8 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
       }
     }
     if (!reported && handlers.logCtx) {
-      inspectResponseLogSsePayloadParsed(handlers.logCtx, payload, parsed);
+      const collectUsage = typeof handlers.collectUsage === "function" ? handlers.collectUsage() : handlers.collectUsage;
+      inspectResponseLogSsePayloadParsed(handlers.logCtx, payload, parsed, collectUsage);
     }
     // Before any terminal handling: a consumer deciding on the whole turn must observe this
     // payload even when the terminal snapshot that follows no longer mentions it.
@@ -1343,7 +1215,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
       try { handlers.onOpaquePayload(payload); } catch { /* inspection must never throw into the pump */ }
     }
     reportFirstOutput.parsed(parsed);
-    const status = terminalStatusFromParsed(parsed);
+    const status = classifyTerminal(parsed);
     type ParsedSseEvent = { type?: unknown; output_index?: unknown; item?: unknown; response?: unknown };
     const parsedEvent = parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? parsed as ParsedSseEvent
@@ -1437,6 +1309,12 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     const policyTerminal = status === "failed"
       && isPolicyRewriteType(parsed)
       && cyberPolicyTerminalError(parsed) !== undefined;
+    // A first failed bare event has already ended the client stream, including a replay veto.
+    // Later completion frames may still reach the raw inspection branch in the same chunk.
+    if (!sawTerminal && status === "failed"
+      && (policyTerminal || parsedEvent?.type === "response.completed" || parsedEvent?.type === "error" || isUntypedBareUpstreamError(parsed))) {
+      completionBlocked = true;
+    }
     if (status) sawTerminal = true;
     try {
       if (!reported && handlers.onTerminal && status) {
@@ -1447,7 +1325,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
         }
         handlers.onTerminal(status, policyTerminal ? 400 : undefined);
       }
-      if (status === "completed" && reconstructedTerminalResponse && handlers.onCompletedResponse) {
+      if (status === "completed" && !completionBlocked && reconstructedTerminalResponse && handlers.onCompletedResponse) {
         handlers.onCompletedResponse(reconstructedTerminalResponse);
       }
       if (status && reconstructedTerminalResponse && handlers.onTerminalResponse) {
@@ -1467,6 +1345,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     const frame = takeCandidate();
     if (reported && !handlers.onCompletedResponse && !handlers.onTerminalResponse) return;
     const decoded = decoder!.decode(frame);
+    try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
     scanPayload(sseDataPayload(decoded), sourceBytes);
   };
 
@@ -1524,6 +1403,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
         if (!discardingOversizedFrame && candidateBytes > 0 && !reported) {
           const sourceBytes = candidateBytes;
           const decoded = decoder!.decode(takeCandidate());
+          try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
           scanPayload(decoded.trim() ? sseDataPayload(decoded) : null, sourceBytes);
         }
       } finally {
@@ -1713,14 +1593,13 @@ export function consumeForInspection(
   options?: InspectionConsumerOptions,
 ): void {
   const reader = body.getReader();
-  let bareUpstreamError: string | undefined;
+  let bareEvidence: BareUpstreamEvidence | undefined;
   const inspector = (options?.inspectorFactory ?? createSseInspector)({
     onTerminal,
     logCtx,
     onCompletedResponse,
     onParsedPayload: payload => {
-      const message = boundedBareUpstreamErrorMessage(payload);
-      if (message !== undefined) bareUpstreamError = message;
+      bareEvidence = reduceBareUpstreamEvidence(bareEvidence, payload);
       options?.onParsedPayload?.(payload);
     },
     onFirstOutput,
@@ -1736,8 +1615,9 @@ export function consumeForInspection(
     onCleanEof: () => {
       if (!inspector.reported()) {
         if (logCtx) logCtx.terminalSource = "synthetic";
-        if (bareUpstreamError !== undefined) {
-          onTerminal("failed", httpStatusForRequestLogTerminal("failed", logCtx));
+        if (bareEvidence !== undefined) {
+          // Without a request row, the verdict still carries the status every other reader uses.
+          onTerminal("failed", logCtx ? httpStatusForRequestLogTerminal("failed", logCtx) : bareEvidence.verdict.terminalStatus);
         } else {
           onTerminal("incomplete");
         }
@@ -1754,9 +1634,14 @@ export function consumeForInspection(
           // A truncated 200 body must not meter as a success the client never
           // received; the router's equivalent turn carries 502 + streamAborted
           // (codex-router #139).
-          if (logCtx.activeAttempt) logCtx.activeAttempt.streamAborted = true;
+          const verdict = bareEvidence?.verdict;
+          if (logCtx.activeAttempt && !verdict?.refusalCode && verdict?.httpStatus === undefined) logCtx.activeAttempt.streamAborted = true;
         }
-        onTerminal("failed", 502);
+        const verdict = bareEvidence?.verdict;
+        // The request log already reduced the same evidence into terminalHttpStatus. Falling back
+        // to the verdict keeps the two readers aligned when one has not observed the frame yet.
+        onTerminal("failed", verdict?.httpStatus !== undefined
+          ? (logCtx?.terminalHttpStatus ?? verdict.httpStatus) : 502);
       }
     },
   });
@@ -1810,6 +1695,7 @@ const PASSTHROUGH_DROP_HEADERS: ReadonlySet<string> = new Set([
   "te",
   "trailer",
   "upgrade",
+  ESTIMATED_USAGE_HEADER,
 ]);
 
 export interface CodexSafetyBufferingFilterOptions {

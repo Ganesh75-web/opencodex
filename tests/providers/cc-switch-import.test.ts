@@ -17,6 +17,7 @@ import { getAuthStorePath, saveCredential } from "../../src/oauth/store";
 import {
   CC_SWITCH_IMPORT_JOURNAL_FILENAME,
   CcSwitchImportError,
+  isProviderReferencedInConfig,
   METADATA_REFUSED_SENTINEL,
   URL_SYNTAX_REFUSED_SENTINEL,
   parseCodexTomlBytes,
@@ -27,6 +28,7 @@ import {
 } from "../../src/providers/cc-switch-import";
 import { cmdProviderCcSwitchImport } from "../../src/cli/provider-cc-switch-import";
 import { readSourceRows } from "../../src/providers/cc-switch-import-source";
+import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 // Runtime-assembled canary so privacy:scan never sees a literal token prefix in the source file.
@@ -108,6 +110,23 @@ afterEach(async () => {
 });
 
 describe("CC-Switch keyless provider import", () => {
+  test("restore keeps a provider an API-key budget names as its provider or in provider/model", () => {
+    const withBudget = (budget: { provider?: string; model?: string }): OcxConfig => ({
+      ...loadConfig(),
+      defaultProvider: "other",
+      providers: {
+        "prov-a": { adapter: "openai-chat", baseUrl: "https://a.example.com/v1" },
+        other: { adapter: "openai-chat", baseUrl: "https://other.example.com/v1" },
+      },
+      apiKeys: [{ id: "key", key: "ocx_data_restorebudget", name: "friend", createdAt: "", budgets: [
+        { id: "b1", metric: "requests", limit: 1, period: "day", ...budget },
+      ] }],
+    });
+    expect(isProviderReferencedInConfig(withBudget({ provider: "prov-a" }), "prov-a")).toBe(true);
+    expect(isProviderReferencedInConfig(withBudget({ model: "prov-a/model" }), "prov-a")).toBe(true);
+    expect(isProviderReferencedInConfig(withBudget({ provider: "other", model: "model" }), "prov-a")).toBe(false);
+  });
+
   test("file identity preserves adjacent NTFS-sized values", () => {
     const path = join(sourceDir, "source.json");
     writeFileSync(path, JSON.stringify({ codex: { providers: {} } }));
@@ -888,7 +907,8 @@ describe("CC-Switch keyless provider import", () => {
         );
       }
     } finally {
-      db.close();
+      // Uncached prepare() statements otherwise defer releasing the Windows file handle.
+      db.close(true);
     }
 
     // Compact JSON placing WORD_CANARY inside bytes 0..15 of the file header AND in secret fields,
@@ -1094,11 +1114,11 @@ describe("CC-Switch keyless provider import", () => {
         expect(cliJsonOut.join("\n")).not.toContain(aliasDbPath);
         expect(JSON.parse(cliJsonOut[0]!)).toMatchObject({ error: "sqlite_hardlink_refused" });
       } finally {
-        writer.close();
+        writer.close(true);
         unlinkSync(aliasDbPath);
       }
     } finally {
-      try { writer.close(); } catch { /* already closed */ }
+      writer.close(true);
     }
 
     // Reopen and checkpoint cleanly (simulating CC-Switch closing/checkpointing); retry now succeeds with updated data.

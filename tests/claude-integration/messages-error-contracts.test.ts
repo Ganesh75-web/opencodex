@@ -2,7 +2,7 @@ import { expect, test, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { repoPath, repoRoot } from "../helpers/repo-root";
-import { OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES, ANTHROPIC_ERROR_TYPES, ANTHROPIC_ERROR_CODES, comboFailureEvidence, markProxyError, isProxyError } from "../../src/lib/client-error-body";
+import { OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES, ANTHROPIC_ERROR_TYPES, ANTHROPIC_ERROR_CODES, CLIENT_ERROR_CONTRACTS, comboFailureEvidence, markProxyError, isProxyError } from "../../src/lib/client-error-body";
 import { ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesUnknownEndpointMessage } from "../../src/lib/messages-error-body";
 import { collectAnthropicMessage, responsesSseToAnthropicSse } from "../../src/claude/outbound";
 import { collectAnthropicMessageResponse, encodeAnthropicMessageSse } from "../../src/protocols/encoders/messages";
@@ -32,8 +32,13 @@ test("only producer identity preserves a local sentence", () => {
 });
 test("literal vocabulary covers the writer families without accepting local bypass types", () => {
   expect(ANTHROPIC_ERROR_TYPES.size).toBe(12);
-  expect(ANTHROPIC_ERROR_CODES.size).toBe(80);
-  for (const code of ["translation_buffer_limit", "context_length_exceeded", "unsupported_feature", "send_budget_exhausted", "desktop_model_mapping_unavailable", "thread_unsupported_request", "upstream_reset_replay_refused", "undeclared_tool_call"]) expect(ANTHROPIC_ERROR_CODES.get(code)).toBe(code);
+  expect(ANTHROPIC_ERROR_CODES.size).toBe(84);
+  for (const code of ["translation_buffer_limit", "context_length_exceeded", "unsupported_feature", "send_budget_exhausted", "desktop_model_mapping_unavailable", "thread_unsupported_request", "upstream_reset_replay_refused", "upstream_response_refused", "undeclared_tool_call", "compaction_loop_detected"]) expect(ANTHROPIC_ERROR_CODES.get(code)).toBe(code);
+  expect(OPENAI_ERROR_CODES.get("upstream_response_refused")).toBe("upstream_response_refused");
+  expect(ANTHROPIC_ERROR_CODES.has("upstream_response_refused_extra")).toBe(false);
+  expect(ownedAnthropicErrorPayload({ status: 429, code: "upstream_response_refused", evidence: { status: 429 } })).toMatchObject({
+    error: { code: "upstream_response_refused", message: CLIENT_ERROR_CONTRACTS.replay_refused },
+  });
   for (const type of ["server_error", "model_not_allowed_for_key", "not_found"]) expect(ANTHROPIC_ERROR_TYPES.has(type)).toBe(false);
   const sourceRows: [string, string[]][] = [
     ["src/server/messages-native.ts", ["send_budget_exhausted", "translation_buffer_limit", "unsupported_feature"]],
@@ -181,10 +186,12 @@ test("C1/C2 ingress constructors have explicit producer rows and local identity"
   expect(local.message).toBe("Claude Desktop model mapping is unavailable; refresh model discovery or reapply the connected hub profile");
 });
 const envelopeWriterRows = [
+  ["src/claude/intercept/listener.ts", 1, "local refusal of a body with too many objects and arrays"],
   ["src/claude/outbound.ts", 6, "shared baseline helpers, original verdict and incomplete/unfinished presentation construction"],
   ["src/protocols/encoders/messages.ts", 4, "original verdict construction and fixed local collection failures"],
   ["src/server/messages-native.ts", 5, "local/evidence legacy formatters, original combo and fold envelopes, owned workflow refusal projection"],
-  ["src/server/claude-messages.ts", 30, "mapped local ingress/bypass constructors, original combo and defensive JSON presentation envelopes"],
+  ["src/server/claude-messages.ts", 31, "mapped local ingress/bypass constructors (including the forced tool_choice refusal and the refusal of a body with too many objects and arrays), original combo and defensive JSON presentation envelopes"],
+  ["src/server/claude-native-passthrough.ts", 1, "native passthrough thread-unsupported error_code annotation, moved out of claude-messages.ts (#9642)"],
   ["src/server/index/serve-options.ts", 4, "fixed endpoint auth/origin bypasses"],
   ["src/server/messages-native-tool-guard.ts", 1, "deferred local guard terminal"],
 ] as const;
@@ -196,12 +203,55 @@ test("W1/W3 envelope writers are covered by explicit dispositions", async () => 
   expect(actual).toEqual(Object.fromEntries(envelopeWriterRows.map(([path, count]) => [path, count])));
   const bypassRows = [
     ["src/claude/message-threads.ts", 2], ["src/server/inbound-body-admission.ts", 4],
-    ["src/server/index.ts", 4], ["src/server/admission-model-scope.ts", 0], ["src/server/workflow-refusal.ts", 1],
+    ["src/server/index.ts", 4], ["src/server/admission-model-scope.ts", 0],
   ] as const;
   for (const [path, count] of bypassRows) {
     const actual = readFileSync(repoPath(path), "utf8").split("\n").filter(line => /type: "error"|error_code|server_busy|server_restarting|package_tree_changed|formatErrorResponse\(/.test(line)).length;
     expect(actual).toBe(count);
   }
+  const workflowWriters = [
+    ["const refusal = formatErrorResponse(", "workflowRefusalResponse", "local workflow denial with workflow header, provenance and log disposition"],
+    ["?? markProxyError(formatErrorResponse(429, SEND_BUDGET_EXHAUSTED_CODE, message));", "adapterSendBudgetRefusal", "independent adapter send-budget denial with synthetic attribution and local provenance"],
+  ] as const;
+  const workflowSource = readFileSync(repoPath("src/server/workflow-refusal.ts"), "utf8");
+  const actualWorkflowWriters = workflowSource.split("\n").filter(line => /type: "error"|error_code|server_busy|server_restarting|package_tree_changed|formatErrorResponse\(/.test(line)).map(line => line.trim());
+  expect(actualWorkflowWriters).toEqual(workflowWriters.map(([call]) => call));
+  for (const [call, producer, disposition] of workflowWriters) {
+    expect(disposition.length).toBeGreaterThan(0);
+    const body = workflowSource.split(`export function ${producer}(`)[1]?.split("\n}")[0];
+    expect(body).toContain(call);
+  }
+});
+
+test("workflow and adapter budget writers keep distinct local refusal dispositions", async () => {
+  const { workflowRefusalResponse, adapterSendBudgetRefusal, carryWorkflowRefusal } = await import("../../src/server/workflow-refusal");
+  const { isNonReplayableResponse } = await import("../../src/lib/upstream-retry");
+  const header = "x-opencodex-local-refusal";
+  const workflowLog = { model: "fixture", provider: "fixture" };
+  const workflow = workflowRefusalResponse("workflow-sends-exhausted", workflowLog);
+  expect(workflow.status).toBe(429);
+  expect(isProxyError(workflow)).toBe(true);
+  expect(isNonReplayableResponse(workflow)).toBe(true);
+  expect(workflow.headers.get(header)).toBe("workflow_sends_exhausted");
+  expect(workflow.headers.get("access-control-expose-headers")).toBe(header);
+  expect(workflowLog).toMatchObject({ terminalSource: "synthetic", errorCode: "workflow_sends_exhausted" });
+  expect((await workflow.json()).error.code).toBe("rate_limit_exceeded");
+  const projected = carryWorkflowRefusal(workflow, new Response());
+  expect(isProxyError(projected)).toBe(true);
+  expect(projected.headers.get(header)).toBe("workflow_sends_exhausted");
+
+  const adapterLog = { model: "fixture", provider: "fixture" };
+  const adapter = adapterSendBudgetRefusal(adapterLog, undefined, "Local send budget exhausted");
+  expect(adapter.status).toBe(429);
+  expect(isProxyError(adapter)).toBe(true);
+  expect(isNonReplayableResponse(adapter)).toBe(false);
+  expect(adapter.headers.get(header)).toBeNull();
+  expect(adapterLog).toMatchObject({ terminalSource: "synthetic" });
+  expect((await adapter.json()).error).toMatchObject({ type: "rate_limit_error", code: "request_send_budget_exhausted", message: "Local send budget exhausted" });
+  const forged = new Response(null, { headers: { [header]: "workflow_sends_exhausted" } });
+  const rejected = carryWorkflowRefusal(forged, new Response());
+  expect(rejected.headers.get(header)).toBeNull();
+  expect(isProxyError(rejected)).toBe(false);
 });
 
 const nativeFailRows = [

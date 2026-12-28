@@ -1,5 +1,6 @@
 import { configuredAnthropicInstance, isAnthropicOAuthInstance } from "../providers/anthropic-instance";
 import { parseQuotaFailureCode, parseQuotaUnknownReason, type QuotaFailureCode, type QuotaUnknownReason, type ProviderQuota, type AccountQuotaMode } from "../providers/quota-types";
+import { parseWeeklyWindowConflicts, type WeeklyWindowConflict } from "../codex/quota-window-conflict";
 /**
  * Data-access layer for `ocx account` (issue #180) — live-proxy HTTP client and
  * per-family account readers. Kept separate from account.ts (command handlers)
@@ -17,6 +18,8 @@ import { projectAccountHealth } from "./account-next-actions";
 import type { OAuthHealthLabel } from "../oauth/health";
 
 import { accountPauseDetailsSchema } from "../config/schema/account-auto-pause";
+import type { CodexCredits } from "../codex/credits";
+import type { CodexSpendableCredits } from "../codex/quota-types";
 export type AccountType = "codex" | "oauth" | "api-key";
 
 export interface AccountRow {
@@ -41,7 +44,10 @@ export interface AccountRow {
   healthAction?: string;
   /** Explicit paid-credit consent, reported only when supplied by the Codex API. */
   creditsAfterLimit?: boolean;
+  /** Display-only Codex credit observation, reported when `showCodexCredits` is enabled. */
+  credits?: CodexCredits;
   needsReauthReason?: "verify_account";
+  needsReauthCause?: "tos_violation";
   autoSelectable?: boolean;
   skipReason?: "paused" | "needs_reauth" | "suspended" | "cooldown" | "quota_exhausted";
   selectionExcludedReason?: "plan_excluded";
@@ -57,6 +63,8 @@ export interface AccountRow {
   quotaRefresh?: CodexQuotaRefreshOutcome;
   quotaUnavailable?: boolean;
   quotaFailure?: QuotaFailureCode;
+  /** Live weekly windows a Codex pool account reported in contradiction (#8574). */
+  weeklyQuotaConflicts?: WeeklyWindowConflict[];
   /** Why the balance is unknown (#8397); reasons this CLI does not know are dropped. */
   quotaUnknownReason?: QuotaUnknownReason;
   /** When the server last read this balance, success or failure (epoch ms). */
@@ -87,7 +95,11 @@ export interface StageLeaseClock {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 }
 
+import type { AntigravityRiskSeams } from "../oauth/antigravity-risk";
+
 export interface AccountDeps {
+  /** Test seams for the Google Antigravity acknowledgement (agent detection, prompt visibility). */
+  antigravityRisk?: AntigravityRiskSeams;
   /** Test injection: skip findLiveProxy and call the API at this base URL. */
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -308,7 +320,10 @@ export interface CodexQuotaDto {
   /** Sub-day burst window, when upstream declares one (#1791). */
   shortPercent?: number;
   shortResetAt?: number;
+  shortObservedAt?: number;
   shortWindowSeconds?: number;
+  /** Spendable usage credits carried on Codex stored quota snapshots. */
+  credits?: CodexSpendableCredits | null;
 }
 
 export interface ProviderQuotaWindowDto {
@@ -352,15 +367,41 @@ interface CodexAccountDto {
   needsReauth?: boolean;
   selectionExcludedReason?: "plan_excluded";
   selectionExcludedPlan?: string;
+  weeklyQuotaConflicts?: unknown;
   health?: { reason?: string };
   healthLabel?: unknown;
   creditsAfterLimit?: unknown;
+  credits?: unknown;
   priority?: number;
   autoSwitchThresholdOverride?: number | null;
   quota?: CodexQuotaDto | null;
   quotaRefresh?: unknown;
   paused?: boolean;
   pauseDetails?: import("../types/account-auto-pause").AccountPauseDetails;
+}
+
+function projectSpendableCredits(raw: unknown): CodexSpendableCredits | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.observedAt !== "number" || !Number.isFinite(value.observedAt)) return undefined;
+  const out: CodexSpendableCredits = { observedAt: value.observedAt };
+  if (typeof value.hasCredits === "boolean") out.hasCredits = value.hasCredits;
+  if (typeof value.unlimited === "boolean") out.unlimited = value.unlimited;
+  if (typeof value.balance === "number" && Number.isFinite(value.balance)) out.balance = value.balance;
+  if (typeof value.overageLimitReached === "boolean") out.overageLimitReached = value.overageLimitReached;
+  if (typeof value.allowed === "boolean") out.allowed = value.allowed;
+  return out;
+}
+
+function projectCodexCredits(raw: unknown): CodexCredits | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const out: CodexCredits = {};
+  if (typeof value.hasCredits === "boolean") out.hasCredits = value.hasCredits;
+  if (typeof value.unlimited === "boolean") out.unlimited = value.unlimited;
+  if (typeof value.overageLimitReached === "boolean") out.overageLimitReached = value.overageLimitReached;
+  if (typeof value.balance === "string" && /^\d+(\.\d+)?$/.test(value.balance.trim())) out.balance = value.balance.trim();
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function projectQuota(quota: CodexQuotaDto | null | undefined): CodexQuotaDto | null {
@@ -372,10 +413,23 @@ function projectQuota(quota: CodexQuotaDto | null | undefined): CodexQuotaDto | 
   // operand was unreachable and a 5h-only account rendered as unknown (#2703). A projection
   // that silently drops a field its own type declares is worse than one that never had it:
   // the type checks, the renderer looks correct, and only the output is wrong.
-  for (const key of ["fiveHourPercent", "fiveHourResetAt", "weeklyPercent", "monthlyPercent", "weeklyResetAt", "monthlyResetAt", "shortPercent", "shortResetAt", "shortWindowSeconds"] as const) {
+  for (const key of ["fiveHourPercent", "fiveHourResetAt", "weeklyPercent", "monthlyPercent", "weeklyResetAt", "monthlyResetAt", "shortPercent", "shortResetAt", "shortObservedAt", "shortWindowSeconds"] as const) {
     if (typeof quota[key] === "number" && Number.isFinite(quota[key])) projected[key] = quota[key];
   }
+  const credits = projectSpendableCredits(quota.credits);
+  if (credits) projected.credits = credits;
   return projected;
+}
+
+const cachedStatusQuotas = new WeakMap<AccountRow, CodexQuotaDto>();
+
+/**
+ * Cached Codex quota snapshot attached when `/api/codex-auth/accounts` already returned one
+ * on a non-`--quota` read (`list openai`, `current openai`). Kept off the serialized row so
+ * default JSON envelopes and the opt-in QUOTA column stay unchanged.
+ */
+export function cachedStatusQuota(row: AccountRow): (CodexQuotaDto & Partial<ProviderQuota>) | undefined {
+  return cachedStatusQuotas.get(row);
 }
 
 export async function fetchCodexRows(
@@ -413,40 +467,52 @@ export async function fetchCodexRows(
     ? activeRes.json.autoSwitchThreshold
     : undefined;
   const accounts = Array.isArray(accountsRes.json.accounts) ? accountsRes.json.accounts as CodexAccountDto[] : [];
-  const rows = accounts.map(a => ({
-    provider: "openai",
-    type: "codex" as const,
-    id: a.id,
-    slotId: a.id,
-    slotKind: a.id === "__main__" ? "native-main" as const : "pool" as const,
-    ...(a.slotId === a.id && typeof a.upstreamAccountKey === "string"
-      && /^uai1_[0-9a-f]{64}$/.test(a.upstreamAccountKey)
-      ? { upstreamAccountKey: a.upstreamAccountKey } : {}),
-    label: a.alias ?? a.plan ?? a.email,
-    email: a.email,
-    plan: a.plan,
-    active: a.id === activeId,
-    needsReauth: a.needsReauth,
-    ...projectAccountHealth(a, "openai", a.id),
-    ...(typeof a.creditsAfterLimit === "boolean" ? { creditsAfterLimit: a.creditsAfterLimit } : {}),
-    ...(a.selectionExcludedReason === "plan_excluded" ? {
-      selectionExcludedReason: "plan_excluded" as const,
-      ...(typeof a.selectionExcludedPlan === "string" ? { selectionExcludedPlan: a.selectionExcludedPlan } : {}),
-    } : {}),
-    ...(a.health?.reason === "validation_pending" ? { validationPending: true } : {}),
-    priority: typeof a.priority === "number" ? a.priority : 0,
-    autoSwitchThresholdOverride: typeof a.autoSwitchThresholdOverride === "number"
-      ? a.autoSwitchThresholdOverride
-      : null,
-    paused: a.paused === true,
-    // Unknown display details are dropped defensively; the pause state above is retained.
-    pauseDetails: accountPauseDetailsSchema.safeParse(a.pauseDetails).data,
-    ...(includeQuota ? {
-      quota: projectQuota(a.quota),
-      quotaRefresh: projectCodexQuotaRefreshOutcome(a.quotaRefresh),
-    } : {}),
-  }));
+  const rows = accounts.map(a => {
+    const projectedQuota = projectQuota(a.quota);
+    const row: AccountRow = {
+      provider: "openai",
+      type: "codex" as const,
+      id: a.id,
+      slotId: a.id,
+      slotKind: a.id === "__main__" ? "native-main" as const : "pool" as const,
+      ...(a.slotId === a.id && typeof a.upstreamAccountKey === "string"
+        && /^uai1_[0-9a-f]{64}$/.test(a.upstreamAccountKey)
+        ? { upstreamAccountKey: a.upstreamAccountKey } : {}),
+      label: a.alias ?? a.plan ?? a.email,
+      email: a.email,
+      plan: a.plan,
+      active: a.id === activeId,
+      needsReauth: a.needsReauth,
+      ...projectAccountHealth(a, "openai", a.id),
+      ...(typeof a.creditsAfterLimit === "boolean" ? { creditsAfterLimit: a.creditsAfterLimit } : {}),
+      ...(projectCodexCredits(a.credits) ? { credits: projectCodexCredits(a.credits) } : {}),
+      ...(a.selectionExcludedReason === "plan_excluded" ? {
+        selectionExcludedReason: "plan_excluded" as const,
+        ...(typeof a.selectionExcludedPlan === "string" ? { selectionExcludedPlan: a.selectionExcludedPlan } : {}),
+      } : {}),
+      ...(a.health?.reason === "validation_pending" ? { validationPending: true } : {}),
+      priority: typeof a.priority === "number" ? a.priority : 0,
+      autoSwitchThresholdOverride: typeof a.autoSwitchThresholdOverride === "number"
+        ? a.autoSwitchThresholdOverride
+        : null,
+      paused: a.paused === true,
+      // Unknown display details are dropped defensively; the pause state above is retained.
+      pauseDetails: accountPauseDetailsSchema.safeParse(a.pauseDetails).data,
+      ...(includeQuota ? {
+        quota: projectedQuota,
+        quotaRefresh: projectCodexQuotaRefreshOutcome(a.quotaRefresh),
+        ...weeklyQuotaConflictsField(a.weeklyQuotaConflicts),
+      } : {}),
+    };
+    if (!includeQuota && projectedQuota) cachedStatusQuotas.set(row, projectedQuota);
+    return row;
+  });
   return { rows, activeId, autoSwitchThreshold, status: 200 };
+}
+
+function weeklyQuotaConflictsField(value: unknown): { weeklyQuotaConflicts?: WeeklyWindowConflict[] } {
+  const weeklyQuotaConflicts = parseWeeklyWindowConflicts(value);
+  return weeklyQuotaConflicts ? { weeklyQuotaConflicts } : {};
 }
 
 interface OAuthAccountDto {
@@ -461,6 +527,7 @@ interface OAuthAccountDto {
   pauseDetails?: import("../types/account-auto-pause").AccountPauseDetails;
   autoSwitchThresholdOverride?: number | null;
   needsReauthReason?: "verify_account";
+  needsReauthCause?: "tos_violation";
   autoSelectable?: boolean;
   skipReason?: unknown;
   /** Always sent by the management route; explicitly `null` when the tier is unknown. */
@@ -507,6 +574,7 @@ async function fetchOAuthRows(
     ...(a.paused === true ? { paused: true, pauseDetails: accountPauseDetailsSchema.safeParse(a.pauseDetails).data } : {}),
     ...(isAnthropicOAuthInstance(name) && Object.hasOwn(a, "autoSwitchThresholdOverride") ? { autoSwitchThresholdOverride: a.autoSwitchThresholdOverride } : {}),
     ...(a.needsReauthReason === "verify_account" ? { needsReauthReason: a.needsReauthReason } : {}),
+    ...(a.needsReauthReason === "verify_account" && a.needsReauthCause === "tos_violation" ? { needsReauthCause: a.needsReauthCause } : {}),
     ...(name === "kiro" && typeof a.autoSelectable === "boolean"
       ? { autoSelectable: a.autoSelectable } : {}),
     ...(name === "kiro" && a.autoSelectable === false && isKiroSkipReason(a.skipReason)

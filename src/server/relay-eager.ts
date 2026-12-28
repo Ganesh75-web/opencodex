@@ -30,6 +30,7 @@ import {
   createSseTerminalOutputBoundary,
   doneFrame,
   failedTailFrame,
+  MAX_INSPECTION_SSE_FRAME_BYTES,
   refusalFailedTailFrame,
   upstreamErrorTailFrame,
 } from "./relay";
@@ -42,6 +43,9 @@ import {
   type SsePayloadRewrite,
 } from "./sse-payload-rewrite";
 import type { TranslatorBudget } from "../lib/translator-budget";
+import { maxSseFramesPerFeed, SseFrameCountLimitError } from "./sse-frame-buffer";
+import type { BareUpstreamError } from "./bare-upstream-error";
+import { carryPacedStream, isPacedStream, PACED_READ_AHEAD_BYTES } from "../lib/paced-stream";
 
 export type EagerRelayHooks = {
   /** Feed one upstream chunk through SSE inspection (createSseInspector.feed). */
@@ -90,6 +94,10 @@ export type EagerRelayOptions = {
   terminalBoundary?: CodexSafetyBufferingFilterOptions;
   /** Mask the selected outbound credential in synthetic failures. */
   maskCredential?: (text: string) => string;
+  /** Redaction for forwarded typed error frames, applied after classification (see relay.ts). */
+  redactForwardedEvidence?: (block: string) => string;
+  /** Receives the exact payload of every synthesized bare-verdict tail (see relaySseWithFailedTail). */
+  onSyntheticTail?: (payload: string, verdict?: BareUpstreamError) => void;
   /** Injectable clock for tests. */
   now?: () => number;
 };
@@ -110,7 +118,8 @@ export function relaySseEagerBounded(
   hooks: EagerRelayHooks,
   opts?: EagerRelayOptions,
 ): ReadableStream<Uint8Array> {
-  const maxQueueBytes = opts?.maxQueueBytes ?? DEFAULT_MAX_QUEUE_BYTES;
+  // A paced source (#8601) queues one chunk for its client instead of the default allowance.
+  const maxQueueBytes = opts?.maxQueueBytes ?? (isPacedStream(body) ? PACED_READ_AHEAD_BYTES : DEFAULT_MAX_QUEUE_BYTES);
   const drainMs = opts?.postCancelDrainMs ?? DEFAULT_DRAIN_MS;
   const drainBytes = opts?.postCancelDrainBytes ?? DEFAULT_DRAIN_BYTES;
   const now = opts?.now ?? Date.now;
@@ -120,7 +129,7 @@ export function relaySseEagerBounded(
   const terminalEncoder = new TextEncoder();
   const adapterEofFrame = adapterEofIncompleteFrame(terminalEncoder);
   const terminalSentinel = doneFrame(terminalEncoder);
-  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary);
+  const terminalBoundary = createSseTerminalOutputBoundary({ ...opts?.terminalBoundary, maskCredential: opts?.maskCredential, redactForwardedEvidence: opts?.redactForwardedEvidence });
   const activeRewrite: SseBlockRewrite | undefined = hooks.rewriteBlocks
     ?? (hooks.rewritePayload ? payloadRewriteAsBlockRewrite(hooks.rewritePayload) : undefined);
   const encodeFailedTail = (error: unknown): Uint8Array | null => {
@@ -131,18 +140,22 @@ export function relaySseEagerBounded(
     }
   };
   /**
-   * Same tail, except that a refusal the boundary already captured outranks the
-   * read failure that followed it — the upstream ended the turn before the
-   * socket did (#5176).
+   * Same tail, except that a bare verdict the boundary already captured outranks the
+   * read failure that followed it — the upstream stated the turn's outcome before the
+   * socket did. A refusal and a recognized class keep their identity; an ordinary
+   * error frame is the provider's own terminal and keeps the transport failure after
+   * it, so a mid-stream reset still reads as `upstream_reset`.
    */
   const encodeTerminalTail = (error: unknown): Uint8Array | null => {
-    const refusalCode = terminalBoundary.upstreamRefusalCode();
-    const refusalMessage = terminalBoundary.upstreamError();
-    if (refusalCode === undefined || refusalMessage === undefined) {
+    const verdict = terminalBoundary.upstreamVerdict();
+    const message = terminalBoundary.upstreamError();
+    if (verdict === undefined || message === undefined
+      || (verdict.refusalCode === undefined && !terminalBoundary.recognizedBareError())) {
       return encodeFailedTail(error);
     }
     try {
-      return refusalFailedTailFrame(terminalEncoder, refusalMessage, refusalCode, opts?.maskCredential);
+      return refusalFailedTailFrame(terminalEncoder, message, verdict.refusalCode,
+        opts?.maskCredential, verdict.errorType, verdict.errorCode, verdict, opts?.onSyntheticTail);
     } catch {
       return null;
     }
@@ -152,13 +165,43 @@ export function relaySseEagerBounded(
   const rewriteBudget = opts?.rewriteBudget;
   let frameBuffer = "";
   let frameBufferBytes = 0;
-  /** Frame complete SSE blocks and rewrite each block's data payload in place. */
-  const rewriteOutbound = (value: Uint8Array): Uint8Array => {
-    let out = "";
-    const fragment = rewriteDecoder!.decode(value, { stream: true });
+  /** Set when the rewrite itself (or its budget) failed, as opposed to the terminal boundary. */
+  let rewriteFault = false;
+  // A block whose delimiter ended in CR at the end of the buffer may still receive its LF in the
+  // next fragment. Like the tee relay's pull stage, consume that late LF instead of treating it as
+  // content, and forward it only when the block produced output.
+  let pendingLineFeed = false;
+  let pendingLineFeedVisible = false;
+  // The boundary now receives one block per feed, so the rewrite stage applies the boundary's
+  // per-chunk frame cap itself. Exceeding it is a framing failure, exactly as when the boundary
+  // framed the whole chunk, never a rewrite failure.
+  const maxFramesPerChunk = maxSseFramesPerFeed(MAX_INSPECTION_SSE_FRAME_BYTES);
+  /**
+   * Frame complete SSE blocks, rewrite each one and feed the result to the terminal boundary,
+   * block by block like the tee path's pull relay. Once the boundary has seen a Responses
+   * terminal, later blocks in the same chunk are dropped unrewritten: a rewrite that throws on
+   * them cannot replace the terminal, and stateful rewrites never observe them.
+   */
+  const rewriteThroughBoundary = (value: Uint8Array): Uint8Array => {
+    const out: Uint8Array[] = [];
+    let fragment = rewriteDecoder!.decode(value, { stream: true });
+    let lateLineFeed = false;
+    if (pendingLineFeed && fragment.length > 0) {
+      pendingLineFeed = false;
+      if (fragment.startsWith("\n")) {
+        fragment = fragment.slice(1);
+        lateLineFeed = pendingLineFeedVisible;
+      }
+    }
     if (rewriteBudget) {
       const nextBytes = frameBufferBytes + rewriteEncoder!.encode(fragment).byteLength;
-      const reservation = rewriteBudget.reserveTransient(nextBytes, { kind: "live_transient" });
+      let reservation: ReturnType<typeof rewriteBudget.reserveTransient>;
+      try {
+        reservation = rewriteBudget.reserveTransient(nextBytes, { kind: "live_transient" });
+      } catch (error) {
+        rewriteFault = true;
+        throw error;
+      }
       try {
         frameBuffer += fragment;
         reservation.commitRetained();
@@ -166,19 +209,40 @@ export function relaySseEagerBounded(
         frameBufferBytes = nextBytes;
       } catch (error) {
         reservation.release();
+        rewriteFault = true;
         throw error;
       }
     } else {
       frameBuffer += fragment;
       frameBufferBytes += value.byteLength;
     }
+    if (lateLineFeed && !terminalBoundary.terminalSeen()) out.push(terminalBoundary.feed(rewriteEncoder!.encode("\n")));
+    let framesThisChunk = 0;
     for (;;) {
+      if (terminalBoundary.terminalSeen()) {
+        frameBuffer = "";
+        break;
+      }
       const next = nextSseBlock(frameBuffer);
       if (!next) break;
-      for (const outBlock of activeRewrite!(next.block)) {
-        out += outBlock + next.delimiter;
+      if (++framesThisChunk > maxFramesPerChunk) {
+        // Like the boundary's framer, discard what remains so no tail flush can deliver it.
+        frameBuffer = "";
+        throw new SseFrameCountLimitError(maxFramesPerChunk);
+      }
+      let outBlocks: readonly string[];
+      try {
+        outBlocks = activeRewrite!(next.block);
+      } catch (error) {
+        rewriteFault = true;
+        throw error;
       }
       frameBuffer = next.rest;
+      pendingLineFeed = next.delimiter.endsWith("\r") && frameBuffer.length === 0;
+      pendingLineFeedVisible = outBlocks.length > 0;
+      let rewritten = "";
+      for (const outBlock of outBlocks) rewritten += outBlock + next.delimiter;
+      if (rewritten.length > 0) out.push(terminalBoundary.feed(rewriteEncoder!.encode(rewritten)));
     }
     if (rewriteBudget) {
       const remaining = rewriteEncoder!.encode(frameBuffer).byteLength;
@@ -187,17 +251,24 @@ export function relaySseEagerBounded(
     } else {
       frameBufferBytes = rewriteEncoder!.encode(frameBuffer).byteLength;
     }
-    return rewriteEncoder!.encode(out);
+    return joinAllUint8Arrays(out);
   };
-  /** Flush any trailing partial block at upstream end (rewrite applied, matching the pull relay). */
+  /**
+   * Flush any trailing partial block at upstream end (rewrite applied, matching the pull relay).
+   * A tail after a terminal the boundary already saw is dropped unrewritten.
+   */
   const flushRewriteTail = (): Uint8Array => {
     if (!activeRewrite) return new Uint8Array(0);
     // Decoder-flushed bytes logically follow everything already decoded.
     let tail = frameBuffer + rewriteDecoder!.decode();
-    const rewritten = activeRewrite(tail);
-    // Multiple emitted blocks must stay separately framed (#893 review);
-    // join places the delimiter only between blocks, never after the last.
-    tail = rewritten.join(tail.includes("\r\n") ? "\r\n\r\n" : "\n\n");
+    if (terminalBoundary.terminalSeen()) {
+      tail = "";
+    } else {
+      const rewritten = activeRewrite(tail);
+      // Multiple emitted blocks must stay separately framed (#893 review);
+      // join places the delimiter only between blocks, never after the last.
+      tail = rewritten.join(tail.includes("\r\n") ? "\r\n\r\n" : "\n\n");
+    }
     frameBuffer = "";
     if (rewriteBudget && frameBufferBytes > 0) {
       rewriteBudget.releaseRetained(frameBufferBytes, { kind: "live_transient" });
@@ -294,20 +365,21 @@ export function relaySseEagerBounded(
         if (upstream.signal.aborted) break;
         if (upstreamDone) {
           hooks.finishInspection();
-          const boundedTail = terminalBoundary.finish();
-          let clientTail = boundedTail;
+          // Rewrite before the terminal boundary, as the tee path composes them: a terminal the
+          // boundary synthesizes is final client output, so no rewrite may project it again.
+          let rewrittenTail: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
           let rewriteFailed = false;
           let rewriteError: unknown;
           if (activeRewrite) {
             try {
-              const rewritten = rewriteOutbound(boundedTail);
-              clientTail = joinUint8Arrays(rewritten, flushRewriteTail());
+              rewrittenTail = flushRewriteTail();
             } catch (error) {
               rewriteFailed = true;
               rewriteError = error;
-              clientTail = new Uint8Array(0);
             }
           }
+          const boundedTail = joinUint8Arrays(rewriteFailed ? new Uint8Array(0) : terminalBoundary.feed(rewrittenTail), terminalBoundary.finish());
+          const clientTail = rewriteFailed ? new Uint8Array(0) : boundedTail;
           if (rewriteFailed) {
             const safeTail = encodeFailedTail(rewriteError);
             if (safeTail && canDeliver()) {
@@ -331,6 +403,8 @@ export function relaySseEagerBounded(
             // A clean 200 EOF without a Responses terminal must be visible to
             // Codex as one incomplete turn, followed by the normal sentinel.
             const upstreamError = terminalBoundary.upstreamError() ?? opts?.upstreamError;
+            // A clean EOF is not a read failure: the winning verdict states the turn's outcome,
+            // so the tail carries it exactly as the request row and account inspector do.
             const upstreamErrorFrame = upstreamError === undefined
               ? adapterEofFrame
               : upstreamErrorTailFrame(
@@ -340,6 +414,8 @@ export function relaySseEagerBounded(
                 opts?.maskCredential,
                 terminalBoundary.upstreamErrorType(),
                 terminalBoundary.upstreamErrorCode(),
+                terminalBoundary.upstreamVerdict(),
+                opts?.onSyntheticTail,
               );
             queuedBytes += upstreamErrorFrame.byteLength + terminalSentinel.byteLength;
             try {
@@ -360,21 +436,27 @@ export function relaySseEagerBounded(
           }
           continue;
         }
-        const terminalBounded = terminalBoundary.feed(value);
+        // Same order as the tee path: client rewrites see upstream frames, and the boundary sees
+        // their result. A boundary-synthesized terminal (an untyped or bare policy refusal) carries a
+        // local retryable:false that a later rewrite would misread as an upstream replay veto.
         let outbound: Uint8Array;
         if (activeRewrite) {
           try {
-            outbound = rewriteOutbound(terminalBounded);
+            rewriteFault = false;
+            outbound = rewriteThroughBoundary(value);
           } catch (error) {
             // Preserve the first rewrite failure across the teardown flush. A
             // second empty flush may succeed, but the terminal bytes still
             // must not bypass the failed rewrite or become DONE-only output.
-            priorRewriteFailure = true;
-            priorRewriteError = error;
+            // A boundary failure stays a read/framing failure, as before.
+            if (rewriteFault) {
+              priorRewriteFailure = true;
+              priorRewriteError = error;
+            }
             throw error;
           }
         } else {
-          outbound = terminalBounded;
+          outbound = terminalBoundary.feed(value);
         }
         if (outbound.byteLength > 0) {
           queuedBytes += outbound.byteLength;
@@ -412,8 +494,23 @@ export function relaySseEagerBounded(
       let tailTerminal = false;
       let tailDone = false;
       try { hooks.finishInspection(); } catch { /* preserve the original read failure */ }
+      let rewrittenTail: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+      let rewriteFailed = false;
+      let rewriteError: unknown;
+      if (priorRewriteFailure) {
+        rewriteFailed = true;
+        rewriteError = priorRewriteError;
+      } else if (activeRewrite) {
+        try {
+          rewrittenTail = flushRewriteTail();
+        } catch (error) {
+          rewriteFailed = true;
+          rewriteError = error;
+        }
+      }
       try {
-        boundedTail = terminalBoundary.finish();
+        // The boundary only ever holds rewritten bytes, so finishing it after a failed rewrite is safe.
+        boundedTail = joinUint8Arrays(rewriteFailed ? new Uint8Array(0) : terminalBoundary.feed(rewrittenTail), terminalBoundary.finish());
         tailTerminal = terminalBoundary.terminalSeen();
         tailDone = terminalBoundary.doneSeen();
       } catch {
@@ -421,23 +518,7 @@ export function relaySseEagerBounded(
         // Preserve the original read/framing failure and continue emitting
         // the bounded failed tail instead of letting cleanup throw again.
       }
-      let clientTail: Uint8Array<ArrayBufferLike> = boundedTail;
-      let rewriteFailed = false;
-      let rewriteError: unknown;
-      if (priorRewriteFailure) {
-        rewriteFailed = true;
-        rewriteError = priorRewriteError;
-        clientTail = new Uint8Array(0);
-      } else if (activeRewrite) {
-        try {
-          const rewritten = rewriteOutbound(boundedTail);
-          clientTail = joinUint8Arrays(rewritten, flushRewriteTail());
-        } catch (error) {
-          rewriteFailed = true;
-          rewriteError = error;
-          clientTail = new Uint8Array(0);
-        }
-      }
+      const clientTail: Uint8Array<ArrayBufferLike> = rewriteFailed ? new Uint8Array(0) : boundedTail;
       if (clientTail.byteLength > 0 && canDeliver()) {
         queuedBytes += clientTail.byteLength;
         try { controllerRef?.enqueue(clientTail); } catch { /* client already torn down */ }
@@ -472,7 +553,16 @@ export function relaySseEagerBounded(
           // inspection resynchronized after an oversized frame and observed a
           // later real terminal, it still must not suppress a terminal delivery
           // to the client. Only accounting remains tied to the inspected result.
-          if (!hooks.sawTerminal()) syntheticKind = "failed";
+          if (!hooks.sawTerminal()) {
+            syntheticKind = "failed";
+            // Same predicate as encodeTerminalTail: only a refusal or a provider-stated class
+            // outranks the read failure. An unrecognized verdict keeps the transport-failure
+            // attribution (streamAborted, mid_stream) the tee path also records.
+            const verdict = terminalBoundary.upstreamVerdict();
+            if (verdict !== undefined && (verdict.refusalCode !== undefined || terminalBoundary.recognizedBareError())) {
+              syntheticReason = "upstream_error";
+            }
+          }
           deliveryFallbackSent = true;
           queuedBytes += tail.byteLength;
           try { controllerRef?.enqueue(tail); } catch { /* client already torn down */ }
@@ -511,7 +601,7 @@ export function relaySseEagerBounded(
     }
   };
 
-  return new ReadableStream<Uint8Array>({
+  return carryPacedStream(body, new ReadableStream<Uint8Array>({
     start(controller) {
       controllerRef = controller;
       clientGoneSignal?.addEventListener("abort", markClientGone, { once: true });
@@ -528,7 +618,7 @@ export function relaySseEagerBounded(
     cancel() {
       markClientGone();
     },
-  });
+  }));
 }
 
 function joinUint8Arrays(first: Uint8Array, second: Uint8Array): Uint8Array {
@@ -537,5 +627,19 @@ function joinUint8Arrays(first: Uint8Array, second: Uint8Array): Uint8Array {
   const joined = new Uint8Array(first.byteLength + second.byteLength);
   joined.set(first);
   joined.set(second, first.byteLength);
+  return joined;
+}
+
+/** One allocation for a chunk's boundary output; joining pairwise would recopy it per block. */
+function joinAllUint8Arrays(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!;
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.byteLength;
+  }
   return joined;
 }

@@ -1,5 +1,5 @@
 import { normalizeJevQuotaSummary, type JevQuotaDecisionSummary } from "../combos/jev-quota-config";
-import { JEV_SESSION_PIN_REASONS, type JevSessionPinReason } from "../combos/jev-session-pin-config";
+import { JEV_SESSION_PIN_REASONS, JEV_SESSION_PINNED_REASONS, type JevSessionPinReason } from "../combos/jev-session-pin-config";
 import type { OcxComboDefaultEffort } from "../types";
 import type { PersistedUsageEntry } from "./log";
 import { usageDisplayTotalTokens } from "./totals";
@@ -49,9 +49,12 @@ export interface PersistedJevDecisionV1 {
     outputTokens: number;
     totalTokens: number;
   };
-  /** The turn reused its session pin (#7525); no decision request was sent for it. */
+  /**
+   * The turn reused its session pin (#7525). With `session` no decision request was sent; with
+   * `session_effort` one was sent for the pinned target's effort only.
+   */
   pinned?: true;
-  /** `session` with `pinned`; otherwise why an existing session pin was released. */
+  /** `session` or `session_effort` with `pinned`; otherwise why an existing session pin was released. */
   pinReason?: JevSessionPinReason;
 }
 
@@ -93,7 +96,7 @@ export interface JevStatsResponse {
     decisions: number;
     appliedDecisions: number;
     failOpenDecisions: number;
-    /** Requests that reused a session pin; they are not decisions and add only physical attempts. */
+    /** Requests that reused a session pin, including turns that also made an effort decision. */
     pinnedRequests: number;
     successfulRequests: number;
     requestsWithModelFallback: number;
@@ -199,9 +202,10 @@ export function normalizePersistedJevDecision(value: unknown): PersistedJevDecis
     && (JEV_SESSION_PIN_REASONS as readonly string[]).includes(value.pinReason)
     ? value.pinReason as JevSessionPinReason
     : undefined;
-  // A pinned turn always says so with `session`; any other pairing is not a record this writes.
-  const pinned = value.pinned === true && pinReason === "session";
-  if ((value.pinned === true || pinReason === "session") && !pinned) return undefined;
+  // A pinned turn always says so with a pinned reason; any other pairing is not a record this writes.
+  const pinnedReason = pinReason !== undefined && JEV_SESSION_PINNED_REASONS.includes(pinReason);
+  const pinned = value.pinned === true && pinnedReason;
+  if ((value.pinned === true || pinnedReason) && !pinned) return undefined;
   return {
     version: 1,
     comboId,
@@ -398,15 +402,25 @@ class StreamingJevStatsAccumulator implements JevStatsAccumulator {
     if (entry.status >= 200 && entry.status < 400) {
       this.successfulRequests = saturatingAdd(this.successfulRequests, 1);
     }
-    if (attempts.some(({ provider, model }) => provider !== decision.selected.provider
+    const dropped = (entry.droppedAttempts ?? []).flatMap(group => {
+      const provider = boundedIdentity(group.provider, MAX_TARGET_IDENTITY_CHARS);
+      const model = boundedIdentity(group.model, MAX_TARGET_IDENTITY_CHARS);
+      return provider && model && group.sends > 0 ? [{ provider, model, sends: group.sends }] : [];
+    });
+    if ([...attempts, ...dropped].some(({ provider, model }) => provider !== decision.selected.provider
       || model !== decision.selected.model)) {
       this.requestsWithModelFallback = saturatingAdd(this.requestsWithModelFallback, 1);
     }
     this.addAttempts(attempts);
+    for (const { provider, model, sends } of dropped) {
+      const row = this.rowFor(provider, model);
+      row.attempts = saturatingAdd(row.attempts, sends);
+      this.modelAttempts = saturatingAdd(this.modelAttempts, sends);
+    }
     if (decision.pinned) {
-      // A session-pinned turn sent no decision request, so it stays out of every decision total.
+      // Pure pin reuse contributes only to the pinned count. Effort decisions also contribute below.
       this.pinnedRequests = saturatingAdd(this.pinnedRequests, 1);
-      return;
+      if (decision.pinReason !== "session_effort") return;
     }
 
     const backend = decision.backend ?? "unknown";
@@ -451,8 +465,9 @@ class StreamingJevStatsAccumulator implements JevStatsAccumulator {
       model.attempts = saturatingAdd(model.attempts, sendCount);
       this.modelAttempts = saturatingAdd(this.modelAttempts, sendCount);
       if (!attempt.usage || (attempt.usageStatus !== "reported" && attempt.usageStatus !== "estimated")) continue;
-      model.measuredAttempts = saturatingAdd(model.measuredAttempts, 1);
-      this.measuredModelAttempts = saturatingAdd(this.measuredModelAttempts, 1);
+      const measured = 1 + (attempt.merged?.attempts ?? 0);
+      model.measuredAttempts = saturatingAdd(model.measuredAttempts, measured);
+      this.measuredModelAttempts = saturatingAdd(this.measuredModelAttempts, measured);
       const inputTokens = finiteToken(attempt.usage.inputTokens);
       const outputTokens = finiteToken(attempt.usage.outputTokens);
       const reasoningTokens = finiteToken(attempt.usage.reasoningOutputTokens);

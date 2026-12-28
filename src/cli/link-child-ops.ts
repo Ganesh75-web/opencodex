@@ -2,6 +2,7 @@ import type { ChildItemState, ChildJob, ChildJobItem, ChildOp } from "../link/ch
 import { CATALOG_FANOUT, CHILD_CODEX_RESTART, CHILD_UPDATES, type ChildPolicyRead } from "../link/child-policy";
 import { CliUsageError, RuntimeApiError, printData, rejectArgs, takeFlag, takeIntegerOption, takeJsonFlag, takeOption } from "./runtime-api";
 import type { LinkCliDeps } from "./link";
+import { parseStrictSemver } from "../lib/strict-semver";
 
 type LinkRequest = <T>(path: string, init: RequestInit, deps: LinkCliDeps) => Promise<T>;
 
@@ -28,9 +29,10 @@ const CONFLICT_MESSAGES: Readonly<Record<string, string>> = {
 /** How long one item may run once it has started: the sum of its runner's own SSH bounds plus a margin. */
 export const CHILD_ITEM_WAIT_MS: Readonly<Record<ChildOp, number>> = {
   observe: 120_000,                 // wp2's value: one 60 s plan probe, one read-only inspection
-  sync: 420_000,                    // platform probe 30 s + two pinned syncs of 180 s
+  sync: 540_000,                    // platform probe 30 s + two pinned syncs of 180 s + one refresh observe (plan 60 s + Desktop check 60 s)
   "restart-codex": 420_000,
-  update: 2_100_000,                // probe 30 s + identity sync 180 s + plan 60 s + apply 900 s + 120 s grace
+  update: 3_000_000,                // probe 30 s + identity sync 180 s + plan 60 s + Desktop check 60 s (#9395)
+                                    // + apply (Desktop 1 740 s, orchestrated at most 900 s) + 120 s grace
                                     // + post-update sync with retry 2 × 360 s + 30 s
 };
 /** Never poll longer than this from submission, queued or not; the Home keeps a finished job one hour. */
@@ -40,9 +42,10 @@ export type LinkChildVerb = "update" | "sync" | "restart-codex";
 export const LINK_CHILD_OPS_USAGE = [
   "  ocx link update (--link-id <id> | --all) --yes [--no-wait] [--json]",
   "  ocx link sync (--link-id <id> | --all) [--no-wait] [--json]",
-  "  ocx link sync --link-id <id> (--restart-app-server-only | --restart-codex --yes) [--no-wait] [--json]",
-  "  ocx link restart-codex --link-id <id> [--scope app-server|codex] --yes [--no-wait] [--json]",
+  "  ocx link sync --link-id <id> (--restart-app-server-only | --restart-codex --yes) [--ignore-activity] [--no-wait] [--json]",
+  "  ocx link restart-codex --link-id <id> [--scope app-server|codex] --yes [--ignore-activity] [--no-wait] [--json]",
   "  ocx link policy [--updates off|notify|auto-when-idle] [--catalog-fanout auto|manual] [--child-codex-restart never|app-server-when-idle] [--idle-after-minutes <1-60>] [--json]",
+  "  ocx link activity clear --link-id <id> [--json]",
 ] as const;
 
 const LINK_ID = /^lnk_[0-9a-f]{16}$/;
@@ -88,11 +91,23 @@ export function validateChildJob(value: unknown): ChildJob {
         ...(key === "restart" && nested.requested !== undefined ? { requested: text(nested.requested, `item ${index} restart.requested`) } : {}),
         ...(nested.reason === undefined ? {} : { reason: nullableText(nested.reason, `item ${index} ${key}.reason`) }) };
     }
+    // #9395: a Desktop Child's update evidence. outcome is an open enum kept for display; the digest and version are exact.
+    if (raw.desktop !== undefined && raw.desktop !== null) {
+      const desktop = raw.desktop;
+      if (!isRecord(desktop)) return fail(`item ${index} desktop`);
+      const sha = nullableText(desktop.artifactSha256, `item ${index} desktop.artifactSha256`);
+      if (sha !== null && !/^[0-9a-f]{64}$/.test(sha)) fail(`item ${index} desktop.artifactSha256`);
+      const runtimeVersion = nullableText(desktop.runtimeVersion, `item ${index} desktop.runtimeVersion`);
+      if (runtimeVersion !== null && parseStrictSemver(runtimeVersion) === null) fail(`item ${index} desktop.runtimeVersion`);
+      item.desktop = { outcome: text(desktop.outcome, `item ${index} desktop.outcome`) as NonNullable<ChildJobItem["desktop"]>["outcome"],
+        artifactSha256: sha, runtimeVersion };
+    }
     return item;
   });
   return {
     schema: "ocx.link.child-job/1", jobId, op: text(value.op, "op") as ChildJob["op"], trigger: text(value.trigger, "trigger") as ChildJob["trigger"],
     restart: text(value.restart, "restart") as ChildJob["restart"], state: text(value.state, "state") as ChildJob["state"],
+    ...(value.ignoreActivity === undefined ? {} : { ignoreActivity: value.ignoreActivity === true ? true as const : fail("ignoreActivity") }),
     createdAt: text(value.createdAt, "createdAt"), finishedAt: nullableText(value.finishedAt, "finishedAt"), items,
   };
 }
@@ -159,7 +174,7 @@ function childOpsRefusal(error: unknown, op: ChildOp | null): never {
 }
 
 /** POST one operation, then wait for it unless told not to; prints the job document and returns the verdict exit. */
-async function submitChildJob(body: { op: ChildOp; linkIds: string[] | "all"; restart?: "app-server" | "codex" }, wait: boolean,
+async function submitChildJob(body: { op: ChildOp; linkIds: string[] | "all"; restart?: "app-server" | "codex"; ignoreActivity?: true }, wait: boolean,
   deps: LinkCheckDeps, request: LinkRequest): Promise<number> {
   let job: ChildJob;
   try {
@@ -197,11 +212,13 @@ export async function runLinkCheck(args: string[], deps: LinkCheckDeps, request:
 }
 
 export function parseChildOpArgs(verb: LinkChildVerb, args: string[], usage: string):
-  { body: { op: LinkChildVerb; linkIds: string[] | "all"; restart?: "app-server" | "codex" }; wait: boolean } {
+  { body: { op: LinkChildVerb; linkIds: string[] | "all"; restart?: "app-server" | "codex"; ignoreActivity?: true }; wait: boolean } {
   takeJsonFlag(args);
   const noWait = takeFlag(args, "--no-wait");
   const all = takeFlag(args, "--all");
   const yes = takeFlag(args, "--yes");
+  // D8: the operator's explicit restart past activity; it ends running work on that Child.
+  const ignoreActivity = takeFlag(args, "--ignore-activity");
   // Repeatable like ocx link check; a restart needs exactly one.
   const linkIds: string[] = [];
   for (let id = takeOption(args, "--link-id"); id !== undefined; id = takeOption(args, "--link-id")) {
@@ -230,7 +247,8 @@ export function parseChildOpArgs(verb: LinkChildVerb, args: string[], usage: str
   if (restart !== undefined && (all || linkIds.length !== 1)) throw new CliUsageError(`${verb} with a restart needs exactly one --link-id; --all is refused`, usage);
   if (restart === "codex" && !yes) throw new CliUsageError("--restart-codex quits the Child's Codex app and ends its turns; pass --yes", usage);
   if (yes && restart === undefined && verb !== "update") throw new CliUsageError("--yes only confirms a restart or an update", usage);
-  return { body: { op: verb, linkIds: all ? "all" : linkIds, ...(restart ? { restart } : {}) }, wait: !noWait };
+  if (ignoreActivity && restart === undefined) throw new CliUsageError("--ignore-activity applies only to a restart of one --link-id", usage);
+  return { body: { op: verb, linkIds: all ? "all" : linkIds, ...(restart ? { restart } : {}), ...(ignoreActivity ? { ignoreActivity: true as const } : {}) }, wait: !noWait };
 }
 
 /** `ocx link update|sync|restart-codex`: one job over the link's pinned SSH trust; prints it and returns the verdict exit. */
@@ -281,3 +299,29 @@ export async function runLinkPolicy(args: string[], deps: LinkCliDeps, request: 
     ...(read.warning ? ["The policy file is invalid; automatic catalog fan-out and updates are off. To turn them back on, pass --catalog-fanout auto and an --updates mode; a setting you do not name stays off."] : []),
   ]);
 }
+
+
+/**
+ * `ocx link activity clear --link-id <id>` (D8): the operator forgets one link's WebSocket activity holds, including an
+ * unknown state left by a Home crash, so automatic and activity-gated Child restarts may run again. Never automatic.
+ */
+export async function runLinkActivity(args: string[], deps: LinkCliDeps, request: LinkRequest, usage: string): Promise<void> {
+  const verb = args.shift();
+  if (verb !== "clear") throw new CliUsageError("link activity requires: clear --link-id <id>", usage);
+  const json = takeJsonFlag(args);
+  const linkId = takeOption(args, "--link-id");
+  if (!linkId || !LINK_ID.test(linkId)) throw new CliUsageError("link activity clear requires a valid --link-id", usage);
+  rejectArgs(args, usage);
+  let response: unknown;
+  try {
+    response = await request<unknown>("/api/link/children/activity/clear", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ linkId }) }, deps);
+  } catch (error) { childOpsRefusal(error, null); }
+  if (!isRecord(response) || response.linkId !== linkId || (response.cleared !== null && !isRecord(response.cleared))) throw new Error("invalid link API response: activity clear");
+  const cleared = response.cleared as { holds?: unknown; unknown?: unknown } | null;
+  const holds = cleared && Array.isArray(cleared.holds) ? cleared.holds.length : 0;
+  const unknown = cleared && typeof cleared.unknown === "string" ? cleared.unknown : null;
+  printData({ linkId, cleared }, json, [cleared === null
+    ? `Nothing held ${linkId}.`
+    : `Cleared ${holds} activity hold${holds === 1 ? "" : "s"}${unknown ? ` and the unknown state (${unknown})` : ""} on ${linkId}; automatic and activity-gated restarts of this Child may run again.`]);
+}
+

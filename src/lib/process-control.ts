@@ -4,14 +4,14 @@ import { loadConfig } from "../config";
 import { readRuntimePort } from "../config/process-state";
 import { directLocalHttpFetch } from "../server/direct-local-http";
 import { configuredAdminToken } from "./admin-secrets";
+import { holderPidMayBeAlive, startIdentityDiffers, startIdentityOf, type ProcessHolderIo } from "./process-holder.mjs";
+import { PROXY_STOP_EXIT_GRACE_MS } from "./shutdown-budget";
 
+export { startIdentityOf };
+
+/** False only when the kernel reports the PID does not exist; a refused signal (EPERM) is a live process. */
 export function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return holderPidMayBeAlive(pid);
 }
 
 export function waitForExit(pid: number, timeoutMs: number): boolean {
@@ -22,6 +22,64 @@ export function waitForExit(pid: number, timeoutMs: number): boolean {
     Atomics.wait(marker, 0, 0, 50);
   }
   return !isProcessAlive(pid);
+}
+
+/**
+ * What a PID names after a forced stop of the process that held it (#9704).
+ *
+ * - `exited`: the kernel says the PID is unused (ESRCH), the only proof of exit.
+ * - `reused`: the PID answers, but its creation identity differs from the one read before the stop,
+ *   so the stopped process is gone and another one holds the number. It must never be signalled.
+ * - `live`: the PID answers and nothing proves it is another process.
+ * - `inaccessible`: the probe was refused (EPERM) or failed otherwise. A process this user cannot
+ *   signal, or one still being torn down, looks like this; neither is proof of exit.
+ */
+export type StoppedPidState = "exited" | "reused" | "live" | "inaccessible";
+
+/** OS reads for {@link observeStoppedPid}; production callers omit them. */
+export type StoppedPidIo = ProcessHolderIo & { timeoutMs?: number };
+
+/** One observation of `pid`, judged against the creation identity `startTime` read before the stop. */
+export function observeStoppedPid(pid: number, startTime: string | undefined, io: StoppedPidIo = {}): StoppedPidState {
+  // Names no single process; isProcessAlive reports these as not running and killProxy never signals them.
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return "exited";
+  let refused = false;
+  try {
+    (io.kill ?? process.kill.bind(process))(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") return "exited";
+    refused = true;
+  }
+  if (startTime !== undefined && startIdentityDiffers(pid, startTime, io)) return "reused";
+  return refused ? "inaccessible" : "live";
+}
+
+/** Observe `pid` until it has exited or been reused, or `timeoutMs` passes; returns the last observation. */
+export function settleStoppedPid(pid: number, startTime: string | undefined, timeoutMs: number, io: StoppedPidIo = {}): StoppedPidState {
+  const deadline = Date.now() + timeoutMs;
+  const marker = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    const state = observeStoppedPid(pid, startTime, io);
+    const left = deadline - Date.now();
+    if (state === "exited" || state === "reused" || left <= 0) return state;
+    Atomics.wait(marker, 0, 0, Math.min(50, left));
+  }
+}
+
+/** How long a forced Windows stop waits for its target to leave, as the old post-kill exit wait did. */
+export const FORCED_STOP_EXIT_WAIT_MS = 5_000;
+
+/**
+ * Settle a Windows forced stop (#9704). taskkill can fail because its target already exited (a service
+ * manager stop ended it first), and the PID may then still answer for a moment while the process is torn
+ * down, or already name another process. The stop succeeded when the target is proven gone: the PID is
+ * unused, or it names a process with another creation identity. A PID that stays live or refuses the probe
+ * is not proof, so the taskkill failure (or a timeout) is thrown.
+ */
+export function confirmForcedStop(pid: number, startTime: string | undefined, failure?: unknown, io: StoppedPidIo = {}): void {
+  const state = settleStoppedPid(pid, startTime, io.timeoutMs ?? FORCED_STOP_EXIT_WAIT_MS, io);
+  if (state === "exited" || state === "reused") return;
+  throw failure ?? new Error(`process ${pid} did not exit`);
 }
 
 /** Injectable seams so the graceful-stop flow is unit-testable without a live proxy. */
@@ -61,6 +119,46 @@ export interface GracefulStopIo {
    * endpoint the stop never contacted — and recovery probes exactly that endpoint.
    */
   runtimeEndpoint?: { hostname: string; port: number };
+  /**
+   * Send the stop only to `runtimeEndpoint`: without one, no request is sent and the runtime
+   * record is not read again. A caller whose deferral receipt names the endpoint it resolved sets
+   * this, so a record published in between cannot direct the request, and the receipt, elsewhere.
+   */
+  runtimeEndpointOnly?: boolean;
+  /**
+   * Asked again immediately before the forced-stop fallback signals `pid`; false refuses the
+   * signal (killProxy throws). A caller that proved which process it may stop rechecks that here,
+   * so a pid reused after the graceful attempt is never signalled.
+   */
+  mayTerminate?: () => boolean;
+  /**
+   * Windows checked stop (#7771): Part B confirms the port after this stop returns and
+   * owns the wait, so the 15 s waitForStoppedPort here is skipped (030 "Time budget").
+   */
+  skipPortWait?: boolean;
+  /**
+   * Whether a graceful stop that did not confirm may fall back to the platform kill ladder.
+   *
+   * `ocx uninstall` sets this false when its Part A did not end stopped/absent: a manager
+   * that would not stop can respawn the proxy, and `taskkill /T /F` under it is exactly the
+   * forced stop the checked Windows stop exists to prevent. A 409 refusal never reaches the
+   * fallback either way. Defaults to true, which is every other caller's behaviour.
+   */
+  allowForcedFallback?: boolean;
+  /**
+   * The forced ladder, injectable so the rule above can be proven without signalling a
+   * process. Production callers omit it and get {@link killProxy}.
+   */
+  forceKill?: (pid: number) => void;
+  /**
+   * The post-stop port wait, injectable so a test can present a verified listener without
+   * starting one. Production callers omit it and get `reclaimListenPort`.
+   */
+  reclaimPort?: (
+    port: number,
+    hostname: string,
+    opts: { timeoutMs?: number; intervalMs?: number; scanIntervalMs?: number; killOcxHolders?: boolean; onlyKillPids?: number[] },
+  ) => Promise<boolean>;
 }
 
 /**
@@ -139,8 +237,7 @@ function refusalFallbackMessage(code: string | null): string {
         + "stopping the manager from inside it would end the process before native Codex is "
         + "restored.";
     case "service_state_unknown":
-      return "The running proxy refused to stop: the service manager state could not be read, "
-        + "so it cannot tell whether a wrapper would respawn it.";
+      return "The running proxy refused to stop: the Windows service or process state could not be verified.";
     default:
       return "The running proxy refused to stop and sent no reason.";
   }
@@ -167,8 +264,7 @@ export function refusalNextStep(code: string | null): string {
         + "again is not the missing step. Run `ocx service status` to see whether the service "
         + "is still registered.";
     case "service_state_unknown":
-      return "Run `ocx service status` to see the query error, repair the service manager "
-        + "access, then retry.";
+      return "Check the reported stop reason and run `ocx service status` to inspect service registration.";
     default:
       return "Run `ocx service status` to inspect the service state.";
   }
@@ -235,7 +331,7 @@ async function stopProxyGracefullyDetailed(
   const done = (result: GracefulStopResult): { result: GracefulStopResult; refusal: StopRefusal } =>
     ({ result, refusal });
   const readRuntime = io.readRuntime ?? readRuntimePort;
-  const runtime = io.runtimeEndpoint ?? readRuntime(pid);
+  const runtime = io.runtimeEndpoint ?? (io.runtimeEndpointOnly ? null : readRuntime(pid));
   if (!runtime?.port) return done(false);
   const env = io.env ?? process.env;
   const headers: Record<string, string> = {};
@@ -310,16 +406,16 @@ async function stopProxyGracefullyDetailed(
 
 function drainDeadlineMs(): number {
   try {
-    return (loadConfig().shutdownTimeoutMs ?? 5000) + 3000;
+    return Math.max(0, loadConfig().shutdownTimeoutMs ?? 5000) + PROXY_STOP_EXIT_GRACE_MS;
   } catch {
-    return 8000;
+    return 5000 + PROXY_STOP_EXIT_GRACE_MS;
   }
 }
 
 /** Graceful-first stop: management-API drain, then the platform kill ladder. */
 export async function stopProxy(pid: number, io: GracefulStopIo = {}): Promise<boolean> {
   if (!isProcessAlive(pid)) return false;
-  const runtime = io.runtimeEndpoint ?? readRuntimePort(pid);
+  const runtime = io.skipPortWait ? null : io.runtimeEndpoint ?? (io.runtimeEndpointOnly ? null : readRuntimePort(pid));
   const { result: graceful, refusal } = await stopProxyGracefullyDetailed(pid, io);
   if (graceful === "refused") {
     // The proxy refused on purpose. Forcing would strip shared config while whatever owns
@@ -334,38 +430,62 @@ export async function stopProxy(pid: number, io: GracefulStopIo = {}): Promise<b
   if (graceful === "teardown-unconfirmed") {
     // Exit was observed, so do not enter the forced-stop fallback. Returning false keeps
     // shared restoration with `ocx stop` instead of claiming that the proxy completed it.
-    await waitForStoppedPort(runtime, pid);
+    await waitForStoppedPort(runtime, pid, io);
     return false;
   }
   if (graceful) {
-    await waitForStoppedPort(runtime, pid);
+    await waitForStoppedPort(runtime, pid, io);
     return true;
   }
-  killProxy(pid);
-  await waitForStoppedPort(runtime, pid);
+  if (io.allowForcedFallback === false) {
+    // The caller forbade the forced ladder (a manager that would not stop may respawn the
+    // proxy). Report the unconfirmed stop; the caller keeps its failure recorded.
+    await waitForStoppedPort(runtime, pid, io);
+    return false;
+  }
+  // Written as a literal killProxy(pid, ...) call so the refusal-before-kill ordering stays
+  // checkable in source (tests/providers/xai/grok-lifecycle.test.ts); the seam only swaps it.
+  if (io.forceKill) io.forceKill(pid);
+  else killProxy(pid, io.mayTerminate);
+  await waitForStoppedPort(runtime, pid, io);
   return false;
 }
 
-/** After stop/kill, wait for the former listen port to become bindable (Windows drain). */
+/**
+ * After stop/kill, wait for the former listen port to become bindable (Windows drain).
+ *
+ * The wait is OBSERVATIONAL whenever the caller forbade the forced ladder
+ * (`allowForcedFallback === false`). Reclaiming with `killOcxHolders` would terminate a
+ * verified listener through `killProxy`, which is the forced stop that refusal exists to
+ * prevent: a manager that would not stop may respawn the proxy, so a survivor must be
+ * reported rather than killed. The wait still runs and still returns; it only stops being
+ * allowed to change anything.
+ */
 async function waitForStoppedPort(
   runtime: { port: number; hostname?: string } | null | undefined,
   stoppedPid?: number,
+  io: GracefulStopIo = {},
 ): Promise<void> {
   if (!runtime?.port) return;
+  const mayKill = io.allowForcedFallback !== false;
   try {
-    const { reclaimListenPort } = await import("../server/port-reclaim");
-    await reclaimListenPort(runtime.port, runtime.hostname ?? "127.0.0.1", {
+    const reclaim = io.reclaimPort ?? (await import("../server/port-reclaim")).reclaimListenPort;
+    await reclaim(runtime.port, runtime.hostname ?? "127.0.0.1", {
       timeoutMs: 15_000,
       intervalMs: 100,
       scanIntervalMs: 500,
       // Only the process we just stopped — never kill a newly started twin proxy.
-      killOcxHolders: !!(stoppedPid && stoppedPid > 0),
-      onlyKillPids: stoppedPid && stoppedPid > 0 ? [stoppedPid] : [],
+      killOcxHolders: mayKill && !!(stoppedPid && stoppedPid > 0),
+      onlyKillPids: mayKill && stoppedPid && stoppedPid > 0 ? [stoppedPid] : [],
+      ...(io.forceKill ? { killFn: io.forceKill } : io.mayTerminate ? { killFn: (pid: number) => killProxy(pid, io.mayTerminate) } : {}),
     });
   } catch {
     /* best-effort — callers that need a hard guarantee reclaim again before bind */
   }
 }
+
+/** taskkill in the forced fallback; it had no timeout before #7771. */
+export const FORCED_TASKKILL_TIMEOUT_MS = 5_000;
 
 export function killProxy(pid: number, mayTerminate?: () => boolean): void {
   if (!isProcessAlive(pid)) return;
@@ -380,11 +500,17 @@ export function killProxy(pid: number, mayTerminate?: () => boolean): void {
     const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
     const args = ["/PID", String(pid), "/T", "/F"];
     authorize();
+    // Read after the authorization and before the signal: a PID answering with another creation
+    // identity afterwards was reused, and must be neither signalled nor waited on (#9704).
+    const startTime = startIdentityOf(pid);
+    let failure: unknown;
     try {
-      execFileSync(taskkill, args, { stdio: "pipe", windowsHide: true });
+      // Capped (#7771): the checked stop's budget counts the forced kill at 5 s.
+      execFileSync(taskkill, args, { stdio: "pipe", windowsHide: true, timeout: FORCED_TASKKILL_TIMEOUT_MS });
     } catch (err) {
-      if (isProcessAlive(pid)) throw err;
+      failure = err;
     }
+    return confirmForcedStop(pid, startTime, failure);
   } else {
     authorize();
     process.kill(pid, "SIGTERM");

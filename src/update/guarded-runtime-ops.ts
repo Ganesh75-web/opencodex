@@ -1,11 +1,10 @@
-import { isProcessAlive, waitForExit } from "../lib/process-control";
+import { confirmForcedStop, isProcessAlive, startIdentityOf, waitForExit } from "../lib/process-control";
 import type { killProxy } from "../lib/process-control";
 import { atomicWriteFile } from "../config/atomic-write";
 import { removePid, removeRuntimePort } from "../config/process-state";
 import { dropWindowsTcpRowsForLocalPort } from "../server/windows-tcp-drop";
 import { stopWinswService } from "../lib/winsw";
-import { stopWindows } from "../service";
-import { killWindowsSchedulerWrappers } from "../lib/windows-service-wrappers";
+import { runWindowsServiceStopPartA } from "../service/windows-service-stop";
 import { guardedRun, guardedKill, guardedExecFileSync, materializeMutationData, UpdateMutationRefusedError, type UpdateMutationAuthorizer } from "./mutation-guard.mjs";
 
 export type KillProxy = typeof killProxy;
@@ -18,8 +17,12 @@ export function guardedKillProxy<K extends "runtime" | "own-child">(authorize: (
   if (!isProcessAlive(target)) return;
   if (process.platform === "win32") {
     const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
+    // Read before the guarded taskkill: a PID that answers afterwards with another identity was reused (#9704).
+    const startTime = startIdentityOf(target);
+    let failure: unknown;
     try { guardedExecFileSync(authorize, kind, taskkill, ["/PID", String(target), "/T", "/F"], { stdio: "pipe", windowsHide: true }); }
-    catch (error) { if (error instanceof UpdateMutationRefusedError || isProcessAlive(target)) throw error; }
+    catch (error) { if (error instanceof UpdateMutationRefusedError) throw error; failure = error; }
+    return confirmForcedStop(target, startTime, failure);
   } else {
     guardedKill(authorize, kind, target, "SIGTERM");
     if (!waitForExit(target, 5000)) guardedKill(authorize, kind, target, "SIGKILL");
@@ -50,9 +53,8 @@ export function guardedDropWindowsTcp(authorize: (kind: "runtime") => boolean, p
 export function guardedStopWinsw(authorize: UpdateMutationAuthorizer) {
   return stopWinswService(mutationGate(authorize, "service"));
 }
-export function guardedStopWindows(authorize: UpdateMutationAuthorizer) {
-  return stopWindows(mutationGate(authorize, "service"));
-}
-export function guardedKillWindowsWrappers(authorize: UpdateMutationAuthorizer, paths: Parameters<typeof killWindowsSchedulerWrappers>[0]) {
-  return killWindowsSchedulerWrappers(materializeMutationData(paths), mutationGate(authorize, "service"));
+/** Part A of the checked Windows stop (#7771), the service gate at entry and before each terminate. */
+export async function guardedStopWindowsChecked(authorize: UpdateMutationAuthorizer) {
+  // The update worker descends from the service-run proxy, so its own wrapper is fair game.
+  return (await runWindowsServiceStopPartA({ authorize: mutationGate(authorize, "service"), allowUnderOwnWrapper: true })).outcome;
 }

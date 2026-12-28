@@ -1,29 +1,51 @@
-import { existsSync, readFileSync } from "node:fs";
+import {
+  captureUpstreamError,
+  captureUpstreamErrorParsed,
+  catalogModelSupportsServiceTier,
+  httpStatusForTerminalStatus,
+  httpStatusFromTerminalError,
+  markLocalRequestLogRefusal,
+  readConfiguredCodexServiceTier,
+  usageFromResponsesPayload,
+} from "./request-log-payload";
+export {
+  catalogModelSupportsServiceTier,
+  httpStatusForTerminalStatus,
+  httpStatusFromTerminalError,
+  markLocalRequestLogRefusal,
+  readConfiguredCodexServiceTier,
+  usageFromResponsesPayload,
+};
 import { randomBytes } from "node:crypto";
-import { normalizeRecordedClient, type UsageClient } from "../usage/client";
+import type { ClaudeClassifierStage } from "../claude/classifier-routing";
+import { isKnownClassifierStage } from "../usage/log-normalize";
+import { finalizeSessionInspectorLog } from "../session-inspector/request-log-hook";
+import { clientNameField, normalizeRecordedClient, type UsageClient } from "../usage/client";
+import { daybreakProgramFields, observeDaybreakProgram, type DaybreakProgramFields } from "../usage/daybreak-program";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
-import { KEY_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
+import { finalizeProviderCacheAffinity } from "./request-log-cache-affinity";
+import { aggregateAttemptUsage, completeParsedAttemptCharge } from "./request-log-attempt-usage";
+export { aggregateAttemptUsage } from "./request-log-attempt-usage";
+
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
 export { sealRequestAttemptIdentity };
+import { credentialRecoveryStatus, retainRefusedAccount, sealedCredentialRefusals } from "./request-log-attempt-recovery";
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
-import { captureUpstreamTerminalDiagnostics, upstreamDiagnosticLogFields, type UpstreamErrorDiagnostics, type UpstreamErrorPayload } from "./request-log-terminal-status";
+import { bareVerdictRowErrorCode, linkLogField, notifyLinkTurnFinal, upstreamDiagnosticLogFields, type LinkRequestLogCarrier, type UpstreamErrorDiagnostics } from "./request-log-terminal-status";
 export { noteUpstreamRequestId } from "./request-log-terminal-status";
-import { readBoundedResponseBody } from "../lib/bounded-body";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
   classifyError,
   CYBER_POLICY_ERROR_CODE,
-  httpStatusFromTerminalError as httpStatusFromClassifiedTerminalError,
   isClientClosedMessage,
   isCyberPolicyCode,
   isUpstreamResetReplayRefusedMessage,
+  responsesCompletionError,
   upstreamErrorMessageFromPayload,
 } from "../lib/errors";
-import { CODEX_CONFIG_PATH, readRootTomlString } from "../codex/paths";
 import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
 import type { CodexAuthContext } from "../codex/auth-context";
-import { readCodexCatalogPath } from "../codex/catalog";
-import type { AttemptTierOutcome, OcxProviderConfig, OcxUsage } from "../types";
+import type { AttemptTierOutcome, CacheAffinityLogReason, CacheAffinityOutcome, OcxProviderConfig, OcxUsage } from "../types";
 import { normalizeRouteDecisionTrace, type RouteDecisionTraceV1 } from "../routing/trace";
 import { parseProtocolTraceV1, type ProtocolTraceV1 } from "../protocols/dto";
 import { protocolTraceForRequest } from "../protocols/trace";
@@ -32,17 +54,25 @@ import type { RequestSpendSettlement } from "./responses/request-spend";
 import type { AdapterTierMetadata } from "../providers/fastwire";
 import { UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
+import { persistUsageRow, routedProviderField, type RoutedProviderLogField } from "./request-log-usage-row";
+export { logAccountNamespaceRoute } from "./request-log-usage-row";
+export { registerCommittedTerminalCooldownHandler } from "./request-log-committed-terminal";
+import { reportCommittedTerminalCooldown, type CommittedComboLogFields } from "./request-log-committed-terminal";
 import type { UpstreamCondition } from "../lib/upstream-condition";
 import { boundedServiceTier, errorDetailFor, projectErrorDetail } from "../usage/error-detail";
-import { incompleteReasonDetail, upstreamErrorIsLocal, type FailureDetail } from "./request-log-failure-detail";
+import { upstreamErrorIsLocal, type FailureDetail } from "./request-log-failure-detail";
+import { capturePriceReferenceSnapshot } from "../usage/cost";
+import type { PersistedPriceReferenceSnapshot } from "../usage/price-reference-snapshot";
 import {
-  appendUsageEntry,
   classifyCacheTelemetryProvenance,
   isKnownAdmissionKind,
   isKnownAffinityMove,
   isKnownAffinityReason,
+  isKnownCacheAffinity,
+  isKnownCacheAffinityReason,
   isKnownCacheTelemetryProvenance,
   isKnownInboundProtocol,
+  requestKindField,
   isKnownTerminalSource,
   isKnownTransportPhase,
   isKnownUsageSurface,
@@ -62,6 +92,7 @@ import {
   type AttemptRecoveryKind,
   type CacheTelemetryProvenance,
   type PersistedRequestSpend,
+  type DroppedUsageAttempts,
   type PersistedUsageAttempt,
   type PersistedUsageEntry,
   type PersistedClaudeCompatibilityLog,
@@ -81,6 +112,7 @@ import {
   type UsageDebugBodyKind,
 } from "../usage/debug";
 import { MAX_LOG_SIZE } from "./request-log-filter";
+import { requestLogRowDigest } from "./request-log-cursor";
 export { filterRequestLogs, filteredRequestLogCount, queryRequestLogs } from "./request-log-filter";
 import { enforceAppOwnedMemoryBudget, type RetainedStoreSnapshot } from "../lib/app-owned-memory";
 import { capEstimateAtContextWindow } from "../lib/token-estimate";
@@ -94,7 +126,12 @@ import {
   type PersistedJevDecisionV1,
 } from "../usage/jev-stats";
 import { generationWindowFields, recordGenerationEvent } from "./request-log-generation-window";
+import { bindInferenceProviderLog, inferenceProviderField, type InferenceProviderFields } from "./request-log-inference-provider";
 import type { RequestMetricsRecorder } from "./request-metrics";
+import { requestBodyField, requestBodyLogField, type RequestBodyEntryField, type RequestBodyLogContext } from "./request-body-facts";
+import { clientDeliveryField } from "../usage/client-delivery";
+import type { ClientDeliveryEntryField, ClientDeliveryLogContext } from "./client-delivery";
+import { clearClientDeliveryLiveForTests, endClientDeliveryLive } from "./client-delivery-live";
 import type {
   CacheDiagnosticDraft,
   CacheDiagnosticFinalFacts,
@@ -118,10 +155,14 @@ export function cacheDiagnosticsObserving(): boolean {
   return cacheDiagnosticHooks()?.enabled() === true;
 }
 
-export interface RequestLogContext extends UpstreamErrorDiagnostics {
+export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields, InferenceProviderFields, ClientDeliveryLogContext, RoutedProviderLogField {
   model: string;
   provider: string;
+  requestKind?: PersistedUsageEntry["requestKind"];
+  classifierStage?: ClaudeClassifierStage;
   client?: UsageClient;
+  /** Bounded product name of an unrecognized client (`usageClientName`); never a raw header. */
+  clientName?: string;
   /** Optional process-lifetime aggregate sink, injected by the server composition owner. */
   requestMetricsRecorder?: RequestMetricsRecorder;
   /** Bounded terminal enum observed while inspecting a buffered response body. */
@@ -211,6 +252,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics {
   /** Internal: client-facing selector written into response.model; never an upstream observation. */
   responseModelEcho?: string;
   usage?: OcxUsage;
+  /** Wire-observed total token count with no input/output breakdown. */
+  usageTotalOnlyTokens?: number;
   usageLogInputTokens?: number;
   /**
    * The output ceiling this request may actually spend, for the durable spend reservation
@@ -245,6 +288,11 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics {
    *  responsesUsage in src/bridge.ts), so SSE/JSON re-parsing must not overwrite the raw
    *  provenance — a synthetic cached_tokens:0 is NOT a measured cache read. */
   usageFromBridge?: boolean;
+  /** Process-owned provenance when a later parse of the client body must skip its usage.
+   *  The original provider usage, when present, is already recorded on this context. */
+  clientResponseUsage?: "estimated" | "synthetic";
+  /** A committed keepalive's native child owns raw usage; only the outer client-body log tap skips it. */
+  clientSseUsageAlreadyInspected?: boolean;
   /** Secret-redacted upstream error reason (e.g. the granular Cursor "rate limit exceeded…"
    * message) extracted from a `response.failed` SSE payload or non-streaming error body, so the
    * request log / GUI shows the actual upstream failure rather than only the HTTP-mapped code. */
@@ -253,6 +301,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics {
   upstreamCondition?: UpstreamCondition; // classified at capture where the evidence is not kept on the context
   /** HTTP status derived from a terminal `response.failed` SSE payload (429/401/503/etc.). */
   terminalHttpStatus?: number;
+  /** Upstream `resets_at` timestamp (epoch seconds or ms) captured alongside a terminal 429/402. */
+  terminalResetAt?: number;
   /** Status of an upstream `error` event that ended a 200 Messages stream; the row stays 200, a combo child reads it. */
   streamErrorStatus?: number;
   /** Bytes other than a ping followed that upstream `error` event, so a retry would repeat output. */
@@ -275,6 +325,20 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics {
    * Codex pool account was not the issuer. Never an account identifier.
    */
   conversationStateScrub?: "account-change";
+  /** Explicit session lane for provider cache affinity; internal only, never persisted raw. */
+  affinityLane?: string;
+  affinityKeyEntryId?: string;
+  /** Configured provider owning the serving entry, independent of combo display labels. */
+  affinityProviderName?: string;
+  /** Whether provider cache affinity applies to this request's provider at all. */
+  cacheAffinityApplicable?: boolean;
+  /** Entry the consult kept this request on, when it did; rotation may still move it. */
+  affinityKeptEntryId?: string;
+  /** Model identity affinity consults with; recording reuses it so virtual models match. */
+  affinityModel?: string;
+  /** Provider cache-affinity outcome for this request (bounded enum, persisted on the entry). */
+  cacheAffinity?: CacheAffinityOutcome;
+  cacheAffinityReason?: CacheAffinityLogReason;
   transportPhase?: "pre_headers" | "mid_stream" | "terminal_sse";
   terminalSource?: "upstream" | "synthetic";
   /** Closed failure evidence supplied by the transport, never inferred from provider text. */
@@ -287,6 +351,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics {
   jevDecision?: PersistedJevDecisionV1;
   /** Opt-in shadow evidence, normalized again at the logging boundary. */
   claudeCompatibility?: PersistedClaudeCompatibilityLog;
+  sessionInspectorTurnId?: string;
 }
 
 export function observeCacheDiagnosticInbound(
@@ -308,9 +373,12 @@ export function rebindCacheDiagnosticBody(
   cacheDiagnosticHooks()?.rebind(body, draft);
 }
 
-export interface RequestLogEntry extends UpstreamErrorDiagnostics {
+export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField, InferenceProviderFields, ClientDeliveryEntryField, RoutedProviderLogField {
   requestId: string;
+  requestKind?: PersistedUsageEntry["requestKind"];
+  classifierStage?: ClaudeClassifierStage;
   client?: UsageClient;
+  clientName?: string;
   /** The logical request this row belongs to (#4546); absent on rows written without a budget. */
   logicalRequestId?: string;
   timestamp: number;
@@ -378,6 +446,8 @@ export interface RequestLogEntry extends UpstreamErrorDiagnostics {
   usage?: OcxUsage;
   totalTokens?: number;
   attempts?: PersistedUsageAttempt[];
+  /** Attempts a ledger row had no room for; only on rows read back from the ledger. */
+  droppedAttempts?: DroppedUsageAttempts[];
   /** True when persistence normalization drops any attempt. */
   attemptNormalizationDropped?: boolean;
   /**
@@ -386,12 +456,17 @@ export interface RequestLogEntry extends UpstreamErrorDiagnostics {
    * explain them. Per-attempt `sendCount` stays the accounting source; this is the total.
    */
   spend?: PersistedRequestSpend;
+  /** Frozen ingestion-time outcome of `providers.<name>.modelPriceReferences`. */
+  priceReferenceSnapshot?: PersistedPriceReferenceSnapshot;
   /** Whether this row's cache detail was observed, synthesized for the wire, or absent. */
   cacheProvenance?: CacheTelemetryProvenance;
   /** Codex pool affinity decision for this request (diagnostics for #186). */
   affinity?: CodexAffinityMove;
   /** Why that decision was made (#4546): a move is the expensive event, so it names its cause. */
   affinityReason?: CodexAffinityReason;
+  /** Provider cache-affinity outcome: kept on, newly bound to, or released from a key-pool credential. */
+  cacheAffinity?: CacheAffinityOutcome;
+  cacheAffinityReason?: CacheAffinityLogReason;
   /**
    * Set when this request dropped account-bound continuation after a Codex pool
    * account change. Never an account identifier.
@@ -426,6 +501,8 @@ const requestLog: RequestLogEntry[] = [];
 const requestLogObserversForTests = new Set<(entry: RequestLogEntry) => void>();
 const requestLogEntryBytes = new WeakMap<RequestLogEntry, number>();
 let requestLogBytes = 0;
+/** Rows pushed out by appends since the last budget eviction, oldest digest first. */
+const evictedRequestLogDigests: string[] = [];
 /** True after hydrateRequestLogsFromDisk ran once in this process. */
 let requestLogsHydratedFromDisk = false;
 
@@ -433,12 +510,19 @@ function retainedRequestLogBytes(entry: RequestLogEntry): number {
   return Buffer.byteLength(JSON.stringify(entry), "utf8");
 }
 
-function removeOldestRequestLogEntry(): number {
+function removeOldestRequestLogEntry(reason: "rollover" | "budget"): number {
   const entry = requestLog.shift();
   if (!entry) return 0;
   const bytes = requestLogEntryBytes.get(entry) ?? retainedRequestLogBytes(entry);
   requestLogEntryBytes.delete(entry);
   requestLogBytes = Math.max(0, requestLogBytes - bytes);
+  if (reason === "rollover") {
+    evictedRequestLogDigests.push(requestLogRowDigest(entry));
+    if (evictedRequestLogDigests.length > MAX_LOG_SIZE) evictedRequestLogDigests.shift();
+  } else {
+    // A later append may fill the ring again before the next poll. Don't bridge that gap.
+    evictedRequestLogDigests.length = 0;
+  }
   return bytes;
 }
 
@@ -447,7 +531,7 @@ function retainRequestLogEntry(entry: RequestLogEntry): void {
   requestLog.push(entry);
   requestLogEntryBytes.set(entry, bytes);
   requestLogBytes += bytes;
-  while (requestLog.length > MAX_LOG_SIZE) removeOldestRequestLogEntry();
+  while (requestLog.length > MAX_LOG_SIZE) removeOldestRequestLogEntry("rollover");
   enforceAppOwnedMemoryBudget();
 }
 
@@ -462,7 +546,7 @@ export function requestLogRetainedStoreSnapshot(): RetainedStoreSnapshot {
 }
 
 export function evictOldestRequestLogForBudget(): number {
-  return removeOldestRequestLogEntry();
+  return removeOldestRequestLogEntry("budget");
 }
 
 function asTerminalStatus(value: string | undefined): ResponsesTerminalStatus | undefined {
@@ -498,15 +582,17 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
     ...(isAnthropicAccountTag(accountTag) ? { accountTag } : {}) })) : entry.attempts;
   return projectErrorDetail({
     requestId: entry.requestId,
+    ...requestKindField(entry.requestKind),
+    ...(isKnownClassifierStage(entry.classifierStage) ? { classifierStage: entry.classifierStage } : {}),
     ...(isLogicalRequestId(entry.logicalRequestId) ? { logicalRequestId: entry.logicalRequestId } : {}),
     timestamp: entry.timestamp,
     model: entry.model,
     provider: entry.provider,
-    ...(Object.hasOwn(entry, "client") ? { client: normalizeRecordedClient(entry.client) ?? "unknown" } : {}),
+    ...(Object.hasOwn(entry, "client") ? { client: normalizeRecordedClient(entry.client) ?? "unknown" } : {}), ...clientNameField(entry.clientName),
     ...(entry.firstOutputMs !== undefined ? { firstOutputMs: entry.firstOutputMs } : {}),
     ...(entry.genStartMs !== undefined ? { genStartMs: entry.genStartMs } : {}),
     ...(entry.lastOutputMs !== undefined ? { lastOutputMs: entry.lastOutputMs } : {}),
-    ...(isKnownUsageSurface(entry.surface) ? { surface: entry.surface } : {}),
+    ...(isKnownUsageSurface(entry.surface) ? { surface: entry.surface } : {}), ...linkLogField(entry.link), ...requestBodyField(entry.requestBody), ...clientDeliveryField(entry.clientDelivery),
     ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
     ...(isCodexUsageAccountLogLabel(entry.accountLogLabel)
       ? { accountLogLabel: entry.accountLogLabel }
@@ -530,8 +616,9 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
       ? { modelSupportsServiceTier: entry.modelSupportsServiceTier }
       : {}),
     ...(entry.responseServiceTier ? { responseServiceTier: entry.responseServiceTier } : {}),
-    ...(entry.tierOutcome ? { tierOutcome: entry.tierOutcome } : {}),
+    ...(entry.tierOutcome ? { tierOutcome: entry.tierOutcome } : {}), ...inferenceProviderField(entry),
     ...modelIdentityLogFields(entry),
+    ...daybreakProgramFields(entry),
     status: entry.status,
     durationMs: entry.durationMs,
     // Closed code, condition, failure detail and quota reset; legacy upstream text is read once and dropped.
@@ -542,6 +629,7 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
     ...(entry.usage ? { usage: entry.usage } : {}),
     ...(entry.totalTokens !== undefined ? { totalTokens: entry.totalTokens } : {}),
     ...(attempts !== undefined ? { attempts } : {}),
+    ...(entry.droppedAttempts?.length ? { droppedAttempts: entry.droppedAttempts } : {}),
     ...(entry.attemptNormalizationDropped === true
       ? { attemptNormalizationDropped: true } : {}),
     ...(spend ? { spend } : {}),
@@ -549,6 +637,7 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
       ? { cacheProvenance: entry.cacheProvenance }
       : {}),
     ...persistedAffinityFields(entry),
+    ...persistedCacheAffinityFields(entry),
     ...(isKnownTransportPhase(entry.transportPhase) ? { transportPhase: entry.transportPhase } : {}),
     ...(isKnownTerminalSource(entry.terminalSource) ? { terminalSource: entry.terminalSource } : {}),
     ...(routeDecision ? { routeDecision } : {}),
@@ -574,6 +663,16 @@ function persistedAffinityFields(
   return {
     affinity: entry.affinity,
     ...(isKnownAffinityReason(entry.affinityReason) ? { affinityReason: entry.affinityReason } : {}),
+  };
+}
+
+function persistedCacheAffinityFields(
+  entry: Pick<RequestLogEntry, "cacheAffinity" | "cacheAffinityReason">,
+): Pick<PersistedUsageEntry, "cacheAffinity" | "cacheAffinityReason"> {
+  if (!isKnownCacheAffinity(entry.cacheAffinity)) return {};
+  return {
+    cacheAffinity: entry.cacheAffinity,
+    ...(isKnownCacheAffinityReason(entry.cacheAffinityReason) ? { cacheAffinityReason: entry.cacheAffinityReason } : {}),
   };
 }
 
@@ -633,6 +732,7 @@ export function rehydrateRequestLogsAfterLedgerReplacement(
 ): number {
   requestLog.length = 0;
   requestLogBytes = 0;
+  evictedRequestLogDigests.length = 0;
   requestLogsHydratedFromDisk = false;
   return hydrateRequestLogsFromDisk(reader);
 }
@@ -646,6 +746,13 @@ export function addRequestLog(entry: RequestLogEntry) {
     entry = { ...entry, ...errorDetailFor(entry), client, ...(attemptNormalizationDropped ? { attemptNormalizationDropped: true } : {}) };
   }
   entry = projectErrorDetail(entry);
+  if (Object.hasOwn(entry, "classifierStage") && !isKnownClassifierStage(entry.classifierStage)) {
+    const { classifierStage: _dropped, ...rest } = entry; entry = rest;
+  }
+  // Same rule as the disk projection below, so /api/logs cannot keep a name usage.jsonl drops.
+  const clientName = clientNameField(entry.clientName).clientName;
+  if (entry.clientName !== clientName) { const { clientName: _dropped, ...rest } = entry; entry = clientName ? { ...rest, clientName } : rest; }
+  const kind = requestKindField(entry.requestKind);
   if (attemptNormalizationDropped && entry.attemptNormalizationDropped !== true) entry = { ...entry, attemptNormalizationDropped: true };
   // Sanitize ONCE, at the ingress, and use that one value for both destinations.
   //
@@ -657,12 +764,16 @@ export function addRequestLog(entry: RequestLogEntry) {
   // sanitization bug because the safe surface is the one you check.
   const shadowCallRewrittenFrom = sanitizeLogMetadataString(entry.shadowCallRewrittenFrom);
   const identity = modelIdentityLogFields(entry), servedModel = identity.servedModel;
+  const program = daybreakProgramFields(entry);
   const claudeCompatibility = normalizeClaudeCompatibilityUsageLog(entry.claudeCompatibility);
   const jevDecision = normalizePersistedJevDecision(entry.jevDecision);
   const attempts = normalizedAttempts(entry.attempts);
   const attemptsDropped = Array.isArray(entry.attempts) && attempts.length < entry.attempts.length;
   const retained: RequestLogEntry = shadowCallRewrittenFrom === entry.shadowCallRewrittenFrom
+    && entry.requestKind === kind?.requestKind
     && servedModel === entry.servedModel && identity.resolvedModel === entry.resolvedModel
+    && program.daybreakProgramOutcome === entry.daybreakProgramOutcome
+    && program.daybreakProgramReason === entry.daybreakProgramReason
     && entry.claudeCompatibility === undefined
     && entry.jevDecision === undefined
     && !attemptsDropped
@@ -670,12 +781,30 @@ export function addRequestLog(entry: RequestLogEntry) {
     : { ...entry, ...(entry.attemptNormalizationDropped === true || attemptsDropped ? { attemptNormalizationDropped: true } : {}),
       ...(shadowCallRewrittenFrom ? { shadowCallRewrittenFrom } : {}) };
   if (!shadowCallRewrittenFrom && retained !== entry) delete retained.shadowCallRewrittenFrom;
+  if (!kind && retained !== entry) delete retained.requestKind;
+  if (retained !== entry && !program.daybreakProgramOutcome) delete retained.daybreakProgramOutcome;
+  if (retained !== entry && !program.daybreakProgramReason) delete retained.daybreakProgramReason;
   if (retained !== entry) { if (!servedModel) delete retained.servedModel; if (!identity.resolvedModel) delete retained.resolvedModel; }
   if (claudeCompatibility) retained.claudeCompatibility = claudeCompatibility;
   else if (retained !== entry) delete retained.claudeCompatibility;
   if (jevDecision) retained.jevDecision = jevDecision;
   else if (retained !== entry) delete retained.jevDecision;
   entry = retained;
+  const stampedAttempts = entry.attempts?.map(attempt => {
+    if (attempt.priceReferenceSnapshot !== undefined) return attempt;
+    const snap = capturePriceReferenceSnapshot(attempt.provider, attempt.model);
+    return snap ? { ...attempt, priceReferenceSnapshot: snap } : attempt;
+  });
+  const topSnap = entry.priceReferenceSnapshot !== undefined
+    ? entry.priceReferenceSnapshot
+    : capturePriceReferenceSnapshot(entry.provider, entry.model);
+  if (topSnap !== entry.priceReferenceSnapshot || (stampedAttempts && stampedAttempts.some((a, i) => a !== entry.attempts![i]))) {
+    entry = {
+      ...entry,
+      ...(topSnap ? { priceReferenceSnapshot: topSnap } : {}),
+      ...(stampedAttempts ? { attempts: stampedAttempts } : {}),
+    };
+  }
   retainRequestLogEntry(entry);
   for (const observer of requestLogObserversForTests) {
     try { observer(entry); } catch { /* test observation must never fail request logging */ }
@@ -693,20 +822,21 @@ export function addRequestLog(entry: RequestLogEntry) {
         ...(entry.rateLimitResetAt !== undefined ? { rateLimitResetAt: entry.rateLimitResetAt } : {}),
       }
       : {};
-    appendUsageEntry({
+    persistUsageRow({
       requestId: entry.requestId,
+      ...kind,
+      ...(isKnownClassifierStage(entry.classifierStage) ? { classifierStage: entry.classifierStage } : {}),
       ...(isLogicalRequestId(entry.logicalRequestId) ? { logicalRequestId: entry.logicalRequestId } : {}),
       timestamp: entry.timestamp,
       provider: entry.provider,
       model: entry.model,
-      client: entry.client ?? "unknown",
+      client: entry.client ?? "unknown", ...clientNameField(entry.clientName),
       ...(isKnownUsageSurface(entry.surface) ? { surface: entry.surface } : {}),
       // This function REBUILDS the persisted row field by field rather than
       // spreading it, so a field missing here reaches /api/logs and never
       // reaches usage.jsonl — which is where the per-key rollup reads from.
-      ...(entry.apiKeyId ? { apiKeyId: entry.apiKeyId } : {}),
-      ...(isKnownAdmissionKind(entry.admissionKind) ? { admissionKind: entry.admissionKind } : {}),
-      ...(isKnownInboundProtocol(entry.inboundProtocol) ? { inboundProtocol: entry.inboundProtocol } : {}),
+      ...(entry.apiKeyId ? { apiKeyId: entry.apiKeyId } : {}), ...(isKnownAdmissionKind(entry.admissionKind) ? { admissionKind: entry.admissionKind } : {}), ...routedProviderField(entry),
+      ...(isKnownInboundProtocol(entry.inboundProtocol) ? { inboundProtocol: entry.inboundProtocol } : {}), ...linkLogField(entry.link), ...requestBodyField(entry.requestBody), ...clientDeliveryField(entry.clientDelivery),
       ...(isCodexUsageAccountLogLabel(entry.accountLogLabel)
         ? { accountLogLabel: entry.accountLogLabel }
         : {}),
@@ -715,6 +845,7 @@ export function addRequestLog(entry: RequestLogEntry) {
       ...(entry.resolvedModel ? { resolvedModel: entry.resolvedModel } : {}),
       ...(entry.servedModel ? { servedModel: entry.servedModel } : {}),
       ...(entry.wireModel ? { wireModel: entry.wireModel } : {}),
+      ...program,
       ...(entry.requestedModel ? { requestedModel: entry.requestedModel } : {}),
       ...(entry.requestedAlias ? { requestedAlias: entry.requestedAlias } : {}),
       ...(entry.shadowCallRewrittenFrom
@@ -733,7 +864,7 @@ export function addRequestLog(entry: RequestLogEntry) {
         ? { modelSupportsServiceTier: entry.modelSupportsServiceTier }
         : {}),
       ...(entry.responseServiceTier ? { responseServiceTier: entry.responseServiceTier } : {}),
-      ...(entry.tierOutcome ? { tierOutcome: entry.tierOutcome } : {}),
+      ...(entry.tierOutcome ? { tierOutcome: entry.tierOutcome } : {}), ...inferenceProviderField(entry),
       status: entry.status,
       durationMs: entry.durationMs,
       ...(entry.firstOutputMs !== undefined ? { firstOutputMs: entry.firstOutputMs } : {}),
@@ -746,10 +877,12 @@ export function addRequestLog(entry: RequestLogEntry) {
     ...(entry.attemptNormalizationDropped === true
       ? { attemptNormalizationDropped: true } : {}),
       ...(entry.spend ? { spend: entry.spend } : {}),
+      ...(entry.priceReferenceSnapshot ? { priceReferenceSnapshot: entry.priceReferenceSnapshot } : {}),
       ...(isKnownCacheTelemetryProvenance(entry.cacheProvenance)
         ? { cacheProvenance: entry.cacheProvenance }
         : {}),
       ...persistedAffinityFields(entry),
+      ...persistedCacheAffinityFields(entry),
       ...(isKnownTransportPhase(entry.transportPhase) ? { transportPhase: entry.transportPhase } : {}),
       ...(isKnownTerminalSource(entry.terminalSource) ? { terminalSource: entry.terminalSource } : {}),
       ...failureDiagnostics,
@@ -794,7 +927,7 @@ export function recordFirstOutput(
   if (!Number.isFinite(requestStartedAt) || !Number.isFinite(now)) return;
   const requestElapsed = Math.max(0, now - requestStartedAt);
   if (logCtx.firstOutputMs === undefined) logCtx.firstOutputMs = requestElapsed;
-  if (logCtx.activeAttempt && logCtx.activeAttempt.firstOutputMs === undefined) {
+  if (logCtx.activeAttempt && !sealedCredentialRefusals.has(logCtx.activeAttempt) && logCtx.activeAttempt.firstOutputMs === undefined) {
     const attemptStartedAt = logCtx.activeAttemptStartedAt ?? requestStartedAt;
     logCtx.activeAttempt.firstOutputMs = Math.max(0, now - attemptStartedAt);
   }
@@ -803,7 +936,7 @@ export function recordFirstOutput(
 /** Snapshot target-specific requested effort even for runTurn adapters with no AdapterRequest. */
 export function recordAttemptRequestedEffort(logCtx: RequestLogContext): void {
   const attempt = logCtx.activeAttempt;
-  if (!attempt) return;
+  if (!attempt || sealedCredentialRefusals.has(attempt)) return;
   delete attempt.requestedEffort;
   try {
     if (typeof logCtx.requestedEffort === "string" && logCtx.requestedEffort) {
@@ -819,6 +952,7 @@ export function recordAdapterReasoning(
   logCtx: RequestLogContext,
   request: AdapterRequest,
 ): void {
+  if (logCtx.activeAttempt && sealedCredentialRefusals.has(logCtx.activeAttempt)) return;
   delete logCtx.effectiveEffort;
   delete logCtx.reasoningWireField;
   delete logCtx.reasoningWireValue;
@@ -842,7 +976,7 @@ export function recordAdapterReasoning(
         && reasoning.wireField !== "reasoning.enabled"
         && reasoning.wireField !== "reasoning.effort"
         && reasoning.wireField !== "thinking_budget"
-        && reasoning.wireField !== "thinking.type")
+        && reasoning.wireField !== "thinking.type" && reasoning.wireField !== "configuration_update")
       || !isValidReasoningWireValue(reasoning.wireField, reasoning.wireValue)) {
       return;
     }
@@ -877,10 +1011,12 @@ export function recordAdapterTierMetadata(
   logCtx: RequestLogContext,
   metadata: AdapterTierMetadata | undefined,
 ): void {
+  if (logCtx.activeAttempt && sealedCredentialRefusals.has(logCtx.activeAttempt)) return;
   delete logCtx.tierOutcome;
   delete logCtx.activeTierMetadata;
   const attempt = logCtx.activeAttempt;
   if (attempt) delete attempt.tierOutcome;
+  bindInferenceProviderLog(logCtx, attempt, metadata);
 
   try {
     const outcome = metadata?.outcome;
@@ -949,40 +1085,11 @@ export function requestLogSpeedLabel(serviceTier: string | undefined): string | 
   return undefined;
 }
 
-export function readConfiguredCodexServiceTier(): string | undefined {
-  try {
-    if (!existsSync(CODEX_CONFIG_PATH)) return undefined;
-    return readRootTomlString(readFileSync(CODEX_CONFIG_PATH, "utf-8"), "service_tier") ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
 
-export function catalogModelSupportsServiceTier(modelId: string, serviceTier: string | undefined): boolean | undefined {
-  if (!serviceTier) return undefined;
-  const requestTier = serviceTier.trim().toLowerCase() === "fast" ? "priority" : serviceTier.trim();
-  try {
-    const catalogPath = readCodexCatalogPath();
-    if (!existsSync(catalogPath)) return undefined;
-    const catalog = JSON.parse(readFileSync(catalogPath, "utf-8")) as { models?: unknown };
-    const models = Array.isArray(catalog.models) ? catalog.models : [];
-    const entry = models.find(model => {
-      if (!model || typeof model !== "object") return false;
-      return (model as { slug?: unknown; id?: unknown }).slug === modelId
-        || (model as { slug?: unknown; id?: unknown }).id === modelId;
-    });
-    if (!entry || typeof entry !== "object") return undefined;
-    const tiers = (entry as { service_tiers?: unknown }).service_tiers;
-    return Array.isArray(tiers) && tiers.some(tier => (
-      tier && typeof tier === "object" && (tier as { id?: unknown }).id === requestTier
-    ));
-  } catch {
-    return undefined;
-  }
-}
 
-export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unknown): void {
+export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unknown, collectUsage = true): void {
   if (!payload || typeof payload !== "object") return;
+  if (logCtx.daybreakProgramOutcome) observeDaybreakProgram(logCtx, payload);
   if (logCtx.observedTerminalStatus === undefined) {
     const eventType = (payload as { type?: unknown }).type;
     const response = (payload as { response?: unknown }).response;
@@ -990,7 +1097,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
       ? (response as { status?: unknown }).status
       : (payload as { status?: unknown }).status;
     if (eventType === "response.completed") {
-      logCtx.observedTerminalStatus = "completed";
+      logCtx.observedTerminalStatus = responsesCompletionError(payload) == null ? "completed" : "failed";
     } else if (eventType === "response.failed") {
       logCtx.observedTerminalStatus = "failed";
     } else if (eventType === "response.incomplete") {
@@ -1012,11 +1119,12 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
   } else if (Object.prototype.hasOwnProperty.call(source, "service_tier")) {
     logCtx.activeTierMetadata?.observeResponseServiceTier(serviceTier);
   }
-  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage);
-  if (usage && !logCtx.usageFromBridge) {
+  const usage = collectUsage && !logCtx.usageFromBridge && !logCtx.clientResponseUsage
+    ? usageFromResponsesPayload((source as { usage?: unknown }).usage) : undefined;
+  if (usage) {
     if (!recordKeyWireAttemptUsage(logCtx, usage)) {
       logCtx.usage = usage;
-      if (logCtx.activeAttempt) logCtx.activeAttempt.usage = usage;
+      if (logCtx.activeAttempt && !sealedCredentialRefusals.has(logCtx.activeAttempt)) logCtx.activeAttempt.usage = usage;
     }
     // Counts taken off a wire, not reported raw. The zero-default token-detail objects strict
     // clients require are indistinguishable here from a measured zero, so the cache detail these
@@ -1025,77 +1133,6 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
   }
 }
 
-export function usageFromResponsesPayload(usage: unknown): OcxUsage | undefined {
-  if (!usage || typeof usage !== "object") return undefined;
-  const raw = usage as {
-    input_tokens?: unknown;
-    output_tokens?: unknown;
-    input_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown; cache_write_1h_tokens?: unknown };
-    output_tokens_details?: { reasoning_tokens?: unknown };
-    total_tokens?: unknown;
-    prompt_tokens?: unknown;
-    completion_tokens?: unknown;
-    prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
-    completion_tokens_details?: { reasoning_tokens?: unknown };
-  };
-  if (typeof raw.input_tokens === "number" && typeof raw.output_tokens === "number") {
-    return {
-      inputTokens: raw.input_tokens,
-      outputTokens: raw.output_tokens,
-      ...(typeof raw.total_tokens === "number" ? { totalTokens: raw.total_tokens } : {}),
-      ...(typeof raw.input_tokens_details?.cached_tokens === "number"
-        ? {
-            cachedInputTokens: raw.input_tokens_details.cached_tokens,
-            cacheReadInputTokens: raw.input_tokens_details.cached_tokens,
-          }
-        : {}),
-      ...(typeof raw.input_tokens_details?.cache_write_tokens === "number"
-        ? { cacheCreationInputTokens: raw.input_tokens_details.cache_write_tokens }
-        : {}),
-      ...(typeof raw.input_tokens_details?.cache_write_1h_tokens === "number"
-        ? { cacheCreation1hInputTokens: raw.input_tokens_details.cache_write_1h_tokens }
-        : {}),
-      ...(typeof raw.output_tokens_details?.reasoning_tokens === "number"
-        ? { reasoningOutputTokens: raw.output_tokens_details.reasoning_tokens }
-        : {}),
-    };
-  }
-  if (typeof raw.prompt_tokens === "number" && typeof raw.completion_tokens === "number") {
-    return {
-      inputTokens: raw.prompt_tokens,
-      outputTokens: raw.completion_tokens,
-      ...(typeof raw.total_tokens === "number" ? { totalTokens: raw.total_tokens } : {}),
-      ...(typeof raw.prompt_tokens_details?.cached_tokens === "number"
-        ? {
-            cachedInputTokens: raw.prompt_tokens_details.cached_tokens,
-            cacheReadInputTokens: raw.prompt_tokens_details.cached_tokens,
-          }
-        : {}),
-      ...(typeof raw.prompt_tokens_details?.cache_write_tokens === "number"
-        ? { cacheCreationInputTokens: raw.prompt_tokens_details.cache_write_tokens }
-        : {}),
-      ...(typeof raw.completion_tokens_details?.reasoning_tokens === "number"
-        ? { reasoningOutputTokens: raw.completion_tokens_details.reasoning_tokens }
-        : {}),
-    };
-  }
-  return undefined;
-}
-
-/**
- * Mark a refusal this proxy synthesized locally. Sets origin to `synthetic` and a
- * distinct local reason so the request log cannot be read as an upstream overload.
- */
-// Typed by the two fields it writes rather than by the whole context: the durable-spend tracker
-// has to mark a row from a narrow view of it, and widening that view to the full context there
-// would pull the entire log shape into a module that touches two of its fields.
-export function markLocalRequestLogRefusal(
-  logCtx: Pick<RequestLogContext, "localTerminalReason" | "terminalSource">,
-  reason: string,
-): void {
-  logCtx.localTerminalReason = reason;
-  logCtx.terminalSource = "synthetic";
-}
 
 export function inspectResponseLogJson(logCtx: RequestLogContext, text: string): void {
   try {
@@ -1127,14 +1164,15 @@ export function inspectResponseLogSsePayloadParsed(
   logCtx: RequestLogContext,
   payload: string | null,
   parsed: unknown | undefined,
+  collectUsage = true,
 ): void {
   if (!payload || payload.trim() === "[DONE]") return;
   const debugEnabled = isUsageDebugEnabled();
   const sseAlreadyMarked = logCtx.usageDebugBodyKind === "sse";
   if (parsed !== undefined) recordGenerationEvent(logCtx, (parsed as { type?: unknown } | null)?.type);
-  if (parsed !== undefined) applyResponseLogMetadata(logCtx, parsed);
+  if (parsed !== undefined) applyResponseLogMetadata(logCtx, parsed, collectUsage);
   else logCtx.activeTierMetadata?.markResponseUnparseable();
-  captureUpstreamErrorParsed(logCtx, payload, parsed);
+  captureUpstreamErrorParsed(logCtx, payload, parsed, true);
   if (debugEnabled) {
     if (!sseAlreadyMarked) {
       logCtx.usageDebugBodyKind = "sse";
@@ -1147,75 +1185,9 @@ export function inspectResponseLogSsePayloadParsed(
   }
 }
 
-/**
- * Capture the upstream error reason into the request log context. Codex/consumer surfaces only
- * see an HTTP-mapped error code (502 → upstream_server_error); the granular reason lives inside
- * a `response.failed` SSE payload's `error.message` (the adapter's redacted upstream message) or
- * a non-streaming JSON error body. We keep the FIRST non-empty reason (the original failure) and
- * run it through redactSecretString so secrets never reach /api/logs. Pure; safe on any text.
- */
-function captureUpstreamError(logCtx: RequestLogContext, text: string | null): void {
-  if (!text) return;
-  let parsed: unknown | undefined;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    /* retain the raw malformed payload for the bounded fallback below */
-  }
-  captureUpstreamErrorParsed(logCtx, text, parsed);
-}
 
-function captureUpstreamErrorParsed(
-  logCtx: RequestLogContext,
-  text: string,
-  parsed: unknown | undefined,
-): void {
-  if (parsed !== undefined && parsed !== null) {
-    const json = parsed as UpstreamErrorPayload;
-    captureUpstreamTerminalDiagnostics(logCtx, json);
-    const reason = json?.response?.incomplete_details?.reason;
-    if (json.type === "response.incomplete"
-      && logCtx.terminalIncompleteReason === undefined
-      && typeof reason === "string"
-      && reason.trim()) {
-      logCtx.terminalIncompleteReason = reason.trim();
-    }
-    if (logCtx.upstreamError) return;
-    const message = upstreamErrorMessageFromPayload(parsed);
-    if (typeof message === "string" && message.trim()) {
-      logCtx.upstreamError = redactSecretString(message).slice(0, 500);
-      return;
-    }
-    // No human-readable error message: fall back to the structured incomplete reason emitted by
-    // the bridge on a stall-timeout or adapter EOF (response.incomplete). Maps the raw reason to a
-    // reader-facing label so a generic 502 in /api/logs explains WHY the turn ended, not just the
-    // mapped HTTP code.
-    if (typeof reason === "string" && reason.trim()) {
-      const incomplete = incompleteReasonDetail(reason.trim()); // A known reason also gets a closed row detail.
-      logCtx.upstreamError = redactSecretString(incomplete.text).slice(0, 500);
-      if (incomplete.detail) logCtx.failureDetail = incomplete.detail;
-    }
-    return;
-  }
-  if (logCtx.upstreamError) return;
-  const trimmed = text.trim();
-  if (trimmed) {
-    logCtx.upstreamError = redactSecretString(trimmed).slice(0, 500);
-  }
-}
 
-/** Map a terminal Responses error object to the HTTP status we record in /api/logs. */
-export function httpStatusFromTerminalError(error: {
-  type?: string;
-  code?: string | null;
-  message?: string;
-} | undefined): number {
-  return httpStatusFromClassifiedTerminalError(error);
-}
 
-export function httpStatusForTerminalStatus(status: ResponsesTerminalStatus): number {
-  return status === "completed" ? 200 : 502;
-}
 
 export function httpStatusForRequestLogTerminal(
   status: ResponsesTerminalStatus,
@@ -1396,7 +1368,7 @@ function cloneKeyUsage(usage: OcxUsage | undefined): OcxUsage | undefined {
 export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxUsage | undefined): boolean {
   if (!usage) return false;
   const attempt = logCtx.activeAttempt;
-  if (!attempt || !keyUsageOwners.has(attempt) || !keyWireUsageBaselines.has(attempt)) return false;
+  if (!attempt || sealedCredentialRefusals.has(attempt) || !keyUsageOwners.has(attempt) || !keyWireUsageBaselines.has(attempt)) return false;
   const baseline = keyWireUsageBaselines.get(attempt);
   const current = { ...usage };
   attempt.usage = baseline
@@ -1417,6 +1389,19 @@ export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (
   finalRequestLogInterceptors.set(logCtx, onRequest);
 }
 
+/** Whether an outer owner already intercepts this context's final-log requests. */
+export function hasFinalRequestLogInterceptor(logCtx: RequestLogContext): boolean {
+  return finalRequestLogInterceptors.has(logCtx);
+}
+
+/** Remove an interceptor, only if it is still the one this owner installed. */
+export function releaseFinalRequestLogInterceptor(
+  logCtx: RequestLogContext,
+  onRequest: (status: number, meta?: FinalRequestLogMetaArg) => void,
+): void {
+  if (finalRequestLogInterceptors.get(logCtx) === onRequest) finalRequestLogInterceptors.delete(logCtx);
+}
+
 /** The outer owner's write: request-level status from the outer outcome, the physical attempt's from the inner one. */
 export function commitInterceptedFinalRequestLog(
   requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMetaArg | undefined,
@@ -1435,7 +1420,7 @@ export function addFinalRequestLog(
 ): void {
   const intercept = finalRequestLogInterceptors.get(logCtx);
   if (intercept) { intercept(status, meta); return; }
-  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog);
+  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog); notifyLinkTurnFinal(logCtx, meta?.terminalStatus);
 }
 
 function writeFinalRequestLog(
@@ -1447,6 +1432,7 @@ function writeFinalRequestLog(
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
+  endClientDeliveryLive(requestId);
   // Mid-stream web-search aborts used to emit response.failed and land as 502/upstream_server_error.
   // Prefer the client-close classification whenever the captured reason says so.
   // A coordinated (attemptStatus) write carries an authoritative outer outcome; skip the heuristic.
@@ -1454,7 +1440,7 @@ function writeFinalRequestLog(
     ? 499
     : status;
   // Locally assigned codes name proxy refusals that status and upstream text cannot reconstruct.
-  const errorCode = logCtx.errorCode ?? requestLogErrorCode(
+  const errorCode = logCtx.errorCode ?? bareVerdictRowErrorCode(logCtx) ?? requestLogErrorCode(
     effectiveStatus,
     logCtx.upstreamError,
     logCtx.terminalErrorCode,
@@ -1465,7 +1451,8 @@ function writeFinalRequestLog(
   const closeReason = effectiveStatus === 499
     ? "client_cancel"
     : meta?.closeReason;
-  if (logCtx.activeAttempt) {
+  const sealedRefusal = retainRefusedAccount(logCtx);
+  if (logCtx.activeAttempt && !sealedRefusal) {
     finishRequestAttempt(
       logCtx.activeAttempt,
       attemptStatus ?? effectiveStatus,
@@ -1477,7 +1464,7 @@ function writeFinalRequestLog(
     // The final row and its active physical attempt describe the same terminal. Preserve the
     // semantic code on both so detailed attempt telemetry cannot regress to a generic status code.
     const attemptErrorCode = attemptStatus === undefined ? errorCode : attemptStatus < 400 ? undefined
-      : logCtx.errorCode ?? requestLogErrorCode(attemptStatus, logCtx.upstreamError, logCtx.terminalErrorCode, false);
+      : logCtx.errorCode ?? bareVerdictRowErrorCode(logCtx) ?? requestLogErrorCode(attemptStatus, logCtx.upstreamError, logCtx.terminalErrorCode, false);
     if (attemptErrorCode) logCtx.activeAttempt.errorCode = attemptErrorCode;
     else delete logCtx.activeAttempt.errorCode;
   }
@@ -1495,14 +1482,14 @@ function writeFinalRequestLog(
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),
   });
-  if (attemptStatus !== undefined && logCtx.activeAttempt) attributePhysicalAttempt(logCtx.activeAttempt);
+  if (attemptStatus !== undefined && logCtx.activeAttempt && !sealedRefusal) attributePhysicalAttempt(logCtx.activeAttempt);
   // The one seam every request passes exactly once, whatever transport served it and however
-  // it ended. The terminal usage belongs to the last send that left; the ledger resolves every
-  // earlier send of this request as unresolved spend rather than handing its tokens back.
+  // it ended. The ledger gives per-send usage precedence over terminal usage and keeps unknown
+  // physical spend unresolved.
   logCtx.spendTracker?.settle(logCtx.usage);
   const existing = finalizedUsage(
     logCtx.providerAdapter ?? logCtx.provider,
-    logCtx.usage,
+    completeParsedAttemptCharge(logCtx.activeAttempt, logCtx.usage),
     logCtx.usageLogInputTokens,
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
@@ -1519,15 +1506,16 @@ function writeFinalRequestLog(
     ...(attempt.deliverySummary ? { deliverySummary: { ...attempt.deliverySummary } } : {}),
   }));
   const isCombo = logCtx.comboId !== undefined && (attempts?.length ?? 0) > 0;
-  // A key or account rotation splits the attempt and clears `logCtx.usage`, so a multi-attempt
-  // request totals from its attempts, combo or not. One attempt keeps the request-level usage
-  // (and its input estimate); a locally answered row sent nothing and keeps its own.
-  const aggregate = isCombo || ((attempts?.length ?? 0) > 1 && logCtx.localTerminalReason === undefined)
-    ? aggregateAttemptUsage(attempts ?? [])
+  // Rotations split usage across attempts. A detached recovery can be the only send, with no
+  // active attempt or request-level usage. An ordinary single attempt keeps the row's usage.
+  const aggregate = attempts?.length && (isCombo || (logCtx.localTerminalReason === undefined
+    && (attempts.length > 1 || (!logCtx.activeAttempt && attempts[0]?.usage))))
+    ? aggregateAttemptUsage(attempts)
     : null;
   const loggedUsage = aggregate?.usage ?? existing.usage;
-  const usageStatus = aggregate?.status ?? existing.status;
-  const totalTokens = aggregate?.totalTokens ?? existing.totalTokens;
+  const totalOnlyTokens = loggedUsage ? undefined : logCtx.usageTotalOnlyTokens;
+  const usageStatus = aggregate?.status ?? (totalOnlyTokens !== undefined ? "reported" : existing.status);
+  const totalTokens = aggregate?.totalTokens ?? (totalOnlyTokens !== undefined ? totalOnlyTokens : existing.totalTokens);
   const spend = requestSpendRecord(logCtx, attempts);
   const durationMs = Date.now() - start;
   logCtx.requestMetricsRecorder?.recordFinalRequest({
@@ -1563,6 +1551,15 @@ function writeFinalRequestLog(
     cacheProvenance,
     ...(logCtx.cacheDiagnosticDraft ? { draft: logCtx.cacheDiagnosticDraft } : {}),
   });
+  finalizeSessionInspectorLog(logCtx, { isCombo, status: effectiveStatus, durationMs, usage: loggedUsage });
+  // Provider cache affinity: this is the one seam every request passes exactly
+  // once with its terminal status, the credential that ultimately served (the
+  // entry id captured beside the account label at each stamp, rotations
+  // included), and cache usage already normalized from whichever adapter
+  // answered. A success binds or refreshes the conversation on that
+  // credential; a quota/auth terminal releases it so the next request is
+  // placed fresh instead of re-offered a credential that just refused.
+  finalizeProviderCacheAffinity(logCtx, effectiveStatus, logCtx.usage ?? loggedUsage);
   // Sanitize at the logging layer, not only at the one call site that populates this today.
   // The value originates in an upstream-supplied model id, so an unsanitized newline would
   // let a single field forge a record boundary in any line-oriented log viewer. Doing it here
@@ -1574,17 +1571,20 @@ function writeFinalRequestLog(
   // Keyed by the live attempt objects, not the detached copies above.
   const protocolTrace = protocolTraceForRequest(logCtx, logCtx.attempts);
   // Projected before any writer (an injected one too): the row keeps only proxy-owned error facts.
+  reportCommittedTerminalCooldown(logCtx, meta, attempts, effectiveStatus);
   addLog(projectErrorDetail({
     requestId,
+    ...requestKindField(logCtx.requestKind),
     ...(isLogicalRequestId(logicalRequestId) ? { logicalRequestId } : {}),
     timestamp: start,
+    ...(isKnownClassifierStage(logCtx.classifierStage) ? { classifierStage: logCtx.classifierStage } : {}),
     model: isCombo ? logCtx.requestedModel! : logCtx.model,
     provider: isCombo ? "combo" : logCtx.provider,
-    client: normalizeRecordedClient(logCtx.client) ?? "unknown",
+    client: normalizeRecordedClient(logCtx.client) ?? "unknown", ...clientNameField(logCtx.clientName),
     ...(logCtx.surface ? { surface: logCtx.surface } : {}),
     ...(logCtx.apiKeyId ? { apiKeyId: logCtx.apiKeyId } : {}),
-    ...(logCtx.admissionKind ? { admissionKind: logCtx.admissionKind } : {}),
-    ...(logCtx.inboundProtocol ? { inboundProtocol: logCtx.inboundProtocol } : {}),
+    ...(logCtx.admissionKind ? { admissionKind: logCtx.admissionKind } : {}), ...(logCtx.routedProvider && !isCombo ? { routedProvider: logCtx.routedProvider } : {}),
+    ...(logCtx.inboundProtocol ? { inboundProtocol: logCtx.inboundProtocol } : {}), ...linkLogField(logCtx.link), ...requestBodyLogField(logCtx), ...clientDeliveryField(logCtx.clientDelivery),
     ...(logCtx.localTerminalReason
       ? { localTerminalReason: sanitizeLogMetadataString(logCtx.localTerminalReason) }
       : {}),
@@ -1606,11 +1606,12 @@ function writeFinalRequestLog(
     ...(logCtx.configuredServiceTier ? { configuredServiceTier: logCtx.configuredServiceTier } : {}),
     ...(logCtx.configuredSpeedLabel ? { configuredSpeedLabel: logCtx.configuredSpeedLabel } : {}),
     ...(logCtx.modelSupportsServiceTier !== undefined ? { modelSupportsServiceTier: logCtx.modelSupportsServiceTier } : {}),
-    ...(logCtx.responseServiceTier ? { responseServiceTier: logCtx.responseServiceTier } : {}),
+    ...(logCtx.responseServiceTier ? { responseServiceTier: logCtx.responseServiceTier } : {}), ...inferenceProviderField(attempts?.length ? attempts.at(-1) : logCtx),
     ...((attempts?.at(-1)?.tierOutcome ?? logCtx.tierOutcome)
       ? { tierOutcome: attempts?.at(-1)?.tierOutcome ?? { ...logCtx.tierOutcome! } }
       : {}),
     ...modelIdentityLogFields(logCtx),
+    ...daybreakProgramFields(logCtx),
     status: effectiveStatus,
     durationMs,
     ...(logCtx.firstOutputMs !== undefined ? { firstOutputMs: logCtx.firstOutputMs } : {}),
@@ -1619,9 +1620,9 @@ function writeFinalRequestLog(
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     ...(closeReason ? { closeReason } : {}),
     ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(logCtx.failureDetail ? { failureDetail: logCtx.failureDetail } : {}),
-    ...(logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
-    ...upstreamDiagnosticLogFields(logCtx),
-    usageStatus,
+    ...(logCtx.upstreamCondition && !upstreamErrorIsLocal(logCtx) ? { upstreamCondition: logCtx.upstreamCondition } : {}),
+    // A local verdict's failed frame is proxy-authored; its code/type are not upstream diagnostics.
+    ...(upstreamErrorIsLocal(logCtx) ? {} : upstreamDiagnosticLogFields(logCtx)), usageStatus,
     ...(loggedUsage ? { usage: loggedUsage } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(attempts !== undefined ? { attempts } : {}),
@@ -1632,6 +1633,8 @@ function writeFinalRequestLog(
     ...(loggedUsage || cacheProvenance !== "unknown" ? { cacheProvenance } : {}),
     ...(logCtx.affinity ? { affinity: logCtx.affinity } : {}),
     ...(logCtx.affinityReason ? { affinityReason: logCtx.affinityReason } : {}),
+    ...(logCtx.cacheAffinity ? { cacheAffinity: logCtx.cacheAffinity } : {}),
+    ...(logCtx.cacheAffinityReason ? { cacheAffinityReason: logCtx.cacheAffinityReason } : {}),
     ...(logCtx.conversationStateScrub === "account-change"
       ? { conversationStateScrub: "account-change" }
       : {}),
@@ -1764,28 +1767,10 @@ export function beginRequestAttempt(
   };
 }
 
-/** Preserve metered JSON failures before key recovery consumes/cancels their body. */
-export async function recordKeyAttemptFailure(logCtx: RequestLogContext, response: Response, signal?: AbortSignal): Promise<void> {
-  const attempt = logCtx.activeAttempt;
-  if (!attempt || !KEY_ACCOUNT_LOG_LABEL_RE.test(attempt.accountLogLabel ?? "")) return;
-  attempt.status = response.status;
-  const cancelOriginal = (): void => { try { void response.body?.cancel().catch(() => {}); } catch { /* closed */ } };
-  signal?.addEventListener("abort", cancelOriginal, { once: true });
-  try {
-    if (signal?.aborted) { cancelOriginal(); return; }
-    const body = await readBoundedResponseBody(response.clone(), { signal, totalTimeoutMs: 1000, inactivityTimeoutMs: 1000 });
-    if (body.truncated || body.oversized) return;
-    const value = JSON.parse(body.text);
-    const usage = usageFromResponsesPayload(value?.usage ?? value?.response?.usage);
-    if (usage) recordKeyWireAttemptUsage(logCtx, usage);
-  } catch { /* Absent/malformed usage remains unknown; recovery still owns the response. */ }
-  finally { signal?.removeEventListener("abort", cancelOriginal); }
-}
-
 /** Add raw per-response usage before a bridge combines multiple rounds for the client. */
 export function recordKeyAttemptUsage(logCtx: RequestLogContext, usage: OcxUsage | undefined): void {
   const attempt = logCtx.activeAttempt;
-  if (!attempt || !usage) return;
+  if (!attempt || sealedCredentialRefusals.has(attempt) || !usage) return;
   attempt.usage = attempt.usage
     ? aggregateAttemptUsage([{ ...attempt, usageStatus: attempt.usage.estimated ? "estimated" : "reported" },
       { ...attempt, usage, usageStatus: usage.estimated ? "estimated" : "reported" }]).usage
@@ -1808,33 +1793,39 @@ export function noteProviderAttemptSend(
   stampApiKeyAccountLabel(logCtx, providerName, provider);
   const next = logCtx.accountLogLabel;
   if (attempt && usesApiKeyAccount(provider)) keyUsageOwners.add(attempt);
-  if (attempt && attempt.sendCount > 0 && (attemptAccountChanged(previous, next, attempt.provider, logCtx.provider)
+  const recoveryStatus = credentialRecoveryStatus(recovery);
+  if (attempt && attempt.sendCount > 0 && (sealedCredentialRefusals.has(attempt) || recoveryStatus !== undefined
+    || attemptAccountChanged(previous, next, attempt.provider, logCtx.provider)
     || resolved && (attempt.model !== resolved.model || attempt.adapter !== resolved.adapter))) {
-    // An input estimate is not evidence that a failed send used that many tokens.
-    delete attempt.inputTokenEstimate;
-    // An account-scoped recovery kind names the status the sealed account answered.
-    finishRequestAttempt(attempt, attempt.status >= 100 ? attempt.status
-      : recovery === "key-401" || recovery === "oauth-401" ? 401 : recovery === "oauth-account-403" ? 403
-        : recovery === "oauth-account-402" ? 402 : recovery?.includes("429") ? 429 : 502,
-    Date.now() - (logCtx.activeAttemptStartedAt ?? Date.now()), attempt.usage);
-    // This attempt is being sealed because a NAMED recovery rejected it, so the recovery kind
-    // is direct evidence here rather than an inference from history. Without this the sealed
-    // attempt would reach the ledger with no attribution at all: the finalization seam below
-    // only ever sees the last attempt of the request.
-    attributeSealedAttempt(attempt, recovery);
+    if (!sealedCredentialRefusals.delete(attempt)) {
+      delete attempt.inputTokenEstimate;
+      finishRequestAttempt(attempt, attempt.status >= 100 ? attempt.status
+        : recoveryStatus ?? (recovery === "rate-limit-429" ? 429 : 502),
+      Date.now() - (logCtx.activeAttemptStartedAt ?? Date.now()), attempt.usage);
+      // Finalization sees only the live segment, so attribute this refusal before snapshotting it.
+      attributeSealedAttempt(attempt, recovery);
+    }
     const completed = { ...attempt, recoveryKinds: [...attempt.recoveryKinds],
       ...(attempt.usage ? { usage: { ...attempt.usage } } : {}),
       ...(attempt.deliverySummary ? { deliverySummary: { ...attempt.deliverySummary } } : {}),
+      ...(attempt.wire ? { wire: { ...attempt.wire } } : {}),
       ...(attempt.tierOutcome ? { tierOutcome: { ...attempt.tierOutcome } } : {}) };
     const attempts = logCtx.attempts ??= [attempt];
     const index = attempts.indexOf(attempt);
     if (index >= 0) attempts.splice(index, 0, completed);
     else attempts.push(completed, attempt);
     const fresh = beginRequestAttempt(completed.ordinal + 1, providerName, completed.model, completed.adapter);
+    if (completed.labRouteSubjectId && completed.provider === logCtx.provider
+      && (!resolved || (completed.model === resolved.model && completed.adapter === resolved.adapter))) {
+      fresh.labRouteSubjectId = completed.labRouteSubjectId;
+    }
     // Effort/tier metadata describes the request and is captured before the physical send.
-    for (const key of ["requestedEffort", "effectiveEffort", "reasoningWireField", "reasoningWireValue", "tierOutcome"] as const) {
+    for (const key of ["requestedEffort", "effectiveEffort", "reasoningWireField", "reasoningWireValue"] as const) {
       if (completed[key] !== undefined) Object.assign(fresh, { [key]: completed[key] });
     }
+    // The response observer owns this live object; the sealed row keeps its snapshot.
+    if (attempt.tierOutcome) fresh.tierOutcome = attempt.tierOutcome;
+    if (completed.selectedModel && (!resolved || resolved.model === completed.model)) fresh.selectedModel = completed.selectedModel;
     for (const key of Object.keys(attempt)) delete (attempt as unknown as Record<string, unknown>)[key];
     Object.assign(attempt, fresh);
     delete logCtx.usage;
@@ -1858,7 +1849,7 @@ export function recordAttemptCredentialSource(
   provider: Pick<OcxProviderConfig, "authMode" | "baseUrl" | "adapter">,
   adapterName: string = provider.adapter,
 ): void {
-  if (!attempt) return;
+  if (!attempt || sealedCredentialRefusals.has(attempt)) return;
   // Rebinding an attempt to an unrecognized route must not retain its previous attribution.
   delete attempt.credentialSource;
   if (providerName !== "xai"
@@ -1883,7 +1874,7 @@ export function noteAttemptSend(
   inputTokenEstimate: number | undefined,
   recovery?: AttemptRecoveryKind,
 ): void {
-  if (!attempt) return;
+  if (!attempt || sealedCredentialRefusals.has(attempt)) return;
   attempt.sendCount += 1;
   if (typeof inputTokenEstimate === "number"
     && Number.isFinite(inputTokenEstimate)
@@ -1906,9 +1897,10 @@ export function finishRequestAttempt(
   durationMs: number,
   usage?: OcxUsage,
 ): PersistedUsageAttempt {
+  if (sealedCredentialRefusals.has(attempt)) return attempt;
   const finalized = finalizedUsage(
     attempt.adapter,
-    usage ?? attempt.usage,
+    completeParsedAttemptCharge(attempt, usage ?? attempt.usage),
     attempt.inputTokenEstimate,
     contextWindowForModel(attempt.adapter, attempt.model),
     attempt.locallyAnswered === true,
@@ -1926,73 +1918,16 @@ export function finishRequestAttempt(
   return attempt;
 }
 
-export function aggregateAttemptUsage(
-  attempts: readonly PersistedUsageAttempt[],
-): FinalizedUsageResult {
-  // A usage-less attempt that never reached upstream spent nothing (summary.ts `spentNothing`),
-  // so it cannot leave the row's usage unknown.
-  const measured = attempts.filter(attempt => attempt.usage
-    || (attempt.sendCount !== 0 && attempt.locallyAnswered !== true));
-  const status: UsageStatus = measured.length > 0
-    && measured.every(attempt => attempt.usageStatus === "unsupported")
-    ? "unsupported"
-    : measured.some(attempt => (
-        attempt.usageStatus === "unreported" || attempt.usageStatus === "unsupported"
-      ))
-      ? "unreported"
-      : measured.some(attempt => attempt.usageStatus === "estimated")
-        ? "estimated"
-        : measured.length > 0
-          ? "reported"
-          : "unreported";
-
-  const usages = attempts.flatMap(attempt => attempt.usage ? [attempt.usage] : []);
-  if (usages.length === 0) return { status };
-
-  const sumOptional = (
-    key: "cachedInputTokens" | "cacheReadInputTokens" | "cacheCreationInputTokens" | "cacheCreation1hInputTokens"
-      | "reasoningOutputTokens" | "providerCredits",
-  ): number | undefined => {
-    const present = usages.flatMap(usage => (
-      typeof usage[key] === "number" ? [usage[key] as number] : []
-    ));
-    return present.length > 0 ? present.reduce((sum, value) => sum + value, 0) : undefined;
-  };
-  const cachedInputTokens = sumOptional("cachedInputTokens");
-  // Readers take `cacheReadInputTokens ?? cachedInputTokens` (usage/cost.ts), so once any attempt
-  // reports the read field, an attempt that only reports `cachedInputTokens` must count in it too.
-  const cacheReadInputTokens = sumOptional("cacheReadInputTokens") === undefined ? undefined
-    : usages.reduce((sum, usage) => sum + (usage.cacheReadInputTokens ?? usage.cachedInputTokens ?? 0), 0);
-  const cacheCreationInputTokens = sumOptional("cacheCreationInputTokens");
-  const cacheCreation1hInputTokens = sumOptional("cacheCreation1hInputTokens");
-  const reasoningOutputTokens = sumOptional("reasoningOutputTokens");
-  const providerCredits = sumOptional("providerCredits");
-  const totalTokens = usages.reduce(
-    (sum, usage) => sum + (usageTotalTokens(usage) ?? 0),
-    0,
-  );
-  const aggregate: OcxUsage = {
-    inputTokens: usages.reduce((sum, usage) => sum + usage.inputTokens, 0),
-    outputTokens: usages.reduce((sum, usage) => sum + usage.outputTokens, 0),
-    totalTokens,
-    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-    ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
-    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
-    ...(cacheCreation1hInputTokens !== undefined ? { cacheCreation1hInputTokens } : {}),
-    ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
-    ...(providerCredits !== undefined ? { providerCredits } : {}),
-    ...(status === "estimated" ? { estimated: true } : {}),
-    ...(usages.every(usage => usage.upstreamReported) ? { upstreamReported: true as const } : {}),
-  };
-  return { usage: aggregate, status, totalTokens };
-}
-
 export function getRequestLogEntries(): RequestLogEntry[] { return requestLog; }
+
+export function getEvictedRequestLogDigests(): readonly string[] { return evictedRequestLogDigests; }
 
 /** Test-only process-state reset for isolated integration harnesses. */
 export function clearRequestLogsForTests(): void {
   requestLog.length = 0;
   requestLogBytes = 0;
+  evictedRequestLogDigests.length = 0;
   requestLogsHydratedFromDisk = false;
   requestLogObserversForTests.clear();
+  clearClientDeliveryLiveForTests();
 }

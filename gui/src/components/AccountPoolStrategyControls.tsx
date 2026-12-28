@@ -10,14 +10,18 @@ import { HelpButton, HelpRegion } from "./v2-accounts/surface";
 import { useHelp } from "./v2-accounts/use-help";
 
 const STRATEGY_LABEL_KEYS = {
+  "preserve-long-quota": "accountPool.strategyPreserveLongQuota",
   "reset-first": "accountPool.strategyResetFirst",
+  "reset-near-weighted": "accountPool.strategyResetNearWeighted",
   quota: "accountPool.strategyQuota",
   "round-robin": "accountPool.strategyRoundRobin",
   "fill-first": "accountPool.strategyFillFirst",
 } as const;
 
 const STRATEGY_HINT_KEYS = {
+  "preserve-long-quota": "accountPool.strategyHintPreserveLongQuota",
   "reset-first": "accountPool.strategyHintResetFirst",
+  "reset-near-weighted": "accountPool.strategyHintResetNearWeighted",
   quota: "accountPool.strategyHintQuota",
   "round-robin": "accountPool.strategyHintRoundRobin",
   "fill-first": "accountPool.strategyHintFillFirst",
@@ -59,19 +63,22 @@ export default function AccountPoolStrategyControls({
 }: AccountPoolStrategyControlsProps) {
   const t = useT();
   const help = useHelp();
-  const strategyOptions = ACCOUNT_POOL_STRATEGIES.filter(value => codex || value !== "reset-first").map((value) => ({
+  const strategyOptions = ACCOUNT_POOL_STRATEGIES.filter(value => codex || (value !== "reset-first" && value !== "preserve-long-quota")).map((value) => ({
     value,
     label: t(STRATEGY_LABEL_KEYS[value]),
   }));
 
   const thresholdSummary = (() => {
-    if (threshold === undefined) return null;
+    if (threshold === undefined || strategy === "reset-near-weighted") return null;
     if (strategy === "round-robin") {
       return t("accountPool.thresholdNotUsed");
     }
     if (threshold > 0) {
       if (strategy === "fill-first") {
         return t("accountPool.drainAtThreshold", { threshold: String(threshold) });
+      }
+      if (strategy === "preserve-long-quota") {
+        return t("accountPool.preserveBelowThreshold", { threshold: String(threshold) });
       }
       if (strategy === "reset-first") {
         return t("accountPool.resetBelowThreshold", { threshold: String(threshold) });
@@ -122,7 +129,7 @@ export default function AccountPoolStrategyControls({
           )}
         </div>
       </div>
-      {strategy === "round-robin" && (
+      {(strategy === "round-robin" || strategy === "reset-near-weighted") && (
         <div className="setting-row">
           <label className="setting-label" htmlFor={stickyInputId}>
             <span className="title">{t("accountPool.stickyLimit")}</span>

@@ -6,7 +6,7 @@ import { anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeekly
 import { resolveAnthropicAccountIdentity } from "../../src/oauth/anthropic-identity";
 import { providerQuotaWindows } from "../../src/quota-pool/assemble";
 import { pooledWindows } from "../../src/quota-pool/pooled";
-import { anthropicResetGrantBlocker, parseAnthropicResetGrantStatus } from "../../src/providers/anthropic-reset-grants";
+import { AnthropicResetGrantUnknownOutcome, anthropicResetGrantBlocker, claimAnthropicResetGrant, fetchAnthropicOrganizationUuid, fetchAnthropicResetGrantStatus, parseAnthropicResetGrantStatus } from "../../src/providers/anthropic-reset-grants";
 import { normalizeAnthropicQuota } from "../../src/providers/quota/account-cache";
 import { earliestQuotaResetAt } from "../../src/combos/reset-window";
 import type { ProviderQuota } from "../../src/providers/quota-types";
@@ -54,11 +54,41 @@ test("cached display-only family rows drop expired and malformed entries", () =>
   expect(quota?.displayWindows).toEqual([{ label: "Fable", scope: "model", percent: 0, resetAt: future }]);
 });
 
-test("R3 inactive session retains the zero session meter", async () => {
+test("R3 inactive session omits the 5h meter", async () => {
   const quota = await parse(inactiveSessionUsage);
-  expect(quota?.fiveHourPercent).toBe(0);
+  expect(quota?.fiveHourPercent).toBeUndefined();
   expect(quota?.fiveHourResetAt).toBeUndefined();
-  expect(rawAnthropicUsageWindows(inactiveSessionUsage, now).map(row => row.window)).toEqual(["5h", "weekly"]);
+  expect(rawAnthropicUsageWindows(inactiveSessionUsage, now).map(row => row.window)).toEqual(["weekly"]);
+});
+
+test("an inactive session row with a percent does not resurrect legacy five_hour", async () => {
+  const body = { five_hour: { utilization: 12, resets_at: weeklyReset }, seven_day: { utilization: 53, resets_at: weeklyReset },
+    limits: [{ kind: "session", percent: 42, resets_at: weeklyReset, is_active: false },
+      { kind: "weekly_all", percent: 53, resets_at: weeklyReset, is_active: true }] };
+  const quota = await parse(body);
+  expect(quota?.fiveHourPercent).toBeUndefined();
+  expect(quota?.fiveHourResetAt).toBeUndefined();
+  expect(quota?.weeklyPercent).toBe(53);
+  expect(rawAnthropicUsageWindows(body, now).map(row => row.window)).toEqual(["weekly"]);
+  // Shown from the current limits row, never from the legacy duplicate.
+  expect(quota?.displayWindows).toEqual([{ label: "5h", percent: 42, resetAt: Date.parse(weeklyReset) }]);
+});
+
+test("an inactive session is displayed without reaching routing or reset ordering", async () => {
+  const quota = (await parse({ five_hour: { utilization: 100 },
+    limits: [{ kind: "session", percent: 100, resets_at: weeklyReset, is_active: false },
+      { kind: "weekly_all", percent: 53, resets_at: weeklyReset, is_active: true }] }))!;
+  const without: ProviderQuota = { ...quota };
+  delete without.displayWindows;
+  expect(quota.displayWindows).toEqual([{ label: "5h", percent: 100, resetAt: Date.parse(weeklyReset) }]);
+  expect(providerQuotaWindows(quota, "measured", now)).toEqual(providerQuotaWindows(without, "measured", now));
+  expect(earliestQuotaResetAt(quota, now)).toEqual(earliestQuotaResetAt(without, now));
+});
+
+test("an Ultra null five_hour with an inactive session row shows no 5h bar", async () => {
+  const quota = await parse({ five_hour: null, limits: [{ kind: "session", percent: 20, is_active: false },
+    { kind: "weekly_all", percent: 53, is_active: true }] });
+  expect(quota?.displayWindows).toBeUndefined();
 });
 
 test("limits weekly_all works with missing five_hour and no legacy seven_day", async () => {
@@ -115,9 +145,12 @@ test("R1 inactive weekly retains both shared projections", async () => {
   expect(rawAnthropicUsageWindows(maxTeamInactiveWeeklyUsage, now).map(row => row.window)).toEqual(["5h", "weekly"]);
   expect(providerQuotaWindows(quota!, "measured", now).map(row => row.id)).toEqual(["5h", "weekly"]);
 });
-test("R2 inactive session retains its measured usage", async () => {
+test("R2 inactive session does not resurrect legacy five_hour", async () => {
   const quota = await parse(maxTeamInactiveSessionUsage);
-  expect(quota).toMatchObject({ fiveHourPercent: 40, fiveHourResetAt: Date.parse(weeklyReset), weeklyPercent: 56 });
+  expect(quota).toMatchObject({ weeklyPercent: 56 });
+  expect(quota?.fiveHourPercent).toBeUndefined();
+  expect(quota?.fiveHourResetAt).toBeUndefined();
+  expect(rawAnthropicUsageWindows(maxTeamInactiveSessionUsage, now).map(row => row.window)).toEqual(["weekly"]);
 });
 test("R5 Ultra null five_hour and missing session flag has no 5h meter", async () => {
   const quota = await parse({ five_hour: null, limits: [{ kind: "session", percent: 7 }] });
@@ -259,11 +292,12 @@ test("a usage probe without a share drops the previous weekly allowance", () => 
 
 test("an inactive Fable row with no legacy key is displayed with its percent, reset and weekly share", async () => {
   const quota = await parse(inactiveFableShareUsage);
-  // The inactive session still shows because legacy five_hour is not null (#8088 is unchanged).
-  expect(quota).toMatchObject({ fiveHourPercent: 35, weeklyPercent: 91, weeklyResetAt: Date.parse(inactiveFableWeeklyReset) });
+  // The inactive session row is skipped, so legacy five_hour cannot publish a 5h meter.
+  expect(quota).toMatchObject({ weeklyPercent: 91, weeklyResetAt: Date.parse(inactiveFableWeeklyReset) });
+  expect(quota?.fiveHourPercent).toBeUndefined();
   expect(quota?.customWindows ?? []).toEqual([]);
   // The bar is Fable's own 4%, never the weekly-scale used_percent_of_weekly (2).
-  expect(quota?.displayWindows).toEqual([{ label: "Fable", scope: "model", percent: 4,
+  expect(quota?.displayWindows).toEqual([expect.objectContaining({ label: "5h", percent: 35 }), { label: "Fable", scope: "model", percent: 4,
     resetAt: Date.parse(inactiveFableWeeklyReset), weeklyAllowancePercent: 50 }]);
   expect(hasAnthropicFamilyEnumeration(quota!)).toBe(true);
 });
@@ -284,7 +318,7 @@ test("display-only rows never reach routing, exhaustion or reset ordering", asyn
   expect(decisions(quota)).toEqual(decisions(routedOnly));
   expect(decisions(louder)).toEqual(decisions(routedOnly));
   // The binding weekly_all row (91%, critical) still drives routing; Fable's 4% does not.
-  expect(providerQuotaWindows(quota, "measured", now).map(row => [row.id, row.usedPercent])).toEqual([["5h", 35], ["weekly", 91]]);
+  expect(providerQuotaWindows(quota, "measured", now).map(row => [row.id, row.usedPercent])).toEqual([["weekly", 91]]);
   expect(anthropicModelPercents(quota, "claude-fable-5-2")).not.toContain(4);
   expect(rawAnthropicUsageWindows(inactiveFableShareUsage, now).some(row => row.window === "fable")).toBe(false);
 });
@@ -292,7 +326,7 @@ test("display-only rows never reach routing, exhaustion or reset ordering", asyn
 test("plans that report no Fable row get no Fable bar", async () => {
   for (const body of [maxTeamInactiveWeeklyUsage, maxTeamInactiveSessionUsage]) {
     const quota = await parse(body);
-    expect(quota?.displayWindows).toBeUndefined();
+    expect(quota?.displayWindows?.some(row => row.label === "Fable") ?? false).toBe(false);
     expect(quota?.customWindows ?? []).toEqual([]);
   }
 });
@@ -312,4 +346,127 @@ test("cached quota windows drop a weekly share outside (0, 100] and keep the row
   const valid = { label: "Fable", scope: "model" as const, percent: 4, resetAt: future, weeklyAllowancePercent: 50 };
   expect(normalizeAnthropicQuota({ weeklyPercent: 40, weeklyResetAt: future, updatedAt: now, displayWindows: [valid] }, now)?.displayWindows)
     .toEqual([valid]);
+});
+
+test("every Anthropic bearer request refuses redirects, like the profile probe", async () => {
+  const seen: Array<RequestRedirect | undefined> = [];
+  const fetchFn = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    seen.push(init?.redirect);
+    return Response.json({}, { status: 500 });
+  }) as typeof fetch;
+  globalThis.fetch = fetchFn;
+  await probeAnthropicUsageQuota("synthetic-usage-bearer");
+  const options = { accessToken: "synthetic-usage-bearer", fetchFn };
+  await fetchAnthropicResetGrantStatus(options).catch(() => {});
+  await claimAnthropicResetGrant({ ...options, organizationUuid: "00000000-0000-4000-8000-000000000000",
+    grantId: "synthetic-grant", requestId: "synthetic-request" }).catch(() => {});
+  expect(seen).toEqual(["error", "error", "error"]);
+});
+
+test("a redirected reset-grant read or claim never reaches the redirect target", async () => {
+  let targetHits = 0;
+  const target = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => { targetHits++; return Response.json({}, { status: 500 }); } });
+  const origin = Bun.serve({ port: 0, hostname: "127.0.0.1",
+    fetch: req => new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${target.port}${new URL(req.url).pathname}` } }) });
+  try {
+    const options = { accessToken: "synthetic-usage-bearer", origin: `http://127.0.0.1:${origin.port}` };
+    for (const read of [fetchAnthropicResetGrantStatus, fetchAnthropicOrganizationUuid]) {
+      const error = await read(options).then(() => null, (failure: unknown) => failure);
+      expect(error).toMatchObject({ name: "AnthropicResetGrantError", code: "upstream" });
+    }
+    await expect(claimAnthropicResetGrant({ ...options, organizationUuid: "00000000-0000-4000-8000-000000000000",
+      grantId: "synthetic-grant", requestId: "synthetic-request" })).rejects.toBeInstanceOf(AnthropicResetGrantUnknownOutcome);
+    expect(targetHits).toBe(0);
+  } finally {
+    origin.stop(true);
+    target.stop(true);
+  }
+});
+// Live shapes (2026-11-18). Usage-based Enterprise reports only extra_usage; a Max plan with
+// extra usage switched off still carries a zeroed extra_usage block next to its real windows.
+const enterpriseUsage = {
+  five_hour: null, seven_day: null, seven_day_opus: null, seven_day_sonnet: null, limits: [],
+  extra_usage: { is_enabled: true, monthly_limit: 24300, used_credits: 1356, utilization: 5.580246913580247,
+    currency: "USD", decimal_places: 2, disabled_reason: null, user_disabled: false, spend_limit_reached: false },
+};
+
+test("usage-based Enterprise with no plan windows reports monthly usage from extra_usage", async () => {
+  const quota = await parse(enterpriseUsage);
+  expect(quota?.monthlyPercent).toBeCloseTo(5.58, 2);
+  expect(quota?.monthlyResetAt).toBeUndefined();
+  expect(quota?.fiveHourPercent).toBeUndefined();
+  expect(quota?.weeklyPercent).toBeUndefined();
+});
+
+test("monthly usage falls back to used_credits over monthly_limit, and clamps", async () => {
+  const base = enterpriseUsage.extra_usage;
+  expect((await parse({ ...enterpriseUsage, extra_usage: { ...base, utilization: null, used_credits: 12150 } }))?.monthlyPercent).toBe(50);
+  expect((await parse({ ...enterpriseUsage, extra_usage: { ...base, utilization: 140 } }))?.monthlyPercent).toBe(100);
+});
+
+test("monthly usage takes the higher reading when utilization and credit counters disagree", async () => {
+  const body = { ...enterpriseUsage, extra_usage: {
+    is_enabled: true, utilization: 10, used_credits: 100, monthly_limit: 100,
+  } };
+  expect((await parse(body))?.monthlyPercent).toBe(100);
+  expect(rawAnthropicUsageWindows(body, now)).toEqual([{ window: "monthly", percent: 100, observedAt: now }]);
+  const belowCap = { ...body, extra_usage: { ...body.extra_usage, used_credits: 45 } };
+  expect((await parse(belowCap))?.monthlyPercent).toBe(45);
+});
+
+test("a monthly value follows the credit balance on the next read, with no reset time", async () => {
+  expect((await parse(enterpriseUsage))?.monthlyPercent).toBeCloseTo(5.58, 2);
+  const reset = await parse({ ...enterpriseUsage, extra_usage: { ...enterpriseUsage.extra_usage, used_credits: 0, utilization: 0 } });
+  expect(reset?.monthlyPercent).toBe(0);
+});
+
+test("extra_usage that is not usable now yields no monthly usage", async () => {
+  for (const extra of [
+    { ...enterpriseUsage.extra_usage, is_enabled: false },
+    { ...enterpriseUsage.extra_usage, is_enabled: "true" },
+    { is_enabled: true },
+    { is_enabled: true, utilization: "n/a", monthly_limit: 0, used_credits: 5 },
+  ]) {
+    expect(await parse({ ...enterpriseUsage, extra_usage: extra })).toBeNull();
+  }
+  expect(await parse({ ...enterpriseUsage, extra_usage: undefined })).toBeNull();
+});
+
+test("extra_usage never adds a monthly bar next to real plan windows", async () => {
+  const subscription = { five_hour: null, seven_day: { utilization: 16, resets_at: weeklyReset },
+    limits: [{ kind: "weekly_all", percent: 16, is_active: false, resets_at: weeklyReset }],
+    extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1000, utilization: 20, disabled_reason: null } };
+  const quota = await parse(subscription);
+  expect(quota?.weeklyPercent).toBe(16);
+  expect(quota?.monthlyPercent).toBeUndefined();
+  expect(rawAnthropicUsageWindows(subscription, now).map(row => row.window)).toEqual(["weekly"]);
+  const off = await parse({ ...subscription, extra_usage: { ...subscription.extra_usage, is_enabled: false, utilization: 0 } });
+  expect(off?.monthlyPercent).toBeUndefined();
+});
+
+test("the advisory projection carries the same monthly window as the display, without a reset", () => {
+  expect(rawAnthropicUsageWindows(enterpriseUsage, now)).toEqual([
+    { window: "monthly", percent: 5.580246913580247, observedAt: now },
+  ]);
+  expect(rawAnthropicUsageWindows({ ...enterpriseUsage, extra_usage: { ...enterpriseUsage.extra_usage, is_enabled: false } }, now)).toEqual([]);
+});
+
+test("an inactive scoped row is a reported plan window, so extra_usage adds no monthly bar beside it", async () => {
+  const inactiveScoped = { five_hour: null, seven_day: null,
+    limits: [{ kind: "weekly_scoped", group: "weekly", percent: 27, is_active: false, resets_at: weeklyReset,
+      scope: { model: { id: null, display_name: "Fable" }, surface: null } }],
+    extra_usage: enterpriseUsage.extra_usage };
+  const quota = await parse(inactiveScoped);
+  expect(quota?.monthlyPercent).toBeUndefined();
+  expect(rawAnthropicUsageWindows(inactiveScoped, now).map(row => row.window)).not.toContain("monthly");
+  // The same body without the scoped row is a monthly-only seat, so the row is what suppresses it.
+  const withoutScoped = await parse({ ...inactiveScoped, limits: [] });
+  expect(withoutScoped?.monthlyPercent).toBeCloseTo(5.58, 2);
+});
+
+test("a recognized session skipped because legacy five_hour is null suppresses monthly usage", async () => {
+  const body = { ...enterpriseUsage, limits: [{ kind: "session", percent: 20, is_active: false }] };
+  expect(await parse(body)).toBeNull();
+  expect(await probeAnthropicUsageQuota("synthetic-usage-bearer")).toMatchObject({ quota: null, retireMonthlyFallback: true });
+  expect(rawAnthropicUsageWindows(body, now)).toEqual([]);
 });

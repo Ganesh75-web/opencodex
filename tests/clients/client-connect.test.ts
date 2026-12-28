@@ -443,9 +443,25 @@ describe("remote hub client boundary", () => {
 /** A catalog the user already had before ever connecting. */
 const PRIOR_CATALOG_BYTES = '{"models":[{"slug":"local/only-model"}]}';
 
+const CATALOG_SELECTION_FIXTURE = `
+  const selection = { confirmed: 0, restored: 0 };
+  const observation = {
+    observedCatalog: { models: [{ slug: "fixture", default_reasoning_level: "medium" }] },
+    observedVersion: "0.130.0",
+  };
+  const catalogCompatibility = { observeForWrite: () => ({
+    ...observation,
+    confirmSelection(accepts) {
+      if (!accepts(observation)) throw new Error("unexpected fixture catalog");
+      selection.confirmed++;
+      return () => { selection.restored++; return true; };
+    },
+  }) };
+`;
+
 /** Exercise enrollment and rollback in a fresh process with isolated client homes. */
 function runTransactionScenario(
-  stage: "success" | "catalog" | "preflight" | "commit" | "prior-catalog" | "coordinator" | "uninstall-during-catalog",
+  stage: "success" | "paired" | "catalog" | "preflight" | "commit" | "prior-catalog" | "coordinator" | "uninstall-during-catalog" | "catalog-replaced",
   options: { script?: string; timeoutMs?: number } = {},
 ) {
   const opencodexHome = mkdtempSync(join(tmpdir(), "ocx-client-connect-home-"));
@@ -476,18 +492,27 @@ function runTransactionScenario(
     markTransaction("module_load");
     const { createHash } = require("node:crypto");
     ${CLIENT_TRANSACTION_EVAL_IMPORT_PROLOGUE}
+    ${CATALOG_SELECTION_FIXTURE}
     const stage = ${JSON.stringify(stage)};
+    if (stage === "success") observation.observedVersion = "0.138.0";
     markTransaction("module_ready");
     let commitFaultTriggered = false;
     let uninstallDuringCatalog = null;
-    const catalog = '{"models":[]}';
+    const catalog = stage === "success" ? '{ "models": [ { "slug": "future", "supported_reasoning_levels": [{"effort":"future"}] } ] }' : '{"models":[]}';
     const etag = '"sha256-' + createHash("sha256").update(catalog).digest("base64url") + '"';
     const calls = [];
-    const credential = new TextEncoder().encode("ocx_admin_test-authority");
+    const paired = stage === "paired";
+    const credential = new TextEncoder().encode(paired ? "fixture-pairing-grant" : "ocx_admin_" + "r".repeat(43));
     const fetchImpl = async (input, init = {}) => {
       const url = String(input);
       calls.push({ url, method: init.method || "GET" });
       if (url.endsWith("/readyz")) return Response.json(${JSON.stringify(readyBody())});
+      if (paired && url.endsWith("/opencodex-session") && init.method === "POST") return new Response([
+        '<meta name="opencodex-session-token" content="ocx_session_' + "s".repeat(43) + '">',
+        '<meta name="opencodex-session-csrf" content="' + "c".repeat(43) + '">',
+        '<meta name="opencodex-session-origin" content="http://localhost:10100">',
+        '<meta name="opencodex-session-server-origin" content="' + new URL(url).origin + '">',
+      ].join(""));
       if (url.endsWith("/api/keys") && init.method === "POST") return Response.json({
         id: "issued-id",
         name: "client",
@@ -495,6 +520,13 @@ function runTransactionScenario(
         createdAt: "2026-08-28T00:00:00.000Z",
       }, { status: 201 });
       if (url.endsWith("/api/keys") && init.method === "DELETE") return Response.json({ success: true });
+      if (url.endsWith("/api/hub-relay/credential") && init.method === "POST") {
+        return Response.json({ token: "ocx_hub_relay_" + "r".repeat(43) }, { status: 201 });
+      }
+      if (url.endsWith("/api/hub-relay/credential") && init.method === "DELETE") {
+        if (!paired) throw new Error("fixture Hub offline");
+        return new Response(null, { status: 204 });
+      }
       if (url.endsWith("/v1/catalog")) {
         if (stage === "catalog") return Response.json({ error: "down" }, { status: 503 });
         if (stage === "uninstall-during-catalog") {
@@ -516,11 +548,15 @@ function runTransactionScenario(
         markTransaction("connect_entered");
         connected = await connectClient({
           serverUrl: "https://hub.example.test",
-          credential: { kind: "admin", value: credential },
-          selectedClients: ["claude"],
+          credential: { kind: paired ? "pairing-grant" : "admin", value: credential },
+          selectedClients: stage === "preflight" ? ["codex"] : ["claude"],
           managementTransport: "direct",
           noSync: true,
-        }, { fetchImpl, now: () => {
+        }, { fetchImpl, catalogCompatibility, now: () => {
+          if (stage === "catalog-replaced") {
+            require("node:fs").writeFileSync(DEFAULT_CATALOG_PATH, ${JSON.stringify(PRIOR_CATALOG_BYTES)});
+            throw new Error("fixture_catalog_replaced");
+          }
           if (stage === "commit") setPersistedConfigMutationBeforeCommitForTests(() => {
             commitFaultTriggered = true;
             throw new Error("fixture_final_client_commit_failed");
@@ -548,16 +584,23 @@ function runTransactionScenario(
         }, "2026-08-28T00:00:00.000Z");
         hubStateCacheBefore = existsSync(hubStateCachePath());
       }
+      const { hubSessionFilePath, readHubCredential } = require("./src/client/hub-session");
+      const hubSessionBeforeDisconnect = existsSync(hubSessionFilePath());
+      const hubSessionKind = connected ? readHubCredential(connected).kind : "absent";
+      const hubCredentialOnly = hubSessionBeforeDisconnect
+        && !readFileSync(hubSessionFilePath(), "utf8").includes("ocx_session_")
+        && readFileSync(hubSessionFilePath(), "utf8").includes("ocx_hub_relay_");
       const artifacts = {
         token: existsSync(serviceApiTokenFilePath()),
         catalog: existsSync(DEFAULT_CATALOG_PATH),
         credentialZeroed: credential.every(value => value === 0),
       };
+      const catalogBefore = existsSync(DEFAULT_CATALOG_PATH) ? readFileSync(DEFAULT_CATALOG_PATH, "utf8") : null;
       let disconnected = null;
-      if ((stage === "success" || stage === "prior-catalog") && connected) disconnected = await disconnectClient({}, { lifecycleLockDeps: { lockPath: process.env.OPENCODEX_HOME + "/lifecycle.sqlite" } });
+      if ((stage === "success" || stage === "prior-catalog" || paired) && connected) disconnected = await disconnectClient({}, { fetchImpl, lifecycleLockDeps: { lockPath: process.env.OPENCODEX_HOME + "/lifecycle.sqlite" } });
       const catalogAfter = existsSync(DEFAULT_CATALOG_PATH) ? readFileSync(DEFAULT_CATALOG_PATH, "utf8") : null;
       const hubStateCacheAfter = existsSync(hubStateCachePath());
-      writeSync(1, JSON.stringify({ connected, error, coordinatorUnavailable, beforeDisconnect, artifacts, disconnected, catalogAfter, hubStateCacheBefore, hubStateCacheAfter, after: readClientConnectionState(), calls, commitFaultTriggered, uninstallDuringCatalog, pendingAtResult: existsSync(process.env.OPENCODEX_HOME + "/client-connect-pending") }) + "\\n");
+      writeSync(1, JSON.stringify({ connected, error, selection, coordinatorUnavailable, beforeDisconnect, artifacts, disconnected, catalogBefore, catalogAfter, hubStateCacheBefore, hubStateCacheAfter, hubSessionBeforeDisconnect, hubSessionKind, hubCredentialOnly, hubSessionRemoved: !existsSync(hubSessionFilePath()), after: readClientConnectionState(), calls, commitFaultTriggered, uninstallDuringCatalog, pendingAtResult: existsSync(process.env.OPENCODEX_HOME + "/client-connect-pending") }) + "\\n");
       markTransaction("result_published");
     })();
   `;
@@ -703,7 +746,10 @@ describe("connect transaction and offline disconnect", () => {
     try {
       expect(run.status).toBe(0);
       expect(run.parsed.error).toBeNull();
+      expect(run.parsed.hubSessionBeforeDisconnect).toBe(true);
       expect(run.parsed.connected.apiKeyId).toBe("issued-id");
+      expect(run.parsed.selection).toEqual({ confirmed: 1, restored: 0 });
+      expect(run.parsed.catalogBefore).toBe('{ "models": [ { "slug": "future", "supported_reasoning_levels": [{"effort":"future"}] } ] }');
       expect(run.parsed.beforeDisconnect).toMatchObject({ kind: "connected", value: { apiKeyId: "issued-id" } });
       expect(run.parsed.artifacts).toEqual({ token: true, catalog: true, credentialZeroed: true });
       expect(run.parsed.disconnected).toMatchObject({ apiKeyId: "issued-id", tokenRemoved: true, catalogRemoved: true });
@@ -713,7 +759,22 @@ describe("connect transaction and offline disconnect", () => {
       expect(run.parsed.hubStateCacheBefore).toBe(true);
       expect(run.parsed.hubStateCacheAfter).toBe(false);
       expect(run.parsed.after).toEqual({ kind: "disconnected" });
-      expect(run.parsed.calls.filter((call: any) => call.method === "DELETE")).toEqual([]);
+      expect(run.parsed.calls.filter((call: any) => call.method === "DELETE")).toEqual([
+        { method: "DELETE", url: `${readyBody().managementUrl}/api/hub-relay/credential` },
+      ]);
+    } finally { run.cleanup(); }
+  }, SPAWN_BUDGET_MS);
+
+  test("pairing persists only the scoped credential and online disconnect revokes it", () => {
+    const run = runTransactionScenario("paired");
+    try {
+      expect(run.status).toBe(0);
+      expect(run.parsed.error).toBeNull();
+      expect(run.parsed.hubSessionBeforeDisconnect).toBe(true);
+      expect(run.parsed.hubSessionKind).toBe("present");
+      expect(run.parsed.hubCredentialOnly).toBe(true);
+      expect(run.parsed.hubSessionRemoved).toBe(true);
+      expect(run.parsed.calls.filter((call: any) => call.url.endsWith("/api/hub-relay/credential")).map((call: any) => call.method)).toEqual(["POST", "DELETE"]);
     } finally { run.cleanup(); }
   }, SPAWN_BUDGET_MS);
 
@@ -754,6 +815,15 @@ describe("connect transaction and offline disconnect", () => {
     } finally { run.cleanup(); }
   }, SPAWN_BUDGET_MS);
 
+  test("failed enrollment keeps the runtime selection when another writer replaced the catalog", () => {
+    const run = runTransactionScenario("catalog-replaced");
+    try {
+      expect(run.parsed.error).toContain("fixture_catalog_replaced");
+      expect(run.parsed.catalogAfter).toBe(PRIOR_CATALOG_BYTES);
+      expect(run.parsed.selection).toEqual({ confirmed: 1, restored: 0 });
+    } finally { run.cleanup(); }
+  }, SPAWN_BUDGET_MS);
+
   for (const stage of ["catalog", "preflight", "commit"] as const) {
     test(`rolls back local artifacts when ${stage} fails before final commit`, () => {
       const run = runTransactionScenario(stage);
@@ -764,6 +834,8 @@ describe("connect transaction and offline disconnect", () => {
         expect(run.parsed.artifacts.token).toBe(false);
         expect(run.parsed.pendingAtResult).toBe(false);
         expect(run.parsed.artifacts.catalog).toBe(false);
+        expect(run.parsed.selection).toEqual(stage === "catalog"
+          ? { confirmed: 0, restored: 0 } : { confirmed: 1, restored: 1 });
         expect(run.parsed.artifacts.credentialZeroed).toBe(true);
         expect(run.parsed.calls.some((call: any) => call.method === "DELETE")).toBe(true);
         if (stage === "commit") {
@@ -1170,12 +1242,12 @@ function runDesktopLifecycleScenario(mode: string) {
         return Response.json({ ok: true });
       }
       if (url.endsWith("/v1/catalog")) {
-        if (mode === "sync-claim") { prepared(); return Response.json({ models: [{ slug: "new/model" }] }); }
+        if (mode === "sync-claim") { prepared(); return Response.json({ models: [{ slug: "new/model", supported_reasoning_levels: [] }] }); }
         if (mode === "sync-generation-change") {
           saveClient(client => { client.tokenFingerprint = newHash; }); fs.writeFileSync(tokenPath, newKey);
-          return Response.json({ models: [{ slug: "new/model" }] });
+          return Response.json({ models: [{ slug: "new/model", supported_reasoning_levels: [] }] });
         }
-        if (mode === "sync-queued-guard") return Response.json({ models: [{ slug: "new/model" }] });
+        if (mode === "sync-queued-guard") return Response.json({ models: [{ slug: "new/model", supported_reasoning_levels: [] }] });
         if (mode === "recover-probe-error") throw new Error("fixture probe unavailable");
         const value = new Headers(init.headers).get("x-opencodex-api-key");
         const oldAdmitted = !committed;
@@ -1190,9 +1262,8 @@ function runDesktopLifecycleScenario(mode: string) {
     await (async () => {
       let result = null, error = null, second = null, statusInside = null, statusOutside = null, cliRotation = null;
       const credential = new TextEncoder().encode("ocx_admin_fixture");
-      // No local Codex runtime, as on CI: otherwise sync execs whatever codex CLI the host has
-      // (seconds on a workstation) to read its effort ladder, which no case here asserts on.
-      const deps = { fetchImpl, lifecycleLockDeps: lockDeps, catalogCompatibility: { supportedEfforts: () => null } };
+      ${CATALOG_SELECTION_FIXTURE}
+      const deps = { fetchImpl, lifecycleLockDeps: lockDeps, catalogCompatibility };
       try {
         if (mode.startsWith("disconnect")) {
           let journalSpy;
@@ -1284,6 +1355,7 @@ function runDesktopLifecycleScenario(mode: string) {
       const token = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8").trim() : null;
       const r = store.readDesktopDisconnectReceipt();
       console.log(JSON.stringify({ fixtureResult: {
+        selection,
         result, error, second, commits, aborts, desktopBeforeCommit, guardSeen, writesAfterGuard, cliRotation, codexSawPrepared, codexOutsideL,
         stateKind: state.kind, pending: state.kind === "connected" && !!state.value.pendingOperation,
         persistedOutcome: state.kind === "connected" && Object.hasOwn(state.value, "rotationOutcome"),
@@ -1439,6 +1511,7 @@ describe("Desktop copy coherence across client lifecycle", () => {
     const r = runDesktopLifecycleScenario("sync-generation-change");
     expect(r.error).toBe("client_connection_changed");
     expect(r.tokenIsNew && r.catalogUnchanged).toBe(true);
+    expect(r.selection).toEqual({ confirmed: 1, restored: 1 });
   }, SPAWN_BUDGET_MS);
   test("full-owner clear cannot delete a newer connection with the same key id", () => {
     const r = runDesktopLifecycleScenario("clear-owner-change");
@@ -1450,6 +1523,8 @@ describe("Desktop copy coherence across client lifecycle", () => {
     const r = runDesktopLifecycleScenario("sync-queued-guard");
     expect(r.guardSeen).toBe(true);
     expect(r.writesAfterGuard).toBe(0);
+    expect(r.catalogUnchanged).toBe(false);
+    expect(r.selection).toEqual({ confirmed: 1, restored: 0 });
     expect(r.error).toBe("client_disconnect_pending");
   }, SPAWN_BUDGET_MS);
   test.each(["status-lock", "status-receipt"])("%s cannot discard another operation's backup", mode => {

@@ -138,6 +138,7 @@ describe("account pool strategy helpers", () => {
     expect(normalizeAccountPoolStrategy("round-robin")).toBe("round-robin");
     expect(normalizeAccountPoolStrategy("fill-first")).toBe("fill-first");
     expect(normalizeAccountPoolStrategy("reset-first")).toBe("reset-first");
+    expect(normalizeAccountPoolStrategy("reset-near-weighted")).toBe("reset-near-weighted");
     expect(normalizeAccountPoolStrategy("weighted")).toBe(DEFAULT_ACCOUNT_POOL_STRATEGY);
     expect(normalizeAccountPoolStrategy(undefined)).toBe("quota");
   });
@@ -589,6 +590,30 @@ describe("CodexPoolStrategySetting optimistic strategy select", () => {
     expect(host.textContent).toContain("New/unbound assignments before rotate");
   });
 
+  test("a Codex sticky-limit edit preserves the loaded reset-near-weighted strategy", async () => {
+    const puts: unknown[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "PUT") {
+        puts.push(JSON.parse(String(init.body)));
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ accountPoolStrategy: "reset-near-weighted", accountPoolStickyLimit: 1 });
+    }) as typeof fetch;
+    const host = testWindow.document.createElement("div");
+    testWindow.document.body.appendChild(host as never);
+    const { createRoot } = await import("react-dom/client");
+    await act(async () => {
+      mountedRoot = createRoot(host);
+      mountedRoot.render(<LanguageProvider><CodexPoolStrategySetting apiBase="http://proxy" /></LanguageProvider>);
+      await flush();
+    });
+    expect(strategyTrigger(host).textContent).toContain("Weighted by nearest reset");
+    const increment = host.querySelector<HTMLButtonElement>('button[aria-label="Increase sticky limit"]')!;
+    await act(async () => { increment.click(); await flush(); });
+    expect(puts).toEqual([{ provider: "openai", stickyLimit: 2 }]);
+    expect(strategyTrigger(host).textContent).toContain("Weighted by nearest reset");
+  });
+
   test("rolls back strategy when save fails", async () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -734,6 +759,28 @@ describe("CodexPoolStrategySetting optimistic strategy select", () => {
   });
 });
 
+
+test("preserve-long-quota survives read/write without normalization to quota", async () => {
+  expect(normalizeAccountPoolStrategy("preserve-long-quota")).toBe("preserve-long-quota");
+  const read = await getPoolSettings("", "openai", async () => Response.json({ provider: "openai", kind: "codex", strategy: "preserve-long-quota", stickyLimit: 1 }));
+  expect(read?.strategy).toBe("preserve-long-quota");
+  const written = await putPoolSettings("", "openai", { strategy: "preserve-long-quota" }, async (_url, init) => {
+    expect(JSON.parse(String(init?.body))).toMatchObject({ provider: "openai", strategy: "preserve-long-quota" });
+    return Response.json({});
+  });
+  expect(written?.strategy).toBe("preserve-long-quota");
+});
+
+test("preserve-long-quota renders its explanation only for Codex", () => {
+  const controls = (codex: boolean) => renderToStaticMarkup(
+    <LanguageProvider><AccountPoolStrategyControls codex={codex} strategy={codex ? "preserve-long-quota" : "quota"}
+      stickyDraft="1" threshold={80} onStrategyChange={() => {}} onStickyDraftChange={() => {}} onStickyCommit={() => {}} /></LanguageProvider>,
+  );
+  expect(controls(true)).toContain("Preserve long-term quota");
+  expect(controls(true)).toContain("short-only");
+  expect(controls(true)).toContain("prefer usage below 80% or not yet read, otherwise lowest usage");
+  expect(controls(false)).not.toContain("Preserve long-term quota");
+});
 
 test("canonical reset-first settings survive a read and an empty successful write", async () => {
   const read = await getPoolSettings("", "openai", async () => Response.json({ provider: "openai", kind: "codex", strategy: "reset-first", stickyLimit: 1 }));

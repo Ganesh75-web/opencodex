@@ -66,7 +66,7 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 자동 컨텍스트 압축 임곗값(기본값 `829800`). 자동 컨텍스트가 켜져 있을 때만 주입해요 |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (선택 사항) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (선택 사항, 기존 `ANTHROPIC_SMALL_FAST_MODEL`도 지원) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*` (구독으로 실행할 때 설정하지 않으면 네이티브 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` / `claude-fable-5-1[1m]`) |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`. 로컬에서 구독으로 실행할 때 `nativePassthrough`가 켜져 있고 컨텍스트 계산 모드가 기본값인 1M이면, 자동 표기 조건을 충족하는 미설정 슬롯에 네이티브 모델이 들어갑니다. Claude Code 2.1.354 이상이면 `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]`, 버전이 더 낮거나 확인되지 않으면 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`입니다. Fable에는 Claude Code 2.1.290 이상이면 `claude-fable-5-2[1m]`, 버전이 더 낮거나 확인되지 않으면 `claude-fable-5-1[1m]`이 들어갑니다. `claudeCode.contextAccounting`을 `200k`로 설정하면 `[1m]`이 자동으로 붙지 않고 미설정 슬롯은 비어 있습니다. 대시보드의 수동 실행 명령은 Fable 슬롯을 설정한 경우에만 Fable을 내보냅니다. 슬롯이 비어 있으면 명령을 붙여넣은 셸에서 Claude Code가 Fable 모델을 선택합니다. |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex가 라우팅 별칭으로 설정한 티어 슬롯의 `/model` 라벨(예: `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`). launchd 시스템 환경과 셸 훅에도 같은 짝으로 기록합니다. 모델 ID는 별칭 그대로입니다. 직접 설정한 슬롯이나 라벨은 건드리지 않습니다 |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `alwaysEnableEffort`가 켜져 있으면 `1` (조건부) |
 | `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch`가 설정된 경우 (조건부, 기본으로는 주입하지 않으며 Claude Code 자체 기본값을 따름) |
@@ -138,6 +138,10 @@ macOS의 자동 연결(`claudeCode.systemEnv`)도 같은 방식으로 판단하�
 Claude Code가 없거나 시스템 환경 연동이 비활성화되어 있으면 시작 과정과 `ocx ensure`가 OpenCodex가 추가한
 hook을 제거해요. Claude Desktop은 별도 profile을 사용하며 shell hook 설치를 유발하지 않아요.
 
+Opus와 Sonnet 슬롯을 설정하지 않으면 공유 값은 프록시가 찾은 Claude Code 버전을 따릅니다. 새 셸의 `claude`가 2.1.354보다 오래된 버전이면 `claude-env.sh`가 그 셸의 값을 `claude-opus-5-5[1m]`와 `claude-sonnet-5-5[1m]`로 바꿉니다. 파일을 불러오는 시점의 `PATH`를 기준으로, Claude Code를 실행하지 않고 설치된 파일에서 버전을 읽습니다. 버전을 알 수 없으면 공유 값을 그대로 둡니다. `launchctl`에서만 환경을 받는 앱은 항상 공유 값을 사용합니다. 그런 앱이 오래된 Claude Code를 실행한다면 OpenCodex에서 두 슬롯을 모두 설정하세요. 셸에서 내보낸 값이나, opencodex가 해당 키를 주입하기 전에 `launchctl`로 설정한 값은 여전히 우선하므로, 먼저 그 값을 바꾸거나 제거하세요.
+
+각 슬롯은 따로 처리됩니다. `claude-env.sh`는 OpenCodex에서 설정하지 않았고 값이 자동 값과 정확히 같은 슬롯만 바꿉니다. 직접 내보낸 값은 자동 값과 똑같은 경우가 아니면 그대로 유지됩니다.
+
 설정에서 `claudeCode.systemEnv: false`로 지정하거나 GUI 토글로 끌 수 있어요. 이 기능은 macOS
 전용이며, 다른 플랫폼에서는 `ocx claude`를 사용하세요.
 
@@ -165,8 +169,18 @@ hook을 제거해요. Claude Desktop은 별도 profile을 사용하며 shell hoo
 
 프록시에 저장된 OAuth 자격 증명을 쓰는 관리형 네이티브 요청은 선언된 커스텀 도구 이름도 지연 참조와 인라인 추가·제거에 맞춰 바꿔요. 인수, 스키마, 캐시 표시는 유지해요. 시스템 메시지의 인라인 변경에는 `inline-tools-2026-09-15`를 지정하세요. 해당 타입의 블록이 있으면 Anthropic 원본 API로 보내는 빌더가 이 헤더를 유지해요.
 
-`claudeCode.nativePassthrough: false`로 끌 수 있고, `claudeCode.anthropicBaseUrl`로 다른 주소를
-지정할 수 있어요.
+`claudeCode.nativePassthrough: false`, `ocx claude config set --native-passthrough off`, 또는
+대시보드 Providers → Anthropic Claude → Accounts의 Claude 계정 풀 아래에 있는
+**Claude 네이티브 패스스루** 토글로 끌 수 있고,
+`claudeCode.anthropicBaseUrl`로 다른 주소를 지정할 수 있어요. Claude 모델 선택기와 Claude Desktop의 요청에 들어온 별칭은 `modelMap`보다 먼저 해석해요.
+별칭이 아닌 모델 ID를 키로 쓰는 `modelMap` 항목은 패스스루가 켜져 있든 꺼져 있든 요청을 지정된 다른 공급자의 모델로 보내요.
+패스스루를 끄면 매핑이 없는 Claude 모델 ID는 라우터로 넘어가요. 라우터는 먼저 라우팅 정책 별칭을, 그다음 콤보 별칭을 확인해요.
+둘 다 일치하지 않으면 그 ID를 `defaultModel`로 둔 활성 공급자,
+활성화된 `anthropic` 또는 `anthropic-*` 공급자, 모델 목록에 해당 ID를 포함한 공급자, 공급자 쪽 모델 별칭,
+마지막으로 기본 공급자 순서로 확인해요. 경로가 Anthropic OAuth 공급자이면 OpenCodex에
+저장한 Anthropic 계정이 요청을 처리하고, 계정을 하나 더 저장해 두면 429 장애 조치가 더해져요. 능동적인
+Claude OAuth 계정 풀은 `anthropicAccountPool.enabled`를 켜야 적용돼요. 라우팅은 다음 요청부터
+바뀌어요. 이미 실행 중인 Claude Code 세션은 모델 슬롯과 컨텍스트 창이 맞도록 다시 실행하세요.
 
 **패스스루의 레이트 리밋.** 패스스루 요청은 호출자가 보낸 자격 증명을 그대로 쓰므로 그 로그인의 한도를 따라요. 그 로그인이 429를 돌려주면 OpenCodex는 레이트 리밋 헤더와 `Retry-After`를 유지한 429를 돌려주고, 사용자 자격 증명으로 인증된 요청을 다른 프로바이더나 계정으로 다시 보내지 않아요. Claude Code는 `claude-haiku-5-5`에서 실행하는 WebSearch처럼 일부 요청을 small-fast 모델로 보내기 때문에, 라우팅된 메인 턴은 잘 되는데 이런 요청만 레이트 리밋에 걸린 로그인에서 실패할 수 있어요. 이 트래픽을 관리형 프로바이더로 옮기려면 모델 ID를 매핑하세요. 1P Desktop·CLI 트래픽은 `claudeCode.intercept.modelMap`(또는 `ocx claude desktop bind`), 모든 진입점은 `claudeCode.modelMap`을 쓰면 돼요. 매핑된 ID는 자기 자신으로 해석되지 않으므로 위 패스스루 조건을 만족하지 않고 다른 요청처럼 라우팅돼요. `ocx claude` 세션에서는 `claudeCode.tierModels.haiku`로 그 슬롯이 라우팅된 모델 ID를 요청하게 할 수도 있어요. 다만 여기에 일반 `claude-*` ID를 넣으면 여전히 패스스루되고, 직접 export한 `ANTHROPIC_DEFAULT_HAIKU_MODEL`이 우선해요([#7912](https://github.com/lidge-jun/opencodex/issues/7912)).
 
@@ -209,7 +223,7 @@ unknown은 설정이 아직 opencodex 프록시를 가리키는지 판단할 수
 
 ### Picker 모드: 1P Code 탭에 opencodex 모델 표시하기
 
-Picker 모드는 1P 모드의 일부예요. macOS와 Windows에서 1P를 선택하면 기본으로 켜지지만,
+Picker 모드는 1P 모드의 일부예요. macOS, Windows, Linux에서 1P를 선택하면 기본으로 켜지지만,
 `claudeCode.intercept.picker: false`를 설정하면 꺼져요. 1P Desktop의 Code 탭 모델 선택기를 바꿔서
 사용 가능한 opencodex 모델을 이름으로 보여줘요. 처음 켤 때 macOS 로그인 키체인이나 Windows 현재 사용자 Root 저장소에서 로컬 인증 기관을
 신뢰하라는 메시지가 표시될 수 있어요. 이 인증 기관은 `claude.ai`와 그 하위 도메인으로 제한돼요.
@@ -223,8 +237,7 @@ Picker는 대기 상태로 남아요. `ocx claude desktop picker on` 또는 `ocx
 이전 인증서에서 한 번 마이그레이션할 때는 기존 신뢰를 제거하기 위한 동의가 필요할 수 있어요. 정리가 끝나지
 않으면 Picker는 사용할 수 없고 적용된 프로필은 복호화하지 않는 중계로 동작해요. 키체인 잠금 해제나 앱의
 자격 증명 접근 허용은 별도의 macOS 동작이며, 재시작이나 업데이트 때도 메시지가 나올 수 있어요. Windows에서는 `on`이나 `trust`를 직접 실행할 때 루트 추가 확인이 나올 수 있어요.
-Linux에서는 Picker를 지원하지 않으며 Picker CA, 자격 증명 저장소, 프록시 작업을 시작하지 않아요.
-기본 Claude 인터셉트는 계속 사용할 수 있고, 로컬 CA 파일에 소유자, 심볼릭 링크, 파일 권한, Windows ACL 검사를 적용해요.
+Linux에서 Picker를 직접 활성화하면 `certutil`로 사용자 NSS 데이터베이스에 제한된 Picker CA를 신뢰하도록 등록해요.
 
 Picker 모드가 켜져 있는 동안 Claude Desktop의 네트워크는 OpenCodex를 거쳐요. OpenCodex가 중단되면
 Picker 모드를 끄거나 Desktop을 완전히 다시 시작할 때까지 Desktop은 오프라인이에요.
@@ -403,7 +416,15 @@ Claude Code는 알 수 없는 모델의 컨텍스트를 200k 토큰으로 계산
    `[1m]` 표식이 붙어요. 디스커버리와 Desktop 선택기 행은 그 임곗값을 따르지 않고, 고정된 829,800 토큰 하한
    (Anthropic 경로의 Claude 모델은 실제 1M)을 써요.
 2. `CLAUDE_CODE_AUTO_COMPACT_WINDOW`(기본값 `829800`, 범위 `100000`–`1000000`)를 주입해 해당
-   지점에서 대화를 자동으로 요약해요.
+   지점에서 대화를 자동으로 요약해요. 프록시를 경유하는 `ocx claude`는 카탈로그에 더 작은 컨텍스트 창이
+   있으면 `--settings`로 모델별 압축 임곗값을 설정할 수 있어요. 인수가 런처의 길이 제한을 넘으면
+   환경 변수를 사용해요.
+
+생성된 JSON은 Claude Code의 명령줄 설정 범위에 적용돼요. 로컬, 프로젝트, 사용자 설정 파일보다 우선하며 관리 설정보다는 우선순위가 낮아요. `--settings <file>`이나 `--autocompact`를 지정하면 JSON 생성을 건너뛰어요. 런처는 명시한 `--settings` 인수를 그대로 전달하고, 파일 처리는 Claude Code에 맡겨요.
+
+두 옵션 중 하나로 JSON 생성을 건너뛰면, 자동 컨텍스트가 설정한 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`는 그대로 전달돼요. 이 환경 변수를 직접 내보내도 JSON 생성이 생략되고 값은 유지돼요. Claude Code에서 이 변수의 유효한 값은 `--autocompact`와 저장된 압축 설정보다 우선해요. 파일의 압축 설정을 사용하려면 `claudeCode.autoContext`를 `false`로 설정해 자동 주입을 끄고, 내보낸 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`를 해제한 뒤 `--settings <file>`을 지정하세요. [Claude Code의 자동 압축 설정 우선순위](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)를 참고하세요.
+
+옵션 값과 `--` 뒤의 인수를 포함해 인수 하나라도 Remote Control 명령이나 별칭(`remote-control`, `rc`, `bridge`, `remote`, `sync`)과 정확히 일치하면 런처는 생성된 설정을 적용하지 않고 기존 인수와 실행 환경을 그대로 전달해요.
 
 설정 상태는 세 가지예요.
 
@@ -578,14 +599,32 @@ Messages → Responses로 변환되는 요청에서는 Claude Code의 `/effort` 
 관리형 네이티브 Messages는 인식 가능한 `output_config.effort`가 없을 때 활성화된 thinking 예산을
 `budget:<tokens>`로 기록하며, 이 로깅은 전송 본문을 변경하지 않아요.
 
+### Codex Persistent
+
+Claude Code에는 Persistent 단계가 없으므로, OpenCodex는 Persistent를 지원하는 경로(네이티브
+`gpt-6.3-astra`, 또는 `modelReasoningEfforts`에 `persistent`를 나열한 라우팅 모델)에서 Codex
+Persistent를 요청하는 두 가지 방법을 제공합니다.
+
+- **메인 세션:** `/model`에서 `· Persistent` 행을 고르거나, 기본 id에 `--persistent` 접미사를 붙여
+  입력합니다(예: `ocx-claude-native--gpt-6.3-astra--persistent`). 이 행은 네이티브 모델에만 표시되며,
+  라우팅 모델은 접미사가 붙은 id를 직접 입력해 선택합니다. 프록시는 접미사를 떼고 기본 모델로
+  라우팅합니다. 전체 id가 실제 모델(`claudeCode.modelMap` 항목, 또는 카탈로그나 공급자가 나열한
+  모델)을 가리키거나 기본 경로가 Persistent를 지원하지 않으면 접미사를 해석하지 않고 그대로 라우팅합니다.
+- **생성된 서브에이전트:** `claudeCode.subagentEffort`를 `persistent`로 설정합니다.
+
+어느 방법이든 요청은 Codex Persistent effort로 전송되며 `/effort` 설정을 대신합니다. 확정된 경로가
+네이티브 모델이면 Codex CLI와 같이 카탈로그의 persistent-mode 지침과 작업 예산 지침도 시스템 프롬프트
+뒤에 추가하고, `count_tokens`도 이를 포함해 셉니다. 24시간 기한은 12시간마다 갱신됩니다. Persistent를
+지원하지 않는 경로에는 둘 다 추가하지 않습니다.
+
 ## 입력 변환(Messages → Responses)
 
 프록시는 모든 Anthropic Messages API 요청을 Codex Responses API 형식으로 변환해요.
 
 | Messages 입력 | Responses 출력 |
 | --- | --- |
-| 최상위 `system` | `instructions`(텍스트 블록을 `\n\n`으로 연결) |
-| `messages[].role: "system"` | `instructions`에도 합쳐요 |
+| 최상위 `system` | `instructions`(텍스트 블록을 `\n\n`으로 연결). Codex 로그인으로 GPT-6.2 Sol·Astra 및 GPT-6.3 Astra를 쓰면 캐시되도록 첫 `developer` 메시지로 보내요 |
+| `messages[].role: "system"` | 원래 위치의 `developer` 메시지로 바꿔요 |
 | 사용자 텍스트 / 이미지 | `input_text` / `input_image`(base64 → data URL) |
 | Assistant 텍스트 | `output_text` |
 | Assistant `tool_use` | `function_call`(`input` → JSON 문자열로 변환한 `arguments`) |
@@ -721,9 +760,7 @@ Anthropic 백엔드를 명시하면 의도적으로 실패 후 중단해요.
 `ANTHROPIC_API_KEY`는 절대 주입하지 않아요.
 
 **/model 선택기에 모델이 표시되지 않음** — `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`이
-설정되어 있는지 확인하세요(`ocx claude`에서는 자동). `ocx claude`를 실행해
-`~/.claude/cache/gateway-models.json`의 게이트웨이 모델 캐시를 새로 고치세요.
-`claudeCode.enabled`가 `false`가 아닌지도 확인하세요.
+설정되어 있는지 확인하세요(`ocx claude`에서는 자동). 게이트웨이를 사용하려면 먼저 API 페이지에서 Messages를 켜고(`apiSurfaces.messages.enabled`), Claude 라우팅이 활성화되어 있는지 확인하세요(`claudeCode.enabled`가 `false`가 아님). 모델 목록 제공에서는 Messages의 명시적 설정이 우선합니다. 설정이 없으면 기존 동작에 따라 `claudeCode.enabled`가 `false`가 아닌 경우 목록이 활성화됩니다. `claudeCode.enabled`는 라우팅을 독립적으로 제어합니다. 그다음 `ocx claude`를 실행해 `~/.claude/cache/gateway-models.json`의 캐시를 갱신하세요.
 
 **포트 변경 뒤 오래된 환경이 남음** — 프록시 포트가 바뀌었다면 기존 셸의
 `ANTHROPIC_BASE_URL`이 오래된 값일 수 있어요. 새 터미널을 열거나 `ocx claude`를 다시 실행하세요.
@@ -745,6 +782,10 @@ OpenCode Go의 Responses 엔드포인트와 공식 xAI Responses 호스트는 �
 `additional_tools`를 받아들이지만 오류 없이 버리는 Responses 공급자도 이 옵션의 대상이 아닙니다. 불러온 정의가 모델에게 전달되지 않기 때문입니다. 2026-10-31 측정에서 DeepSeek 공식 Responses API가 이렇게 동작했습니다. DeepSeek에는 아래 Chat 경로 옵션을 사용하세요.
 
 Chat Completions 경로에는 `additional_tools`에 해당하는 수단이 없습니다. 변환된 Chat 경로에서는 ToolSearch로 도구를 불러올 때마다 도구 카탈로그와 시스템 메시지의 도구 이름 목록이 바뀌어, 다음 요청이 대화 전체에서 공급자 프롬프트 캐시를 놓칩니다. `ENABLE_TOOL_SEARCH=false`로 도구 검색을 끌 수도 있고, 도구 검색을 켠 채로 사용하는 모델로 검증한 직접 Chat 경로라면 `claudeCode.chatToolDispatchModels`(예: `["deepseek/deepseek-flash"]`)로 둘을 고정할 수 있습니다. 선택자 문법, 제한, 메타데이터와 eager `ToolSearch` 전제, combo·policy·늦은 대체 경로 규칙은 `appendOnlyToolLoadingModels`와 같고, 최종 물리 경로가 직접 `openai-chat` 공급자일 때만 적용됩니다. 선택된 경로에서는 첫 요청부터 카탈로그에 `use_loaded_tool` 함수 하나를 더하고 사용하지 않은 지연 도구는 뺍니다. 검색으로 찾은 도구의 이름, 설명, 매개변수 스키마는 그 도구를 불러온 ToolSearch 결과 뒤에 텍스트로 붙습니다. 모델은 `use_loaded_tool`로 그 도구를 호출하고, opencodex는 형식이 올바른 `use_loaded_tool` 호출을 모두 이름이 가리키는 도구 호출로 바꿔 Claude Code에 전달하므로 Claude Code는 항상 실제 도구 이름을 받습니다. 선언된 도구는 직접 호출한 것과 똑같이 실행되고, Claude Code가 모르는 이름은 그 이름 그대로 알 수 없는 도구로 보고됩니다. 형식이 맞지 않거나 다른 키가 섞인 호출은 그대로 전달되어 알 수 없는 도구로 실패합니다. 모델이 ToolSearch로 불러오지 않은 지연 도구를 직접 또는 `use_loaded_tool`로 호출하면 그 도구가 카탈로그로 돌아와 캐시 prefix를 한 번 잃습니다. 정의가 텍스트로 전달되므로 공급자 측 strict 스키마 검사는 적용되지 않습니다. 안내가 도구 결과 안에 있어 따르지 않는 모델이 있을 수 있으니 모델마다 검증한 뒤 켜세요. 옵션이 없거나 비어 있거나 목록에 없는 경로는 이전과 같은 요청 바이트를 보냅니다. 캐시 적중을 보장하지는 않습니다. Claude Code는 래퍼 호출의 인자를 호출이 끝난 뒤에 받는데, 변환된 Chat 경로의 모든 도구 호출이 이렇게 전달되므로 이 옵션으로 달라지는 점은 아닙니다. [영문 설정 안내](/guides/claude-code/#chat-routes)를 참고하세요.
+
+어떤 도구든 `allowed_callers` 목록을 지정했는데 그 값이 정확히 `["direct"]`가 아니라면 원래 카탈로그를 유지합니다.
+Chat 경로는 이 제한을 표현할 수 없어 공급자에게 보내기 전에 요청을 거절합니다.
+호출자 목록이 없거나 `["direct"]`만 있는 도구는 계속 이 옵션을 사용할 수 있습니다.
 
 **서브에이전트가 잘못된 모델로 디스패치됨** — 로스터 에이전트(`ocx-*`)는 Agent 도구의 `model`
 인자가 아니라 `<!-- ocx-route: ... -->` 지시문을 사용해요. 지시문이 원하는 라우트와 일치하는지

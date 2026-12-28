@@ -9,22 +9,25 @@
  *   set-default <name>  Change the default provider
  */
 import { hasOwnProvider, isValidProviderName, loadConfig, readConfigAdmissionSnapshot, sanitizeModelCostsForDisplay, saveConfig, validateConfigCandidate, withConfigMutationLockSync } from "../config";
+import { sanitizeModelPriceReferencesForDisplay } from "../config/schema/leaf-validators";
 import { readCliConfigForMutation } from "./config-mutation";
 import { getConfigDir, withConfigDirHardeningSettled } from "../config/paths";
 import { apiKeyTransportConfigError, modelCapabilitiesConfigError, mergeModelCapabilities } from "../config/provider-validation";
+import { githubCopilotHostConfigError, normalizeGithubCopilotHost } from "../oauth/github-copilot-host";
 import { hasHelpFlag, printSubcommandUsage } from "./help";
 import { getProviderRegistryEntry, PROVIDER_REGISTRY } from "../providers/registry";
 import { providerConfigSeed } from "../providers/derive";
 import { assertAnthropicInstanceLoginConfig } from "../oauth/store-anthropic-instance";
+import { oauthCredentialSlot } from "../oauth/credential-siblings";
 import { dropProviderCustomModels } from "../providers/provider-id-rewrite";
 import { cleanupRemovedGcpCredentials, commitProviderGcpCredentialRemoval, providerGcpCredentialMarkers } from "../providers/gcp-credential-cleanup";
 import { providerCredentialInputError } from "../providers/api-keys";
 import type { OcxProviderConfig } from "../types";
 import { findLiveProxy } from "../server/proxy-liveness";
 import { syncModelsToCodex } from "../codex/sync";
-import { codexAccountNamespaceProviderCollisionError } from "../codex/account-namespace-match";
+import { codexAccountNamespaceAccountId, codexAccountNamespaceProviderCollisionError } from "../codex/account-namespace-match";
 import { modelSelectionGuidance, modelSelectionNextSteps } from "./model-selection-guidance";
-import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
+import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 import { providerRelativeSendPathConfigError } from "../config/provider-relative-send-path";
 import type { RuntimeApiDeps } from "./runtime-api";
 import { redactSecretArgs } from "./secret-args";
@@ -208,7 +211,7 @@ function handleList(args: string[], active: boolean = localProvidersActive()): v
 // provider add
 // ---------------------------------------------------------------------------
 
-const ADD_USAGE = "Usage: ocx provider add <name> [--adapter <adapter>] [--base-url <url>] [--responses-path <path>] [--auth-mode <key|forward|oauth|local>] [--api-key <key>] [--api-key-transport <x-api-key|bearer>] [--default-model <model>] [--model <id> --text-only] [--google-tool-schema-policy <compatible|reject-lossy>] [--allow-private-network] [--set-default] [--force] [--json] [--sync | --live]";
+const ADD_USAGE = "Usage: ocx provider add <name> [--adapter <adapter>] [--base-url <url>] [--responses-path <path>] [--auth-mode <key|forward|oauth|local>] [--api-key <key>] [--api-key-transport <x-api-key|bearer>] [--default-model <model>] [--model <id> --text-only] [--google-tool-schema-policy <compatible|reject-lossy>] [--github-copilot-host <hostname>] [--allow-private-network] [--set-default] [--force] [--json] [--sync | --live]";
 
 async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<void> {
   const name = args[0];
@@ -236,6 +239,7 @@ async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<voi
   const responsesPath = consumeFlagValue(restArgs, "--responses-path");
   const authMode = consumeFlagValue(restArgs, "--auth-mode");
   const googleToolSchemaPolicy = consumeFlagValue(restArgs, "--google-tool-schema-policy");
+  const githubCopilotHostRaw = consumeFlagValue(restArgs, "--github-copilot-host");
   const textOnly = consumeFlag(restArgs, "--text-only");
   const capabilityModel = consumeFlagValue(restArgs, "--model");
   rejectUnknownArgs(restArgs, ADD_USAGE);
@@ -248,6 +252,17 @@ async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<voi
   if (pathError || (authMode !== undefined && !["key", "forward", "oauth", "local"].includes(authMode))) {
     console.error(pathError ? `Error: ${pathError}.` : "Error: --auth-mode must be key, forward, oauth, or local.");
     process.exit(1);
+  }
+  if (githubCopilotHostRaw !== undefined) {
+    if (name !== "github-copilot") {
+      console.error("Error: --github-copilot-host is valid only for provider github-copilot.");
+      process.exit(1);
+    }
+    const hostError = githubCopilotHostConfigError(githubCopilotHostRaw);
+    if (hostError) {
+      console.error(`Error: ${hostError}.`);
+      process.exit(1);
+    }
   }
 
   const { initializeProviderModelSelection } = await import("../providers/initial-model-selection");
@@ -281,7 +296,7 @@ async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<voi
         if ((authMode ?? registryEntry.authKind) === "forward") {
           console.warn(`Warning: provider "${name}" uses ChatGPT login (forward auth); --api-key is ignored.`);
         } else if ((authMode ?? registryEntry.authKind) === "oauth") {
-          console.warn(`Warning: provider "${name}" uses OAuth auth; --api-key is ignored. Run: ocx login ${name}`);
+          console.warn(`Warning: provider "${name}" uses OAuth auth; --api-key is ignored. Run: ocx login ${oauthCredentialSlot(name)}`);
         } else {
           provConfig.apiKey = apiKey;
         }
@@ -311,6 +326,7 @@ async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<voi
       return;
     }
     if (authMode !== undefined) provConfig.authMode = authMode as OcxProviderConfig["authMode"];
+    if (githubCopilotHostRaw !== undefined) provConfig.githubCopilotHost = normalizeGithubCopilotHost(githubCopilotHostRaw)!;
     if (name === "anthropic2") {
       if (provConfig.adapter !== "anthropic" || provConfig.authMode !== "oauth") delete provConfig.anthropicOAuthInstance;
       if (provConfig.anthropicOAuthInstance) {
@@ -359,6 +375,9 @@ async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<voi
     }
     if (existingProvider?.modelContextTiers !== undefined && provConfig.modelContextTiers === undefined) {
       provConfig.modelContextTiers = structuredClone(existingProvider.modelContextTiers);
+    }
+    if (existingProvider?.githubCopilotHost !== undefined && provConfig.githubCopilotHost === undefined) {
+      provConfig.githubCopilotHost = existingProvider.githubCopilotHost;
     }
     if (textOnly) {
       const modelId = capabilityModel ?? defaultModel ?? provConfig.defaultModel;
@@ -452,7 +471,7 @@ async function handleAdd(args: string[], deps: ProviderCommandDeps): Promise<voi
   for (const line of modelSelectionGuidance(name)) console.log(line);
   if (setDefault) console.log(`   Set as default provider.`);
   if (registryEntry?.authKind === "oauth") {
-    console.log(`   Authenticate with: ocx login ${name}`);
+    console.log(`   Authenticate with: ocx login ${oauthCredentialSlot(name)}`);
   }
   if (registryEntry?.authKind === "key" && !apiKey) {
     const envKey = `${name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`;
@@ -502,7 +521,9 @@ function handleRemove(args: string[]): void {
   }
 
   const dependentCombos = Object.entries(config.combos ?? {})
-    .filter(([, combo]) => combo.targets.some(target => target.provider === name))
+    .filter(([, combo]) => combo.targets.some(target => target.provider === name
+      || (name === OPENAI_CODEX_PROVIDER_ID
+        && codexAccountNamespaceAccountId(config.codexAccountNamespaces, target.provider) !== undefined)))
     .map(([id]) => id)
     .sort();
   if (dependentCombos.length > 0) {
@@ -560,6 +581,7 @@ function handleShow(args: string[]): void {
   const display = {
     ...prov,
     ...(prov.modelCosts !== undefined ? { modelCosts: sanitizeModelCostsForDisplay(prov.modelCosts) } : {}),
+    ...(prov.modelPriceReferences !== undefined ? { modelPriceReferences: sanitizeModelPriceReferencesForDisplay(prov.modelPriceReferences) } : {}),
     ...(prov.apiKey ? { apiKey: maskSecret(prov.apiKey) } : {}),
     ...(prov.apiKeyPool ? { apiKeyPool: prov.apiKeyPool.map(e => ({ ...e, key: maskSecret(e.key) })) } : {}),
   };

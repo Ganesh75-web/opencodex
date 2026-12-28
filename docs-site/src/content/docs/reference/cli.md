@@ -87,9 +87,12 @@ fallback, capability JSON, and provider-specific error handling retain their exi
 `ocx message send (--thread <uuid> | --name <exact-name>) --stdin [--json]`
 submits one correlated peer message, without starting a daemon or resuming a thread.
 See [Local Codex Messaging](/reference/cli/messaging/) for sender context, kinds,
-the tested runtime and `not_sent`/`queued`/`unknown` receipts. No remote transport is included.
+the tested runtime and `not_sent`/`queued`/`unknown` receipts. Without `--host`, these operations are local.
+[Remote peer messaging over SSH](/reference/cli/messaging/#explicit-remote-peers) requires an enrolled host and `--host`; it does not autostart the receiver or automatically resend messages.
 
 ### `ocx provider`
+
+Run `ocx provider daybreak-models` to list concrete models confirmed for Daybreak Blue on eligible Codex login accounts. Add `--json` to read the model IDs from the running proxy as `{"models":[...]}`.
 
 `ocx provider`, `ocx help provider`, `ocx provider help`, `ocx provider --help`, and
 `ocx provider -h` show the same provider help, with command syntax, examples, preset/custom
@@ -262,8 +265,24 @@ ocx help models
 ocx help models preset show
 ```
 
-Read the corresponding chapter in the repository's `skills/ocx/references/01_management_surface.md`
-or one of the public command-family pages above. Full `ocx help --all` is an
+For account pools, configuration, remote connections, models, and providers,
+the family help's **Inspect first** line gives a read-only starting point and
+identifies whether it inspects local settings or the running service. A read-only
+command can still check a connection. Live catalogue reads can fetch upstream and
+reconcile discovery state; use the local view or recorded arrivals for passive inspection.
+
+Read the official operating skill directly from the installed CLI, without a checkout or running proxy:
+
+```bash
+ocx skills list
+ocx skills get ocx
+ocx skills get ocx --references
+ocx skills get ocx --reference 03_recipes
+```
+
+Add `--json` for structured output. These commands read the guide and references bundled with the
+CLI version that handles the command (including Desktop when it owns the terminal command).
+They do not register a skill in an agent harness. Full `ocx help --all` is an
 escape to the top-level reference. A broad machine inventory is optional:
 
 ```bash
@@ -337,6 +356,8 @@ Integer options such as `--limit` require decimal whole numbers within JavaScrip
 
 `ocx config validate <file>` and `ocx config import <file> --yes` accept UTF-8 JSON with or without a leading BOM, including stdin (`-`). This supports UTF-8 exports from Windows PowerShell and editors. UTF-16 input is not accepted.
 
+To enter the experimental plaintext subagent mode, use `ocx v2 mode v2-plaintext --acknowledge-plaintext-agent-messages`. Generic `config set` and `config import` refuse a new entry into this mode because the dedicated command also coordinates the native mode transition. Before restoring an exported config that contains `multiAgentMode: "v2-plaintext"`, complete that acknowledged transition first, then import the file. Restoring an already-active mode, changing other settings, and leaving plaintext mode remain allowed. The independent `plaintextV2AgentMessages` preference is unchanged.
+
 ## Default alias listing
 
 `ocx alias --json` is equivalent to `ocx alias list --json`. The output flag can precede or follow an explicit alias action.
@@ -358,3 +379,5 @@ Local `ocx provider add` validates the full candidate config before saving. A va
 `ocx logs --model` accepts either a bare model ID or the full `provider/model` label printed in human rows, including models whose bare IDs contain slashes. Failover attempts are matched as complete destinations. Filtering occurs before `--limit`, and `--follow` uses the same server filter. An empty filtered human result says no log entry matched; `--json` and `--jsonl` keep their machine-readable output.
 
 `ocx hub disable [--revoke-clients --client-key <id> ...] [--json]` returns a hub to standalone in one validated config write. Client key revocation requires explicit IDs because key names do not prove origin. See [Return a hub to standalone](/guides/remote-hub/#return-a-hub-to-standalone).
+
+For Windows update permissions, unattended service repair and PATH warnings, see [update troubleshooting](/troubleshooting/update-failed/).

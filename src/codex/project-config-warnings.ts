@@ -178,7 +178,8 @@ export function parseTomlDocument(content: string): TomlDocument {
   let current = root;
   let multiline: TomlMultilineDelimiter | null = null;
 
-  for (const line of content.split("\n")) {
+  // "." never matches "\r", so a trailing comment on a CRLF line would hide its table or key.
+  for (const line of content.split(/\r?\n/)) {
     const wasMultiline = multiline !== null;
     const multilineState = multilineStateAfterLine(line, multiline);
     multiline = multilineState.active;
@@ -201,7 +202,9 @@ export function parseTomlDocument(content: string): TomlDocument {
       current = section;
       continue;
     }
-    const kv = line.match(/^\s*([A-Za-z0-9_.-]+)\s*=\s*("(?:\\.|[^"\\])*"|'[^']*'|[^\s#]+)\s*(?:#.*)?$/);
+    // A single-line inline table without nesting (the provider table's capabilities line) is one value;
+    // quoted keys and strings inside it, including ones holding '#', stay part of the value.
+    const kv = line.match(/^\s*([A-Za-z0-9_.-]+)\s*=\s*("(?:\\.|[^"\\])*"|'[^']*'|\{(?:[^{}#"']|"(?:\\.|[^"\\])*"|'[^']*')*\}|[^\s#]+)\s*(?:#.*)?$/);
     if (kv) current[kv[1]!] = parseTomlString(kv[2]!);
   }
 

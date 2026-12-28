@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { repoPath } from "../helpers/repo-root";
 import { createUpdateServiceHomePolicy } from "../../src/update/service-home-policy.mjs";
 import { guardedRun, materializeMutationData, UpdateMutationRefusedError } from "../../src/update/mutation-guard.mjs";
+import * as processControl from "../../src/lib/process-control";
+import { holderPidMayBeAlive } from "../../src/lib/process-holder.mjs";
 
 // Execute the production orchestration with only OS I/O replaced. No signals,
 // TCP deletions, or service/tray commands reach this machine.
@@ -50,7 +52,7 @@ for (const phase of ["identity", "liveness", "kill-liveness", "escalation", "sta
     if (phase !== "stable") { home = "same"; expect(policy.authorizeMutation("publish")).toBe(false); }
   });
 
-for (const operation of ["wrapper", "winsw", "scheduler", "tray", "pid", "runtime", "registry"])
+for (const operation of ["winsw", "tray", "pid", "runtime", "registry"])
   for (const changed of [true, false]) test(`leaf ${operation} gates after preparation (${changed})`, () => {
     let home: "same" | "unknown" = "same", effects = 0;
     const policy = createUpdateServiceHomePolicy(() => ({ kind: home }), () => {});
@@ -59,26 +61,12 @@ for (const operation of ["wrapper", "winsw", "scheduler", "tray", "pid", "runtim
       throw Object.assign(new Error("refused"), { code: "EUPDATEAUTHORITY" }); };
     const effect = () => { effects++; return "stopped"; };
     let invoke: () => unknown;
-    if (operation === "wrapper") {
-      const fn = load("src/lib/windows-service-wrappers.ts", "killWindowsSchedulerWrappers", {
-        process: { platform: "win32" }, resolveTrustedWindowsPowerShellExe: prepare,
-        windowsWrapperKillScript: () => "fixture", spawnSync: effect,
-      });
-      const wrapped = adapter("guardedKillWindowsWrappers", { killWindowsSchedulerWrappers: fn });
-      invoke = () => wrapped(policy.authorizeMutation, { scriptPath: "script", launcherPath: "launcher" });
-    } else if (operation === "winsw") {
+    if (operation === "winsw") {
       const run = load("src/lib/winsw.ts", "runWinsw", {
         winswExePath: prepare, execFileSync: effect, SERVICE_STOPWAIT_TIMEOUT_MS: 1, SERVICE_COMMAND_TIMEOUT_MS: 1,
       });
       const fn = load("src/lib/winsw.ts", "stopWinswService", { runWinsw: run, statusWinswRaw: () => "stopped" });
       invoke = () => adapter("guardedStopWinsw", { stopWinswService: fn })(policy.authorizeMutation);
-    } else if (operation === "scheduler") {
-      const query = load("src/service/windows-scheduler.ts", "querySchtasks", {
-        isTestHomeGuardArmed: () => false, querySchtasksForTests: null, windowsSchtasks: prepare, runFile: effect,
-      });
-      const schtasks = load("src/service/windows-scheduler.ts", "schtasks", { querySchtasks: query, toWindowsSchtasksError: (e: unknown) => e });
-      const stop = load("src/service/windows-ops.ts", "stopWindows", { schtasks, TASK: "fixture", isWindowsSchedulerEndBenign: () => false });
-      invoke = () => adapter("guardedStopWindows", { stopWindows: stop })(policy.authorizeMutation);
     } else if (operation === "tray") {
       const signal = load("src/tray/windows.ts", "signalTrayStop", {
         readHeartbeat: () => ({}), windowsPowerShellPath: prepare, currentEntry: () => ({}),
@@ -107,14 +95,72 @@ for (const operation of ["wrapper", "winsw", "scheduler", "tray", "pid", "runtim
     if (changed) { home = "same"; expect(policy.authorizeMutation("publish")).toBe(false); }
   });
 
+// #7771: the scheduler stop and the wrapper sweep are one checked operation (Part A). Its service
+// gate is the authorizer Part A runs at entry and before every terminate.
+for (const changed of [true, false]) test(`leaf checked scheduler stop gates after preparation (${changed})`, async () => {
+  let home: "same" | "unknown" = "same", effects = 0;
+  const policy = createUpdateServiceHomePolicy(() => ({ kind: home }), () => {});
+  const runWindowsServiceStopPartA = async (request: { authorize: () => void; allowUnderOwnWrapper?: boolean }) => {
+    expect(request.allowUnderOwnWrapper).toBe(true);
+    if (changed) home = "unknown"; // preparation: the registration probe and the bind
+    await request.authorize();
+    effects++;
+    return { outcome: "stopped" };
+  };
+  const invoke = adapter("guardedStopWindowsChecked", { runWindowsServiceStopPartA })(policy.authorizeMutation);
+  if (changed) await expect(invoke).rejects.toThrow(); else expect(await invoke).toBe("stopped");
+  expect(effects).toBe(changed ? 0 : 1);
+  if (changed) { home = "same"; expect(policy.authorizeMutation("publish")).toBe(false); }
+});
+
 test("Windows kill refusal propagates even when a later liveness check would report exit", () => {
   let reads = 0;
   const fn = adapter("guardedKillProxy", {
     process: { platform: "win32", env: {} }, isProcessAlive: () => ++reads === 1, waitForExit: () => true,
+    startIdentityOf: () => undefined,
     guardedExecFileSync: () => { throw new UpdateMutationRefusedError(); },
   });
   expect(() => fn(() => false, "runtime", 4242)).toThrow(UpdateMutationRefusedError);
   expect(reads).toBe(1);
+});
+
+// #9704: taskkill can miss a proxy the service manager stop already ended. Only the OS reads are simulated;
+// the stopped-PID classification and the identity comparison are the production helpers.
+function windowsKillAdapter(probes: string[], createdMsAfter: number, taskkillStatus: number) {
+  const created = 1_797_345_000_000;
+  let index = 0, taskkills = 0;
+  const io = {
+    platform: "win32" as const, timeoutMs: 120,
+    kill: () => { const probe = probes[Math.min(index++, probes.length - 1)]; if (probe !== "ok") throw Object.assign(new Error(probe), { code: probe }); return true; },
+    readWindowsTicks: () => 621_355_968_000_000_000n + BigInt(created) * 10_000n,
+    readWindowsCreationMs: () => created + createdMsAfter,
+  };
+  const fn = adapter("guardedKillProxy", {
+    process: { platform: "win32", env: {} },
+    isProcessAlive: (pid: number) => holderPidMayBeAlive(pid, io), waitForExit: () => { throw new Error("unexpected POSIX wait"); },
+    startIdentityOf: (pid: number) => processControl.startIdentityOf(pid, io),
+    confirmForcedStop: (pid: number, startTime: string | undefined, failure?: unknown) => processControl.confirmForcedStop(pid, startTime, failure, io),
+    guardedExecFileSync: (authorize: (kind: string) => boolean, kind: string) => {
+      if (authorize(kind) !== true) throw new UpdateMutationRefusedError();
+      taskkills++;
+      if (taskkillStatus) throw Object.assign(new Error("Command failed: taskkill.exe /PID 3372 /T /F"), { status: taskkillStatus });
+    },
+  });
+  return { kill: () => fn(() => true, "runtime", 3372), taskkills: () => taskkills };
+}
+
+test("a Windows update kill whose target exited before taskkill reached it is a completed stop", () => {
+  const dying = windowsKillAdapter(["ok", "EPERM", "ESRCH"], 0, 128);
+  expect(dying.kill).not.toThrow();
+  expect(dying.taskkills()).toBe(1);
+  const reused = windowsKillAdapter(["ok"], 60_000, 128);
+  expect(reused.kill).not.toThrow();
+  expect(reused.taskkills()).toBe(1);
+});
+
+test("a Windows update kill still fails while the PID refuses the probe or stays the same live process", () => {
+  expect(windowsKillAdapter(["ok", "EPERM"], 0, 128).kill).toThrow("taskkill.exe");
+  expect(windowsKillAdapter(["ok"], 0, 1).kill).toThrow("taskkill.exe");
 });
 
 test("guarded TCP adapter carries the authorizer through netstat preparation", () => {

@@ -22,6 +22,11 @@ l'interface contre un proxy déjà actif :
 
 ```bash
 ocx start
+```
+
+Laissez le proxy actif dans ce terminal. Dans un second terminal, lancez le serveur de développement du dashboard :
+
+```bash
 bun run dev:gui
 ```
 
@@ -41,7 +46,7 @@ gestionnaire de mots de passe.
 
 **Mémoriser cet appareil** est désactivé par défaut. Sur un tableau de bord HTTPS direct (ou en boucle locale), le serveur échange le jeton administrateur contre un cookie d’appareil HttpOnly, SameSite=Strict et une preuve distincte stockée dans le localStorage de ce site. Le cookie est Secure en HTTPS et limité à l’hôte. Ni le cookie ni la preuve ne sont le jeton administrateur, et aucun ne fonctionne seul. Les cookies sont partagés entre les ports d’un même nom d’hôte ; la preuve, limitée à l’origine, lie l’appareil mémorisé à l’origine de ce tableau de bord. Préférez tout de même un nom d’hôte dédié. Le jeton administrateur n’est jamais écrit dans localStorage ou sessionStorage. Si le stockage du navigateur est indisponible ou ne peut enregistrer la preuve, la mémorisation est signalée comme indisponible. Pour un tableau de bord autonome derrière un proxy inverse qui termine TLS, OpenCodex voit une requête HTTP simple et refuse donc la mémorisation pour cette adresse ; la fenêtre de connexion l’explique et désactive l’option, et la connexion sans mémorisation fonctionne toujours. Un écouteur de gestion Hub de confiance fait exception et peut toujours mémoriser les appareils. Exception : en mode autonome, le réglage `dashboardTrustedProxy` autorise la mémorisation à travers ce seul proxy (origine HTTPS exacte, adresses IP du proxy et en-têtes de confiance ; voir « Remember behind a reverse proxy » dans la version anglaise du guide).
 
-Le fichier privé dashboard-sessions.json conserve les empreintes du cookie, de la preuve, du jeton administrateur et de l’identité du navigateur, l’origine du serveur et une expiration fixe de 30 jours. La relance de l’application Safari reprend une session courte tant que cet appareil reste autorisé. Les sessions mémorisées ne peuvent pas approuver les actions de consentement : étoile GitHub, consommation de crédits de réinitialisation, modification des couches de prompt, connexion Meta Muse, changements de compatibilité du bureau ou validation des quotas. Utilisez une nouvelle session locale ou appairée pour ces actions. Les tableaux de bord relayés, inter-origines ou HTTP distant ne prennent pas en charge la mémorisation. L’expiration, un changement d’identité du navigateur ou la rotation du jeton suivie d’un redémarrage imposent une nouvelle connexion.
+Le fichier privé dashboard-sessions.json conserve les empreintes du cookie, de la preuve, du jeton administrateur et de l’identité du navigateur, l’origine du serveur et une expiration fixe de 30 jours. La relance de l’application Safari reprend une session courte tant que cet appareil reste autorisé. Les sessions mémorisées ne peuvent pas approuver les actions de consentement : étoile GitHub, consommation de crédits de réinitialisation, modification des couches de prompt, connexion Meta Muse, changements de compatibilité du bureau ou validation des quotas. Utilisez une nouvelle session locale ou appairée pour ces actions. Les boîtes de dialogue de réinitialisation désactivent l’utilisation et l’indiquent lorsque la connexion actuelle ne la permet pas. Un proxy autonome lié à une adresse autre que de bouclage, comme `0.0.0.0`, n’émet aucune de ces deux sessions : son tableau de bord peut afficher les réinitialisations, mais pas les utiliser. Dans ce cas, utilisez le [rôle hub](/fr/guides/remote-hub/) avec l’appairage HTTPS ou la connexion Tailscale. Sur une machine partagée, ne passez pas à une adresse de bouclage uniquement pour cela : les clés API du proxy n’y sont pas vérifiées, et tout utilisateur local pourrait utiliser le proxy. Les tableaux de bord relayés, inter-origines ou HTTP distant ne prennent pas en charge la mémorisation. L’expiration, un changement d’identité du navigateur ou la rotation du jeton suivie d’un redémarrage imposent une nouvelle connexion.
 
 Une action **Oublier cet appareil** réussie, dans la barre latérale ou les actions mobiles, ainsi que la déconnexion réussie, révoque immédiatement l’enregistrement et toutes ses sessions et supprime la preuve du navigateur. Un échec de déconnexion conserve la preuve pour réessayer. Le serveur synchronise le contenu avant de publier le changement ; la persistance de l’entrée de répertoire après un plantage est assurée au mieux. Les anciennes clés de jeton mémorisé sont supprimées sans lecture ni migration. Réservez cette option aux appareils de confiance ; elle ne rétablit pas l’AutoFill de Safari.
 
@@ -59,14 +64,18 @@ force jamais d'actualisation en amont.
   préférée n'est pas critique. Si elle est aussi critique, elle reste affichée en priorité.
 - Une étiquette passe en ambre à 70 % d'utilisation et en rouge à 90 %.
 - Survolez une étiquette ou donnez-lui le focus au clavier pour voir toutes les fenêtres signalées
-  avec leur heure de réinitialisation et l'heure de la lecture. Sur un écran tactile, le premier
+  avec l'heure de lecture et, si elle est indiquée, l'heure de réinitialisation. Sur un écran tactile, le premier
   appui affiche ces détails.
 - Cliquez sur une étiquette (ou appuyez une seconde fois) pour ouvrir l'onglet Comptes de ce
   fournisseur dans Fournisseurs, où ses comptes ou clés API sont gérés.
 - La barre reste toujours sur une seule ligne. Quand les étiquettes ne tiennent pas, faites-la
   défiler horizontalement ou utilisez les boutons « et » à chaque extrémité.
-- Les fournisseurs qui ne signalent aucune fenêtre de quota sont omis. La barre est masquée quand
-  aucun fournisseur n'en signale.
+- Pour les réponses compatibles d’OpenAI, xAI, Groq, Anthropic ou Mistral reçues via le proxy
+  avec une clé API, la barre regroupe les données par clé et par modèle. Elle affiche
+  **quota restant / limite** ou la seule valeur connue avec son libellé, même si elle vaut zéro.
+  Les fenêtres sans aucune de ces deux valeurs sont omises.
+- Les fournisseurs sans rapport de quota ni valeur mesurée pour une clé API sont omis.
+  La barre est masquée si aucun fournisseur ne dispose de ces données.
 - Le bord droit indique quand le tableau de bord a lu les rapports pour la dernière fois. Il passe en
   ambre lorsque la dernière lecture a échoué et que la lecture précédente est encore affichée.
 
@@ -85,7 +94,7 @@ force jamais d'actualisation en amont.
 | **Fournisseurs** | Ajoutez, modifiez, activez, désactivez ou supprimez des fournisseurs, définissez le fournisseur par défaut parmi ceux activés et gérez, lorsqu'ils sont pris en charge, les groupes de comptes OAuth et de clés API. Si le fournisseur par défaut actuel est supprimé, le premier fournisseur activé restant prend sa place ; s'il n'en reste aucun, la suppression est refusée et le fournisseur par défaut actuel est conservé. Les réglages d'un fournisseur peuvent désactiver la découverte dynamique pour les points de terminaison dont le catalogue `/models` est absent, lent ou trop volumineux. Pour les groupes OAuth Claude (Anthropic), chaque compte connecté affiche ses propres barres de limites sur 5 heures et une semaine — l'utilisation est propre à chaque identifiant. En cas d'échec d'une sonde, les dernières barres connues sont conservées et marquées indisponibles jusqu'à la prochaine actualisation réussie. |
 | **Ajouter un fournisseur** | Recherchez dans les préréglages du registre une connexion par compte, un service à clé API, un serveur local ou un point de terminaison personnalisé. |
 | **Authentification Codex** | Ajoutez des comptes ChatGPT/Codex au groupe, sélectionnez le compte de la prochaine session, actualisez les quotas sur 5 h, une semaine et 30 jours, activez ou désactivez le changement automatique selon les quotas, réglez son seuil de 1 à 100 % et configurez le basculement en cas de défaillance transitoire. |
-| **Sous-agents** | Mettez en avant jusqu'à cinq modèles natifs non qualifiés ou modèles routés avec espace de noms dans la liste des remplacements de `spawn_agent`. |
+| **Sous-agents** | Mettez en avant jusqu'à 16 modèles natifs non qualifiés ou modèles routés avec espace de noms dans la liste des remplacements de `spawn_agent`. |
 | **Modèles** | Activez ou désactivez les modèles GPT natifs et routés, définissez les listes d'autorisation et les plafonds de contexte des fournisseurs, choisissez v1/base/v2 et configurez la limite de fils v2. La page distingue le catalogue enregistré sur le hub, celui récupéré par ce client et son activation dans un client en cours d'exécution. L'horodatage de récupération ne prouve pas qu'il contient le dernier enregistrement du hub, et l'activation à l'exécution reste non vérifiée. Les fournisseurs configurés restent visibles sous forme de groupes sans modèle lorsque la découverte est désactivée ou ne renvoie aucune ligne. |
 | **Journaux** | Actualisez automatiquement les requêtes récentes et consultez les jetons, l'effort demandé et, lorsqu'il est disponible, l'effort sortant effectif, le modèle résolu, le fournisseur, l'état, l'identifiant de requête, la durée et les détails de l'erreur. La vue détaillée inclut le champ exact de raisonnement transmis lorsque l'adaptateur en émet un. Filtrez par identifiant opaque de conversation ou de session — si le client en fournit un — afin d'obtenir le total des jetons et le coût estimé au tarif catalogue pour l'anneau de journaux actuellement chargé. |
 | **Utilisation / Débogage** | Examinez la couverture et les tendances d'utilisation des jetons, ou activez à la demande les diagnostics de transport et d'extraction de l'utilisation propres aux fournisseurs. |
@@ -98,7 +107,7 @@ Les vues Utilisation, Tableau de bord, Fournisseurs, Catalogue des fournisseurs 
 
 La page Utilisation s’ouvre avec **Toutes les applications**, **Tous les appareils** et **30 jours** dans le périmètre d’accès actuel. Vous pouvez restreindre l’application, l’appareil ou la période pendant que la page reste ouverte ; la rouvrir rétablit ces valeurs par défaut.
 
-Avec toutes les applications sélectionnées, la section **Applications** apparaît après Modèles et Fournisseurs. Pour les appareils et la période choisis, elle indique la part du total des jetons, le nombre de jetons, le coût estimé au tarif catalogue de l’API, le nombre de requêtes et celui des requêtes dont l’utilisation a été mesurée, par application. Codex CLI, bureau et IDE sont regroupés sous Codex. Les anciens enregistrements sans attribution client sont **Non classés**, distincts de **Inconnu** et **Autre**. Sélectionner une seule application masque cette répartition. Un proxy qui ne fournit pas cette répartition l’affiche comme indisponible ; une répartition vide indique l’absence d’utilisation par application dans le rapport.
+Avec toutes les applications sélectionnées, la section **Applications** apparaît après Modèles et Fournisseurs. Pour les appareils et la période choisis, elle indique la part du total des jetons, le nombre de jetons, le coût estimé au tarif catalogue de l’API, le nombre de requêtes et celui des requêtes dont l’utilisation a été mesurée, par application. Codex CLI, bureau et IDE sont regroupés sous Codex. Les requêtes identifiées par `orca_desktop` apparaissent séparément sous le nom **Orca** dans le filtre des applications, le tableau **Applications** et les journaux. Les anciennes entrées de la catégorie **Inconnu** conservent leur classement. Les anciens enregistrements sans attribution client sont **Non classés**, distincts de **Inconnu** et **Autre**. Sélectionner une seule application masque cette répartition. Un proxy qui ne fournit pas cette répartition l’affiche comme indisponible ; une répartition vide indique l’absence d’utilisation par application dans le rapport.
 
 ### Filtrer les requêtes
 
@@ -131,18 +140,35 @@ uniquement si la liste d'autorisation de son fournisseur l'inclut — ou si aucu
 s'il n'est pas désactivé. Activer un modèle réconcilie atomiquement les deux filtres ; **Tout activer** efface
 la liste d'autorisation du fournisseur afin que les modèles découverts ultérieurement soient eux aussi actifs.
 
+L’onglet **Tous** (`#models/overall`) affiche dans une seule liste tous les modèles de tous les
+fournisseurs, dans l’ordre du catalogue, avec un champ de recherche, un filtre **Tous** / **Activés** /
+**Désactivés** et le même commutateur. Les deux onglets lisent le même état et partagent une file
+d’enregistrement : un changement fait dans l’un apparaît aussitôt dans l’autre.
+
+Attendez la confirmation avant de quitter **Modèles** ou de changer de serveur : les modifications
+en file d’attente et non encore envoyées sont abandonnées au départ.
+
+Si le tarif d’au moins un modèle du fournisseur est connu, **Gratuits uniquement** affiche les modèles dont les tarifs sont complets et tous nuls. OpenCodex examine ensemble `pricing`, `metadata.pricing` et `cost.text`. Tout tarif positif, y compris pour le cache, exclut le modèle. Les tarifs inconnus ou incomplets l’excluent aussi. Seul OpenCode Go peut être évalué sur la seule base de `cost.text`.
+
 ### Gérer les modèles dans l’espace fournisseur
 
-Dans l’onglet **Modèles** d’un fournisseur, **Supprimer** retire la définition personnalisée
-stockée. Le modèle natif ou découvert sous-jacent peut alors réapparaître ; le nombre de modèles
-peut donc rester identique. **Masquer** change uniquement la visibilité dans le catalogue, sans
-supprimer la définition ni modifier la politique de routage direct. **Gérer la visibilité dans
-Modèles** ouvre la page **Modèles** pour rétablir la visibilité, même si l’onglet du fournisseur
-ne contient plus aucune ligne.
+L’onglet **Modèles** d’un fournisseur liste tous ses modèles, y compris ceux qui sont désactivés,
+chacun avec le même commutateur que la page **Modèles** ; les deux pages lisent et écrivent le même
+état. Un commutateur enregistre immédiatement. Tant que cet enregistrement et le rechargement qui
+suit ne sont pas terminés, les autres commutateurs, **Ajouter** et **Supprimer** attendent : une
+seule modification est en cours à la fois, et choisir un autre fournisseur ne l’annule pas. Quitter
+la page **Fournisseurs** avant la fin peut en revanche annuler la requête ; le chargement suivant
+indique si elle a été enregistrée.
+Désactiver un modèle change uniquement la visibilité dans le catalogue, sans supprimer la définition
+ni modifier la politique de routage direct. **Gérer la visibilité dans Modèles** ouvre la page
+**Modèles**.
 
-**Ajouter** enregistre une définition personnalisée sans effacer un masquage existant ni les
-règles de sélection du fournisseur. Un modèle enregistré peut donc rester masqué. Si le modèle
-est déjà connu, gérez sa visibilité dans **Modèles**. Un enregistrement confirmé reste valable
+**Supprimer** retire la définition personnalisée stockée. Le modèle natif ou découvert sous-jacent
+peut alors réapparaître ; le nombre de modèles peut donc rester identique.
+
+**Ajouter** enregistre une définition personnalisée sans annuler une désactivation existante ni les
+règles de sélection du fournisseur. Un modèle enregistré peut donc rester désactivé ; activez-le avec
+son commutateur. Un enregistrement confirmé reste valable
 même si l’actualisation du catalogue échoue : suivez le message d’actualisation au lieu d’ajouter
 le modèle à nouveau. Si la modification n’est pas confirmée, actualisez l’état des modèles avant
 de réessayer.
@@ -151,6 +177,12 @@ Le compteur du fournisseur indique le nombre d’entrées uniques non désactiv�
 courant renvoyé par le serveur, avant recherche ou limitation de l’affichage. Il ne mesure ni la
 liste d’autorisation ni les résultats de découverte en direct et ne prouve pas l’origine d’une
 entrée. Les badges de sélection et les informations de découverte restent distincts.
+
+Ce compteur apparaît dans la liste des fournisseurs. L’en-tête de l’onglet **Modèles** du
+fournisseur indique plutôt combien de modèles sont activés sur le total : le total compte chaque
+entrée listée, y compris les modèles désactivés, et un modèle est activé selon la même règle que
+sur la page **Modèles** : il n’est pas désactivé, et c’est un modèle natif, son fournisseur n’a pas
+de liste d’autorisation, ou cette liste l’inclut.
 
 ## Sélecteur de délégation et routage des créations de sous-agents
 
@@ -276,7 +308,7 @@ L'interface graphique est un client léger de l'API JSON de gestion du proxy. Pa
 | `GET /api/codex-auth/active` · `PUT /api/codex-auth/accounts/priority` | Lire le compte effectif — notamment `pinned` et le compte désigné par `pinnedAccountId` — et définir l'ordre de sélection d'un compte. |
 | `POST /api/codex-auth/login` · `GET /api/codex-auth/login-status` | Ajouter un compte au groupe au moyen d’une connexion dans le navigateur. |
 | `GET /api/logs?tail=50&limit=20&offset=0&provider=...&status=5xx` | Lire les métadonnées des requêtes récentes avec des filtres facultatifs de fin de journal, de fournisseur et d'état exact ou par classe. Avec `limit`/`offset`, la pagination remonte depuis la ligne la plus récente (`offset=0` renvoie la dernière page). Forme de la réponse : `{ timeZone, generatedAt, total, logs }`, où `total` est le nombre de lignes filtrées avant pagination. |
-| `GET` / `PUT /api/subagent-models` | Lire ou définir les cinq modèles de remplacement `spawn_agent` mis en avant. |
+| `GET` / `PUT /api/subagent-models` | Lire ou définir les 16 modèles de remplacement `spawn_agent` mis en avant. |
 | `POST /api/stop` | Arrêter le proxy et le service, restaurer Codex natif et quitter. Refusé avec `respawnable_service` sur le backend Planificateur de tâches Windows, et avec `service_state_unknown` lorsque cet état ne peut pas être lu ; rien n'est modifié dans les deux cas. |
 
 :::tip

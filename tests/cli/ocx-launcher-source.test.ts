@@ -76,7 +76,8 @@ describe("ocx.mjs package launcher (source invariants)", () => {
     expect(spawnCall).toContain("[BUN_RUNTIME_SOURCE_ENV]: bunRuntime.source");
 
     // Path and source come from one resolution, so the marker cannot describe another binary.
-    expect(source).toContain("const bunRuntime = resolveBun({ allowInstall: !passiveSync && !orchestratedUpdate && !passiveCapabilities && !codexCliUpdateInspection, allowMissing: orchestratedUpdate || passiveSync });");
+    expect(source).toContain('const passiveDiscovery = process.argv[2] === "capabilities" || process.argv[2] === "skills";');
+    expect(source).toContain("const bunRuntime = resolveBun({ allowInstall: !passiveSync && !orchestratedUpdate && !passiveDiscovery && !codexCliUpdateInspection, allowMissing: orchestratedUpdate || passiveSync });");
     expect(source).toContain("const bun = bunRuntime.path;");
     expect(source).toContain('return { path: bin, source: "bundled", version: bundledBunVersion(bunDir) };');
 
@@ -101,7 +102,13 @@ describe("ocx.mjs package launcher (source invariants)", () => {
 
     // Scope this to the final Node-to-Bun launch. Other helper spawns already hide
     // their windows, but they do not cover the child that owns the proxy lifetime.
-    expect(spawnCall).toContain('stdio: "inherit"');
+    // Normal commands inherit stdio; only `internal claude-shim-prepare` opens extra fds.
+    expect(source).toContain(
+      'const claudeShimStdio = process.argv[2] === "internal" && process.argv[3] === "claude-shim-prepare"\n'
+      + '  ? [0, 1, 2, 3, "ignore", 5]\n'
+      + '  : "inherit";',
+    );
+    expect(spawnCall).toContain("stdio: claudeShimStdio");
     expect(spawnCall).toContain("windowsHide: true");
   });
 
@@ -222,7 +229,7 @@ test("Desktop supervision is freshly checked before Node stop and both package-m
   expect(source.match(/createSupervisionLatch\(\)/g)).toHaveLength(1);
   const initial = source.indexOf("supervision: observeSupervision()", source.indexOf("const initialOwnership"));
   const gate = source.indexOf("const preStopPlan = planUpdateRuntimeHandling({");
-  const stop = source.indexOf('const stopRes = guardedSpawnSync(homePolicy.authorizeMutation, serviceWasInstalled ? "service" : "runtime", process.execPath, [launcher, "stop"]');
+  const stop = source.indexOf('const stopRes = guardedSpawnSync(homePolicy.authorizeMutation, serviceWasInstalled ? "service" : "runtime", process.execPath, stopArgs');
   const npm = source.indexOf("const tx = await transactionalNpmUpdate({");
   const pnpm = source.indexOf("const update = runPnpmGlobalUpdate({");
   expect(initial).toBeGreaterThan(0); expect(gate).toBeGreaterThan(initial);

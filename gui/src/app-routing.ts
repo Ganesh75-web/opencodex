@@ -13,6 +13,7 @@ export type Page =
   | "subagents"
   | "advisor"
   | "logs"
+  | "sessions"
   | "usage"
   | "storage"
   | "remote"
@@ -32,6 +33,7 @@ export const VALID_PAGES = new Set<Page>([
   "subagents",
   "advisor",
   "logs",
+  "sessions",
   "usage",
   "storage",
   "remote",
@@ -92,11 +94,11 @@ export function canonicalHashPath(hash: string): string {
 export const DASHBOARD_TAB_HASHES = ["dashboard/providers", "dashboard/models"] as const;
 
 /**
- * Models owns four tabs: the catalog, Combos, Routing, and Compatibility. The catalog
- * is the bare `#models`, so it has no suffix entry here - same convention Dashboard
+ * Models owns five tabs: the catalog, Overall, Combos, Routing, and Compatibility. The
+ * catalog is the bare `#models`, so it has no suffix entry here - same convention Dashboard
  * uses for Overview and Logs uses for the log list.
  */
-export const MODELS_TAB_HASHES = ["models/combos", "models/routing", "models/compatibility"] as const;
+export const MODELS_TAB_HASHES = ["models/overall", "models/combos", "models/routing", "models/compatibility"] as const;
 /** Action deep link that opens the editable JEV Auto template in the Combos tab. */
 export const JEV_AUTO_CREATE_HASH = "models/combos/jev-auto";
 
@@ -132,10 +134,12 @@ export const DASHBOARD_UPDATE_HASH = "dashboard/update";
 export const INTEGRATION_TAB_HASHES = [
   "integrations/keys",
   "integrations/codex",
+  "integrations/orca",
   "integrations/claude",
   "integrations/claude/desktop",
   "integrations/grok",
   "integrations/cursor",
+  "integrations/antigravity",
   "integrations/opencode",
   "integrations/pi",
   "integrations/gentle-shell",
@@ -160,6 +164,8 @@ export const INTEGRATION_TAB_HASHES = [
   "integrations/workbuddy",
   "integrations/workbuddy-ai",
   "integrations/t3code",
+  "integrations/github-copilot-app",
+  "integrations/github-copilot",
 ] as const;
 
 /**
@@ -169,7 +175,7 @@ export const INTEGRATION_TAB_HASHES = [
  * deep link pre-fills (`#models/combos/jev-auto?decisionProvider=<name>`). Anywhere else the
  * query is dropped.
  */
-export const QUERY_HASH_PATHS: readonly string[] = ["providers", "models/compatibility", JEV_AUTO_CREATE_HASH];
+export const QUERY_HASH_PATHS: readonly string[] = ["providers", "sessions", "models/compatibility", JEV_AUTO_CREATE_HASH];
 
 /** Where the retired `#claude/account` bookmark lands: Anthropic's Accounts tab on Providers. */
 export const CLAUDE_ACCOUNT_REDIRECT = "providers?provider=anthropic&tab=accounts";

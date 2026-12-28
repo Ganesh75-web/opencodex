@@ -5,6 +5,83 @@ description: Provider configuration, credentials, quota, and model catalog comma
 
 These commands configure upstream providers, authenticate accounts, manage credential pools, and control the model catalog exposed to Codex.
 
+## Deferred text work with OpenAI Batch
+
+Batch is off by default. For a machine that only needs to retrieve existing jobs, use this setting in `config.json`.
+
+```json
+{ "openaiBatchAccess": "read-only" }
+```
+
+This allows `list`, `status` and `results` through the local Batch CLI. Review and dry runs still work offline. Both paid commands stop before key lookup or upload. Use a [project key with only the required read permissions](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform). The local setting cannot restrict other software that has the key.
+
+For the operator's separate environment, choose the following setting instead. Use only one form. Combining `openaiBatchAccess` with `openaiBatch` is invalid, even with `enabled` set to `false`. Older CLIs preserve `openaiBatchAccess` on export without enabling reads. Before switching modes, update and restart any older proxy sharing this file. Otherwise, saving an unrelated setting in that proxy can overwrite the change.
+
+```json
+{ "openaiBatch": { "enabled": true } }
+```
+
+The operator's `ocx batch submit` command uses the active key of the official `openai-apikey` provider. Independent text requests run asynchronously and spend API project credit separately from a ChatGPT subscription.
+
+Choose a native model that [supports Batch](https://platform.openai.com/docs/guides/batch). Preview first. The preview needs no configuration, key or network access:
+
+```sh
+ocx batch submit --model gpt-4.1-mini --prompt "Summarize in three lines" --file one.txt --file two.txt --dry-run
+```
+
+To hand off the exact Batch input, add `--output FILE` to the preview command. `--output` is available only with `--dry-run`. The CLI writes the exact UTF-8 JSONL bytes to a new private file at the path you specify, refuses to overwrite an existing file, and reports the SHA-256 digest of those bytes. If you plan to use the exported file for a separate submission, review its contents, verify its digest, and confirm the intended API project independently. The `--json` preview also reports `creation` with `endpoint`, `completion_window`, and `metadata.source`. Use those values for the batch creation request so the batch can appear in `ocx batch list` for that project.
+
+Export requires hard-link support. Choose an existing output directory where only your account and system administrators can write. OpenCodex checks the directory and its ancestors before staging and verifies the same destination again before saving. If the check fails, inspect permissions up to the volume root or choose a trusted directory on another volume. On Windows, the error message says whether the directory itself or one above it was refused, if OpenCodex can determine it.
+
+For temporary files, OpenCodex tries the destination directory first, then your home directory, then the current working directory. It uses the first trusted, writable location on the destination filesystem. This fallback applies only to temporary files. To preview without saving, keep `--dry-run` and omit `--output FILE`.
+
+The preview reports names and count without uploading. For a paid submission from the original inputs, run the command in your own terminal without `--dry-run` or `--output FILE`. The CLI submits once and returns a `batch_…` ID. It refuses a submission started by a coding agent or a CI runner, so Codex can prepare the preview and read results but cannot spend the credit. With no files it submits one prompt. Each named UTF-8 text file becomes a separate request: its contents, a shortened basename and the shared instruction go to OpenAI. No chat history or folder is included. OpenAI handles jobs within the 24-hour processing window; jobs can expire with partial results. You can close Codex or turn off the PC after submission. Interactive tools and follow-up turns are not batched.
+
+For prompt text that literally starts with `--`, use the inline `--prompt=TEXT` form:
+
+```sh
+ocx batch submit --model gpt-4.1-mini --prompt="-- Summarize in three lines" --file one.txt --dry-run
+```
+
+Without `--dry-run`, check the model, request count, byte count and SHA-256 digest in your terminal. Choose **Yes** to charge the project associated with the active API key. The default is **No**. Standard input and standard error must both be terminals, even with `--json`. You can redirect the JSON result on standard output. To pin a project, use `batch review` and `batch approve`.
+
+Save the submission output. It names the batch ID, its status and the input file ID. Add `--json > batch-receipt.json` to keep a JSON receipt containing `job.id` and `job.input_file_id`.
+
+Only the OpenCodex installation that submits the batch writes an `ocx-batch` usage entry on `openai-apikey` for each item. Usage is initially recorded as unreported. For a batch submitted elsewhere with the preview's metadata, `ocx batch list`, `status` and `results` read the project data without adding local usage entries. Check the final cost on the API project's usage page.
+
+Batch commands that contact OpenAI connect directly to `api.openai.com`. If a provider proxy, the global `proxy`, or an `HTTPS_PROXY`/`ALL_PROXY` variable applies to that host, those commands refuse before reading the key. To allow the direct connection, set the `openai-apikey` provider's `proxy` to `"direct"` or list `api.openai.com` in `noProxy`.
+
+### Review and approve an existing JSONL file
+
+Use a regular UTF-8 JSONL file of at most 16 MiB with one text-only Responses request per line, no byte order mark, and a final line feed. A file can contain up to 500 requests.
+
+- Each row must contain exactly `custom_id`, `method` (the string `"POST"`), `url` (the string `"/v1/responses"`), and `body` (an object).
+- Each `custom_id` must be unique in the file and match `/^item-\d{4}(?:-[\p{L}\p{N}._-]{1,20})?$/u`. Use `item-` followed by four ASCII digits and, optionally, a hyphen and 1–20 Unicode letters, numbers, periods, underscores, or hyphens.
+- Each `body` must contain `model` (the same native Batch-capable model in every row), `input` (a nonblank text string at most 2 MiB in UTF-8), and `store` (the boolean `false`). The only optional field is `instructions`, a text string at most 64 KiB in UTF-8. Duplicate JSON properties are rejected.
+
+For example, `requests.jsonl` can contain this single line:
+
+```jsonl
+{"custom_id":"item-0001","method":"POST","url":"/v1/responses","body":{"model":"gpt-4.1-mini","input":"Summarize this note: The library will open at noon on Friday.","store":false}}
+```
+
+Replace `PROJECT` with your OpenAI API project ID. Save the offline review receipt and check the model, item IDs, count and project. It binds the exact input bytes by SHA-256 and records the `/v1/responses` endpoint and 24-hour completion window. Use Bash or PowerShell 7.4+ for the receipt redirection shown below.
+
+```sh
+ocx batch review --input requests.jsonl --project PROJECT --json > review.json
+ocx batch approve --input requests.jsonl --receipt review.json --project PROJECT --dry-run --json
+```
+
+Both commands run without configuration, credentials or network access. If another tool supplied the JSONL without a receipt for your project, review the file with `ocx batch review` to create that receipt.
+
+Keep the project key in an OS account or environment controlled by the operator when handing off work from an agent. For paid approval, enable Batch and set the project key as the active key in the local official `openai-apikey` provider. Run `approve` without `--dry-run` in your own terminal with the same `--project` as the receipt. Check the displayed project and review details, then choose Yes to submit. Pressing Enter with the initial No selection cancels. Keep standard input and standard error attached to the terminal. You can redirect standard output with `--json > batch-receipt.json` to save the batch and input file IDs.
+
+The CLI checks both files again after confirmation and sends the project ID in the `OpenAI-Project` header on upload and creation. A cancellation or mismatch sends no requests.
+
+Use `ocx batch status BATCH_ID --project PROJECT` or `ocx batch results BATCH_ID --project PROJECT --json` later with the same API project. Results are matched to item IDs, including failures. `ocx batch list --project PROJECT` lists that project's OpenCodex jobs. Add `--after BATCH_ID` to read the next page. The project flag is optional for these reads. Job files remain subject to the project's retention policy.
+
+The offline review receipt can be reused by another explicitly confirmed `approve` command. Each confirmed command makes at most one create attempt, so check whether an earlier attempt created a batch before retrying. If a creation error supplied an `input_file_id`, compare that known ID with `ocx batch list --project PROJECT` before considering another submission. If you lost a successful receipt and have neither its batch ID nor its input file ID, inspect candidate IDs with `status` and `results` and compare their details and outputs with the original task. If the match remains uncertain, do not resubmit the same work.
+
 Leftover-argument errors from `account list`, `account current`, native main profiles,
 and provider commands redact values of credential options, including `--code`, `--token`,
 `--api-key`, `--key`, `--secret`, `--password`, and `--admin-token`, in both
@@ -22,8 +99,8 @@ both `--adapter` and `--base-url`.
 | Subcommand | Supported flags | Action |
 | --- | --- | --- |
 | `list` | `--json`, `--jsonl` | List configured providers and the remaining registry entries; `--jsonl` emits one configured provider object per line. |
-| `add <name>` | `--adapter <adapter>`, `--base-url <url>`, `--api-key <key>`, `--responses-path <path>`, `--auth-mode <key\|forward\|oauth\|local>`, `--default-model <model>`, `--set-default`, `--force`, `--json`, `--sync`, `--live` | Save locally by default; `--sync` attempts client sync in either output mode. `--live` writes through the running proxy and cannot combine with `--sync`. `--force` permits overwrite. |
-| `edit <name>` | provider field flags, `--headers <json>`, `--model-context-tier <model=default\|long_context>`, `--upstream-http-version <http1.1\|->`, `--fast <on\|off>`, `--context-window <N\|->`, `--json` | Edit validated live provider fields without replacing key pools. Repeat `--model-context-tier` for multiple Copilot models. `--headers` merges custom request headers; pass `{}` or `-` to clear them. |
+| `add <name>` | `--adapter <adapter>`, `--base-url <url>`, `--api-key <key>`, `--responses-path <path>`, `--auth-mode <key\|forward\|oauth\|local>`, `--default-model <model>`, `--github-copilot-host <hostname>`, `--set-default`, `--force`, `--json`, `--sync`, `--live` | Save locally by default; `--sync` attempts client sync in either output mode. `--live` writes through the running proxy and cannot combine with `--sync`. `--force` permits overwrite. |
+| `edit <name>` | provider field flags, `--headers <json>`, `--model-context-tier <model=default\|long_context>`, `--github-copilot-host <hostname\|->`, `--upstream-http-version <http1.1\|->`, `--fast <on\|off>`, `--context-window <N\|->`, `--json` | Edit validated live provider fields without replacing key pools. Repeat `--model-context-tier` for multiple Copilot models. `--headers` merges custom request headers; pass `{}` or `-` to clear them. `--github-copilot-host` selects `github.com` or one `<tenant>.ghe.com` host for `github-copilot`; `-` clears it. |
 | `test <name>` | `--model <id>`, `--yes`, `--json` | Check discovery; with `--model`, request one confirmed completion test. |
 | `show <name>` | `--json` | Show config with API keys masked. |
 | `remove <name>` | `--json`, `--live`, `--yes` | Local removal refuses the default and last provider. Live removal requires `--yes` and uses server dependency checks, default reassignment and account/custom-model cleanup. |
@@ -46,9 +123,14 @@ ocx provider add anthropic --set-default --sync
 ocx provider add local-dev --adapter openai-chat --base-url http://localhost:11434/v1
 ocx provider show anthropic --json
 ocx provider edit github-copilot --model-context-tier gpt-5.6-luna=long_context
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
 ocx models --provider anthropic --json
 ocx models live --provider ark --json
 ```
+
+In Codex Pool mode, `ocx provider quota --json` excludes a fresh contributing seat from five-hour coverage when
+its current quota observation confirms it has no short limit. Paused seats still count as missing coverage. Unknown or unreadable five-hour
+quota still counts as missing coverage when the pool reports a five-hour window.
 
 `--jsonl` writes only configured providers, one JSON object per line, and omits the
 `registryCount` summary from `--json`. Each object has the same fields as an item in the `configured` array.
@@ -148,8 +230,11 @@ This test may incur provider charges. An interactive terminal asks for confirmat
 sends no request and exits 1. The command uses the running proxy's management API.
 
 The completion test sends the fixed prompt `Reply exactly OK.`, requests a 32-token output cap, stops after 20 seconds or 64 KiB, and never retries or fails over.
-It supports key-auth or local OpenAI Chat and Responses providers, including
-per-model wire overrides. Disabled, OAuth, forwarded-auth and unsupported adapter
+It supports key-auth providers on the OpenAI Chat, Responses and Anthropic wires, and
+local or key-optional rows on the OpenAI wires, including per-model wire overrides.
+Anthropic probes require a non-empty key and post to `/v1/messages` with the default
+`anthropic-version: 2023-06-01`; a configured `anthropic-version` header replaces it. They
+send the key as `x-api-key` or as a `Bearer` token according to `apiKeyTransport`. Disabled, OAuth, forwarded-auth and unsupported adapter
 or transport configurations return an applicability reason without sending a completion.
 TLS profiles, HTTP version pins, enabled request pacing and custom executors with
 a provider proxy override are currently unsupported.
@@ -310,16 +395,84 @@ ocx login anthropic --headless # no browser, no local port
 `--headless` runs the **code-display** login for hosts whose browser cannot reach the proxy's loopback
 callback (containers, remote servers). The command prints an authorization URL; approve it in any
 browser, and the provider shows a `code#state` string to paste back at the prompt. No callback port
-is bound and no browser is launched. Only `anthropic` and `anthropic2` support it today; any other provider exits
+is bound and no browser is launched. `anthropic` and `anthropic2` support it. `xai` has no code page, so
+`--headless` runs its device login instead: the command prints a URL and a short code, you confirm the
+code in any browser, and it finishes on its own with nothing to paste. Any other provider exits
 with the list of providers that do. For Codex accounts use the device-code login instead,
 `ocx account login codex --device` — `ocx login codex --headless` is refused rather than passed on.
-The paste window is 10 minutes, and each login accepts one code: if the exchange fails, start a new login. A successful login becomes the provider's active account, exactly
+A code-display login's paste window is 10 minutes, and each login accepts one code: if the exchange
+fails, start a new login. A successful login becomes the provider's active account, exactly
 like a browser login.
+
+A Claude account that belongs to several organizations can be added once per organization: sign in
+again and pick the other organization on Claude's consent screen. When this machine has a usable
+Claude Code credential, `ocx login anthropic` imports it without showing the consent screen, so run
+`ocx login anthropic --headless` to choose another organization. Each
+organization has its own subscription and limits, so it becomes its own pool account instead of
+replacing the first. Logging in to an organization that already has an account refreshes that
+account. The dashboard shows each account's organization name under its label once Claude has
+reported it (at login or on the next token refresh). The account list exposes these names to
+dashboard sessions and full management credentials.
+
+All of this depends on organization evidence, which Claude reports at login and on token refresh;
+it is recorded only when that report succeeds. A confirmed different organization gets its own
+account. When the login's organization is known, an existing account
+with no recorded organization (for example, one saved before this release) is checked through its
+own token, if that token is still current. An account of the login's organization is preferred.
+Otherwise, if the existing account's organization stays unknown (expired token, failed check, or a
+login whose own organization was not reported), the login may replace it, as earlier releases did.
+If Claude reports the new grant's organization during sign-in and the account profile is unavailable,
+the login still preserves an active account whose confirmed organization differs.
+If Claude confirms the organization and supplies an email address without an account UUID, sign-in
+can update the single account with a matching email in that organization. The part before `@` and
+internationalized domains match exactly after trimming surrounding whitespace. Other domains are
+compared without regard to ASCII case. If no account matches in the confirmed organization, sign-in
+adds a separate account and preserves existing accounts, including older entries without an email
+or account UUID. A later sign-in with a confirmed account UUID can update the single account
+without a UUID whose email and organization match. The grants must share a refresh token or the
+saved account's profile must confirm the same account UUID. Without that confirmation, sign-in
+keeps the existing account and can add a separate one with a distinct refresh token. If another slot
+in the pool already holds the incoming refresh token, sign-in and reauthentication stop and ask you
+to try again.
+If several accounts match in the confirmed
+organization, sign-in stops without changing any of them. To reauthenticate the intended account, use
+`ocx account login anthropic --id <account-id> --reauth`. When Claude supplies only email and
+organization, reauthentication requires a matching email and a confirmed matching organization on
+the existing account, and no other account of that organization with the same email. If its
+organization is unknown, retry when Claude can return the account
+profile. You can remove a duplicate with
+`ocx account remove anthropic <account-id> --yes`.
+If an account changes during organization verification and the writer cannot confirm its current
+organization, retry the login or Claude Code credential import.
+Reauthentication also checks existing accounts through their usable tokens when their organization
+is missing. It refuses a grant for a different confirmed organization or one another account
+already holds. If an account changes during that check and its organization can no longer be
+confirmed, retry reauthentication. Sign in separately to add another organization. When Claude Code
+rotates both tokens and the same Claude account has another entry in either Anthropic pool,
+automatic adoption requires matching organization proof for the existing account and the new grant.
 
 OAuth reauthentication preserves operator settings such as model selections, pricing overrides,
 and account failover preferences. Login-owned transport/authentication fields and registry-owned
 catalog metadata are refreshed. A live-discovery provider keeps its selected default model; a
 static provider can replace a default that no longer exists in its refreshed catalog.
+
+**Google Antigravity can get Gemini and Antigravity access on your Google account disabled.** The
+Antigravity login is issued for Google's own Antigravity app, and users of third-party tools have
+reported that access on their Google accounts being disabled with
+`This service has been disabled in this account for violation of Terms of Service.`
+That ban covers the Google account's Gemini Code Assist and Antigravity access, and getting it back
+depends on Google's appeal process. Use only a separate account you can afford to lose; a Gemini API
+key (the `google` preset) is the supported way to use Gemini from other tools. Every way of adding an
+Antigravity account therefore asks first. `ocx login google-antigravity`,
+`ocx account login google-antigravity` (including `--reauth`) and
+`ocx account import google-antigravity` print the warning and continue only when a terminal answers
+`y`. A non-interactive run must pass `--accept-antigravity-risk`, which skips the question but still
+prints the warning; without it the command exits before contacting the proxy or reading an import
+document. `--stdin` imports always need the flag, because the document occupies stdin. The flag is
+refused for any other provider, and a run driven by a coding agent or CI runner is refused with or
+without it: only the account owner can accept this risk (see `AGENTS_INSTALL.md`). The dashboard asks
+through a checkbox that starts unticked every time, and the management API refuses an Antigravity
+login or import that does not carry the acknowledgement.
 
 For Antigravity, an upstream `401` can refresh the rejected account’s OAuth credential and
 retry the request once. The retry uses that credential’s Cloud Code Assist project. If refresh
@@ -328,11 +481,17 @@ reauthentication flow above. A second `401` does not start another refresh/retry
 A `403` asking to verify the account quarantines that credential as `needs-reauth(verify)`;
 when account failover is enabled, the request can retry on another eligible account. Complete
 Google's account verification, then run `ocx login google-antigravity`. Silent token refresh
-does not clear this verification requirement. If OpenCodex cannot save the quarantine, this adapter exchange preserves the original `403` without another recovery send; the account has not been durably quarantined. If a sibling request cannot be built or admitted for sending, the exchange delivers the original `403` through normal error formatting. An enclosing combo or policy route can still apply its existing fallback rules.
+does not clear this verification requirement. A `403` whose typed Google error details carry
+`TOS_VIOLATION` means Google suspended the account. For first-party Cloud Code Assist OAuth
+requests, the credential is quarantined as
+`needs-reauth(tos)` with the health "Account suspended", the client receives a fixed
+`Antigravity account suspended (TOS_VIOLATION)` message, and failover works as above. Silent token
+refresh keeps the account out of the pool. The dashboard shows an Account suspended badge and directs
+you to appeal with Google before signing in again. If OpenCodex cannot save the quarantine, this adapter exchange preserves the original `403` without another recovery send; the account has not been durably quarantined. If a sibling request cannot be built or admitted for sending, the exchange delivers the original `403` through normal error formatting. An enclosing combo or policy route can still apply its existing fallback rules.
 
 For fetch-based web-search requests, automatic sibling rotation accepts only a complete, bounded
-Google error envelope containing `error.details[].reason === "VALIDATION_REQUIRED"`. Verification
-wording alone does not rotate. This request-scoped recovery uses the sibling's token and project
+Google error envelope containing `error.details[].reason === "VALIDATION_REQUIRED"` or a `PERMISSION_DENIED`
+access denial. Verification wording alone does not rotate. This request-scoped recovery uses the sibling's token and project
 without persisting a `needs-reauth` mark; cancellation, committed output, budget exhaustion or an
 unavailable sibling preserves the failure.
 
@@ -378,12 +537,14 @@ Only fields named by `supported` may be written; null is not false, and an inert
 policy is not active pooling. Threshold zero and `enabled:false` are independent.
 Use `--enabled on|off`, `--threshold 0..100`, `--strategy`, `--sticky 1..100`, and
 `--quota-window` only where supported. OpenAI does not support pool enabled/window
-writes; `reset-first` is for OpenAI and generic OAuth pools (never Anthropic), `least-loaded` Kiro-only, and Anthropic windows
+writes; `reset-first` is for OpenAI and generic OAuth pools (never Anthropic), `reset-near-weighted` is for Codex and Anthropic only, `preserve-long-quota` is Codex-only, `least-loaded` Kiro-only, and Anthropic windows
 are `five-hour`, `weekly`, `max-utilization`. Omitted fields stay unchanged.
 Read DTO fields such as routes, per-account concurrency or Anthropic `nativeMessages`
 do not imply a setter in this command; use only the listed CLI options. A save that
 returns `warning: "config_bookkeeping_failed"` was persisted but needs a fresh read to
 confirm the live state.
+
+Enable [weighted reset placement](/reference/configuration/providers/#reset-near-weighted) with `ocx account pool openai --strategy reset-near-weighted` or `ocx account pool anthropic --strategy reset-near-weighted`.
 
 ```bash
 ocx account pool anthropic --threshold 80 --quota-window five-hour --json
@@ -441,12 +602,12 @@ ocx account use-remaining openai main off
 
 Replace `main` with a unique pool-account ID or alias to target an added account.
 Enabling this disables proactive usage switching for that account. For the main login, it also
-moves both effective hard-lock thresholds to 100%, so a 95% reading can still admit a request.
+bypasses the main-account hard lock, including at 100%.
 The preference persists across restarts until turned off; original threshold settings remain
 stored and resume applying when it is disabled. It does not select an account itself or override
 round-robin scheduling, manual/automatic pause, entitlement checks, reauthentication, or upstream
 cooldowns. Paid-credit permission remains a separate setting; enabling this never opts an account
-into credits or redeems a reset grant. The default-on main hard lock still refuses at 100%.
+into credits or redeems a reset grant. At 100% Codex Desktop disables Send for every model.
 
 `GET /api/codex-auth/accounts/use-remaining?id=<account-id>` reads the live policy.
 `PUT /api/codex-auth/accounts/use-remaining` accepts `{ id, useRemainingQuota: boolean }`.
@@ -462,19 +623,35 @@ monitoring, unknown usage, or a current policy block even when Advanced settings
 
 The default follows from what a drained main account does to Codex Desktop: once the ChatGPT
 account window reports **0%** remaining, Desktop disables its send button and the account stops
-accepting turns until the window resets. Holding ocx's own traffic below that point keeps the
-account usable ([#5694](https://github.com/lidge-jun/opencodex/issues/5694)). The cost is Luna
+accepting turns until the window resets. The lock can reduce ocx's own traffic before that point ([#5694](https://github.com/lidge-jun/opencodex/issues/5694)). The cost is Luna
 Reserve: while the block is in force, Reserve on that main account cannot activate. To let the main
 account run to exhaustion and hand over to Reserve, turn the switch off.
 
-The **5h window and the weekly window each block on their own**: the 5h window reaching 90% or the weekly window reaching 98% blocks
-immediately, even while the other still has headroom. Monthly-only accounts use their monthly
-window. The block releases automatically, with the switch still on, once every blocking window
-reports a fresh reading below its threshold (a 0% reset counts); the next observation at the threshold blocks again.
-Configure `codexMainAccountHardLockThresholds` in `config.json` with optional `short` and `long`
-percentages, for example `{ "short": 90, "long": 98 }`. Both must be integers from 80 through 100,
-and `short` must not exceed `long`; omitted fields use the defaults. The settings API accepts the
-same object and returns the effective values in `mainAccountHardLock.thresholds`.
+The **5h and weekly windows each block independently**, at 98% by default; monthly-only
+accounts use the monthly window. `codexMainAccountHardLockThresholds` accepts `short` and `long`
+integers from 80 through 100, with `short <= long`. The main card's threshold editor, settings API,
+and `ocx system settings --main-account-hard-lock-short 95 --main-account-hard-lock-long 98`
+can change them. Invalid persisted settings appear in startup diagnostics and
+`GET /api/settings` as `mainAccountHardLock.configIssues`.
+
+A window releases when its own known reset passes and OpenCodex requests a fresh usage reading.
+The main card can show a measured window as blocked with **reset time unknown** when its reset
+time is unavailable or unusable. Choose **Refresh quotas** to request a new reading. A fresh
+reading can supply a reset time or clear the block if usage is below the threshold.
+
+On the main card, **Use until 100% for this window** temporarily unlocks that window until its
+reset. If the reset time is unknown, the card asks for confirmation and uses a fallback expiry
+of at most one window length. An observed reset can end that unlock sooner. A main login change,
+an OpenCodex restart, or a different observed window can also end an unlock. The other window
+can still block.
+
+`ocx system settings --main-account-hard-lock-unlock short` and
+`--main-account-hard-lock-resume short` unlock or resume protection (`short`, `long`, or `both`).
+Send unlock or resume alone. `PUT /api/settings` accepts `codexMainAccountHardLockUnlock` or
+`codexMainAccountHardLockResume` with the same values. The persistent `use-remaining` preference
+for `__main__` and enabled, spendable credits after limit bypass the lock. Paid credits still
+require permission. At 100% Codex Desktop disables Send for every model. The lock does not
+reserve quota against concurrent or outside use.
 
 **While the lock blocks, requests can fall back to another model instead of failing.** The
 **Fallback while blocked** row sits beside the protection switch and works like the shadow-call
@@ -492,6 +669,17 @@ reroute while keeping the model. An absent section, an omitted model, or a malfo
 requests are refused as usual; `reasoningEffort` must be a declared effort. The settings API
 accepts the same object, rejects invalid writes before mutation, and `null` clears the section.
 
+**Routed sessions keep working while the lock blocks.** When you switch a conversation to a routed model
+(Claude, Gemini, any non-native provider model) while the lock is in force, Codex may still send a
+compaction on the previous native model, or a compaction routed to a native model by `compactionRouting`.
+OpenCodex sends that compaction to the conversation's routed model instead of refusing it, as long as an
+earlier turn of the same conversation thread, from the same client, was routed. A conversation whose
+latest turn you sent to a native model keeps the lock's refusal. The first compaction right after
+switching from a native model, before any routed turn, is refused; current Codex versions then retry it
+on the newly selected model.
+The same applies to the automatic review Codex runs on a routed conversation, to review and helper threads it starts from that conversation (for example the thread title), and to subagents: while the lock is in force and no Pool account can serve native models (or the main account is used in Direct mode), OpenCodex's subagent roster suggestions for a routed conversation leave out the native models nothing can serve, keeping routed models and models pinned to another account. A subagent that is explicitly started on a native model is not redirected: it is served wherever the lock allows and otherwise receives the lock's refusal.
+Codex's built-in web search follows the same rule: in a routed conversation, a search the lock refuses is served by the web-search backend you configured for OpenCodex, when that backend is not OpenAI and is ready; otherwise the search is refused as before.
+
 The dashboard and `ocx status` show **possible usage outside opencodex** when fresh readings rise
 by at least one point in the same reset episode without recent main-account activity through this
 proxy. This is an advisory observation, not proof: a long-running turn can also cause it. The lock
@@ -501,13 +689,13 @@ reset changes and expires after six hours or at the observed reset, whichever co
 `externalUsage` warning under `mainAccountHardLock` when live management evidence is available.
 
 An unreadable 5h reading cannot hide a weekly block. Unknown usage does not fabricate a zero, and a missing reading does
-not erase an already measured blocking tuple. A predicted reset time alone does not unlock it.
+not erase an already measured blocking tuple. A window whose known reset has passed no longer blocks and prompts a fresh usage read.
 While blocked, recovery checks owned usage metadata on a capped 5/10/20/40/60-minute schedule, so a reset
 redeemed outside opencodex is noticed before the predicted reset; the first check waits five minutes, checks
 stay at least five minutes apart, and the next check is pulled in to the latest known blocking reset. A paused
-or reauthentication-required main receives no checks before its predicted reset. A longer `Retry-After` also delays profile and token preparation. Only fresh valid usage or authoritative window-absence evidence
-can lift the block. In Pool mode, a quota `--refresh` bypasses cache freshness but still honors failed-read pacing;
+or reauthentication-required main receives no checks before its predicted reset. A longer `Retry-After` also delays profile and token preparation. Fresh valid usage or authoritative window-absence evidence can also lift the block. In Pool mode, a quota `--refresh` bypasses cache freshness but still honors failed-read pacing;
 a deferred read makes no new diagnostic attempt. Other pause, reauthentication, and upstream limits remain independent.
+Before refusing a request, if the usage behind the block was last measured more than 60 seconds ago, OpenCodex may read usage once more. When that fresh reading no longer blocks under the configured thresholds, for example after a reset redeemed outside OpenCodex cleared every blocking window, the request is resolved again; a reading that still blocks, or a failed or deferred read, keeps the refusal. Concurrent refusals share that read, the main account gets at most one such read per minute, and failed-read pacing, a paused or reauthentication-required main, and native-main maintenance skip it. A request that authenticates as the main login itself uses its own credential for that read and never the stored one.
 
 Protection treats one fresh valid WHAM usage response as a replacement for the old 5h reading when
 its primary window explicitly lasts **at least 24 hours** and reports valid usage, or its primary window is
@@ -559,25 +747,30 @@ keeps Desktop's native Reserve-only picker gate inactive. It also disables Deskt
 Reserve handling: Reserve is an explicit model choice, not an automatic fallback.
 
 Keep the built-in OpenAI provider enabled in ChatGPT-forward mode, enable the account model picker,
-and configure a public selector for the stored main account. With effective loopback authless mode
-enabled, `ocx sync` includes `<main-selector>/gpt-reserve` alongside routed provider models. A bare
+and configure a public selector for the stored main account. With the Reserve setting
+(`codexReserveEnabled`) enabled on a loopback bind, `ocx sync` includes `<main-selector>/gpt-reserve` alongside routed provider models. A bare
 `gpt-reserve`, an added-account selector, and API-key model discovery are not added to the catalog.
-The authless setting is ignored for remote-client routing or a listener that needs an admission header.
+The Reserve setting is ignored for remote-client routing or a listener that needs an admission header.
 When public and local listeners run together, Reserve compatibility applies only to requests admitted
 by the local listener. An authenticated public request stays on the normal path even if it originates
 from the same machine; request headers cannot select the local policy.
 
-Enable authless Desktop mode with `ocx system settings --desktop-authless on`, run `ocx sync`,
-then fully quit and reopen Codex Desktop so it reloads the rewritten configuration and catalog.
-Follow the [canonical authless Desktop workflow](/guides/codex-integration/#authless-codex-desktop-opt-in).
+Enable Reserve with `ocx system settings --reserve on` (or `"codexReserveEnabled": true` in
+`config.json`), run `ocx sync`, then fully quit and reopen Codex Desktop so it reloads the rewritten
+catalog. Authless Desktop mode (`--desktop-authless on`) is a separate choice; see the
+[canonical authless Desktop workflow](/guides/codex-integration/#authless-codex-desktop-opt-in).
+
+Earlier versions enabled Reserve through the authless switch. An existing install keeps what it had:
+The first start of this version copies the authless value into `codexReserveEnabled` once and
+records `codexReserveMigration`; until then Reserve follows authless. After that the two settings move independently, and removing `codexReserveEnabled` turns Reserve off rather than following authless
+again. Enabling the setting grants no entitlement; the checks below still decide every request.
 
 Each compatibility request checks a credential-bound server authorization, cached for at most
 60 seconds. OpenCodex sends the Reserve capability header on an owned main-account usage read and
 requires ordinary usage to be disallowed, the Luna Reserve banner, and exactly one allowed Reserve
 bucket. Missing, denied, stale or mismatched evidence refuses the request; it does not switch accounts
 or silently use ordinary Luna. Passive usage can revoke authorization but cannot create it.
-Global cooldown, pause, reauthentication and the main-account hard lock still apply. Turn the hard lock off if
-you want to use Reserve on an exhausted main account; doing so does not grant server entitlement.
+Global cooldown, pause, reauthentication and the main-account hard lock still apply, subject to the bypasses described above. Changing the lock does not grant server entitlement.
 This compatibility path supports conversation requests and compaction, not Reserve as a vision or
 web-search helper or a standalone search-relay model. Choose another model for those helpers.
 
@@ -607,14 +800,14 @@ resume <provider> <id|alias|main>  Return a paused account to automatic selectio
 pause-exhausted <provider>  Pause every account whose quota is spent.
 clear-cooldown <openai|anthropic> <id|alias|main>  Drop a cooldown the proxy set after an upstream failure.
 reset-affinity <anthropic|anthropic2> [--json]  Confirm all session bindings are cleared, even with no accounts; selection and pause state stay unchanged. Run on the Home; a Remote Link Child names the Home and sends no request.
-strategy <provider> [<quota|round-robin|fill-first|least-loaded|reset-first>]  Pool placement strategy; least-loaded is Kiro-only.
+strategy <provider> [<quota|round-robin|fill-first|reset-near-weighted|least-loaded|reset-first|preserve-long-quota>]  Pool placement strategy; least-loaded is Kiro-only.
 sticky <provider> [<1-100>]  Requests a bound thread keeps on one account; omit the value to read it.
 priority <provider> <id|alias|main> [first|earlier|normal|later|last|-100..100|reset]  Selection order; omit the value to read it.
 remove <provider> <id|alias|main> --yes  Remove a stored account or key after an existence check.
 add-key <provider> [--label <label>]  Add a key read only from piped stdin.
 login/reauth/code/cancel  Run browser or manual-code auth from a headless shell.
-reset-credits <id|main> [--consume --yes]  Inspect or consume Codex reset credits.
-grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation-id <uuid>]  Inspect or redeem Grok reset coupons.
+reset-credits <id|main> [--confirm-account] [--json]  Inspect Codex reset credits.
+grok-reset-coupons [<id>] [--json]  Inspect Grok reset coupons.
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
@@ -966,8 +1159,9 @@ An Anthropic 429 quota cooldown that names its rejected usage windows also lifts
 enabled OAuth instances, the proxy re-reads the account's usage on its background sweep (about once a
 minute, backing off to every ten minutes while the window stays spent) and returns the account to
 selection as soon as every rejected window shows headroom, for example after a reset spent in the
-Claude app or a plan upgrade. A 429 that carries only `Retry-After`, with no window to re-read, keeps
-its cooldown until that deadline. `clear-cooldown` remains the manual override for both.
+Claude app or a plan upgrade. A 429 that names no window is matched to the window its first re-read
+finds spent; if that read finds every window open, usage does not explain the refusal and the
+cooldown is kept until its deadline. `clear-cooldown` remains the manual override for both.
 
 ### `ocx account refresh <provider> [--json]`
 
@@ -982,13 +1176,37 @@ token re-login or a plain account-list re-read. `--json` returns
 failures exit 1; an upstream quota probe that fails or times out degrades to a null or stale report
 instead (exit 0), matching the dashboard's quota bars.
 
+### `ocx account probe google-antigravity [id|alias] [--json]`
+
+Read-only per-account check for Google Antigravity. Each account gets one
+`retrieveUserQuotaSummary` request with its own stored access token, under the CLI fingerprint, and
+the result is classified as `ok`, `rate_limited`, `verification_required`, `suspended`,
+`permission_denied` or `error` (with the HTTP status and a recognized reason code). Two outcomes are decided
+locally and send nothing: `paused` (the account is paused; resume it to test it) and `token_expired`
+(the stored token has expired). The probe never refreshes a token, never writes the auth store and
+never changes pause, active, cooldown or health state. The dashboard's **Test** and **Test all**
+buttons on the Antigravity account quota table call the same endpoint, `POST /api/oauth/accounts/probe`.
+The table shows each account’s plan, quota consumed by pool, reset times, and account actions.
+If a quota refresh fails, the table keeps the cached quota and shows the failure and read times.
+A batch runs up to four checks at a time. Wait for the current check to finish before starting another.
+
+### `ocx models discover <provider> [--json]`
+
+Runs the provider's live model discovery now instead of waiting for the next scheduled refresh, and
+prints how many live models it saw and which ones are new. It is the same action as **Discover now**
+under the provider's settings (`POST /api/model-discovery/refresh`). If discovery is already running
+for that provider, the action reports it is in progress (HTTP 409, `discovery_in_progress`) without
+contacting the provider. For 30 seconds after a failed fetch, the action reports that failure
+and keeps the last good list without contacting the provider again. The separate Codex catalog
+sync can pick up the refreshed list. Providers without live discovery report that discovery is off.
+
 ### `ocx account auto-switch <provider> <on|off|status|threshold <0-100>> [--json]`
 
 Controls the `openai` Codex pool threshold, or stores a threshold for a generic OAuth pool. `on` stores 80%, `off` stores 0%, and `threshold <n>` accepts 0–100. A generic pool threshold steers selection only while `pool.kernel` is on with `strategy: "fill-first"`; with the flag off, saving one does not enable threshold-based switching. It never changes the provider enablement override or disables reactive 429 rotation. `status` and mutation output for generic pools use the confirmed server response. For generic pools, `poolEnabled` is the stored provider override (`null` means unspecified), not inherited effective state; `inert: true` means the threshold is stored but not applied, `inert: false` means the pool is applying it, and an absent `inert` is an unknown capability, which never reports `enabled: true`. API-key providers and invalid values are rejected.
 
 ### `ocx account auto-switch anthropic … --account <id>`
 
-For Anthropic OAuth, use `ocx account auto-switch anthropic threshold 90 --account <id>` (integer 0–100), `off --account <id>` (0), `on --account <id>` (80), `inherit --account <id>` (reset), or `status --account <id>` (read-only); append `--json` for structured output. The account card offers the same custom-threshold toggle. Missing/null inherits `anthropicAccountPool.autoSwitchThreshold` (default 80); 0 disables usage-driven switching for that account, not pause or reactive 429 recovery. Overrides survive restart and re-login and are removed with the account. With pooling enabled, quota and fill-first compare each source/candidate against its own threshold in the selected quota window. Manual/affinity precedence, identity-less round-robin/fill-first behavior, unknown-quota fallback and all-drained fallback remain unchanged. Round-robin is not usage-driven; disabled pools ignore these thresholds. Model-route allowlists still constrain every candidate.
+For Anthropic OAuth, use `ocx account auto-switch anthropic threshold 90 --account <id>` (integer 0–100), `off --account <id>` (0), `on --account <id>` (80), `inherit --account <id>` (reset), or `status --account <id>` (read-only); append `--json` for structured output. The account card offers the same custom-threshold toggle. Missing/null inherits `anthropicAccountPool.autoSwitchThreshold` (default 80); 0 disables usage-driven switching for that account, not pause or reactive 429 recovery. Overrides survive restart and re-login and are removed with the account. With pooling enabled, quota, fill-first, and unbound round-robin placements compare each candidate against its own threshold in the selected quota window (round-robin first prefers candidates passing both the weekly 5-hour and model-exhaustion filters, falls back to window-available candidates if the model filter leaves none, and widens to all eligible accounts only if the window filter also leaves none, then skips accounts at or over their effective threshold within that set while any has headroom — treating effective 0 and unknown usage as headroom — and falls back to that set when none does; in weekly mode an effective 0 also skips the 5-hour exhaustion exclusion, while model-exhaustion filtering still applies). Manual/affinity precedence, identity-less round-robin/fill-first behavior, 429 failover ring order, `reset-near-weighted` fixed cutoffs, unknown-quota fallback and all-drained fallback remain unchanged; disabled pools ignore these thresholds. Model-route allowlists still constrain every candidate.
 
 ```text
 openai: { provider, autoSwitchThreshold: number, enabled: boolean }
@@ -1034,9 +1252,12 @@ desktop composer or promise to fix client-side quota gating.
 
 ### `ocx account priority <provider> <account-id|alias|main> [<-100..100|first|earlier|normal|later|last|reset>] [--json]`
 
-Reads or sets one Codex pool account's selection order: **higher is used earlier**, the default is
-`0`, and the range is `-100` through `100`. Only the `openai` Codex pool is ordered, so other
-providers exit 1. `main` targets the Codex Desktop login, which is ordered like any other pool
+Reads or sets one pool account's selection order: **higher is used earlier**, the default is
+`0`, and the range is `-100` through `100`. The `openai` Codex pool and the Anthropic OAuth pools
+(`anthropic`, `anthropic2`) are ordered; other providers exit 1. The paragraphs below describe the
+Codex pool. For an Anthropic pool the command takes an account id or alias, and, while the pool is enabled, the order applies
+to new sessions and recovery picks: a session already bound to an account, a manual selection, and
+a strict model route are unaffected, and no pin is released. `main` targets the Codex Desktop login, which is ordered like any other pool
 account. `ocx account priority openai main last` lowers only that entry; use
 `preserve-signed-in` above to reserve its matching ordinary pool entries too.
 
@@ -1081,7 +1302,7 @@ The new login options are flow-specific:
 | Fresh ordinary provider OAuth | Supported for browser-capable providers | Supported; omitted defaults to adding an account |
 | Ordinary provider reauth | Browser-capable flows only | Rejected; omission retains reauth behavior |
 | Codex browser login | Supported | Rejected |
-| Codex device, or native device-only kimi/nous/github-copilot | Rejected | Rejected for Codex; ordinary OAuth rules for other providers |
+| Codex device, xAI device authorization, or native device-only kimi/nous/github-copilot | Rejected | Rejected for Codex; ordinary OAuth rules for other providers |
 | Native Kiro `--method` | Rejected | Rejected; this flow is add-only |
 
 Explicit add-account off permits the existing import preference; it does not
@@ -1091,6 +1312,10 @@ code separate; a returned device grant is not a successful browser launch.
 `--no-wait --json` reports the handoff, not completed login. Preserve pending,
 expired, cancelled, validation-pending and catalog-pending state; never silently
 restart a flow, capture credentials or complete verification for the operator.
+
+In browser mode, `ocx account login openai --code -` requests cancellation of the browser flow if the pipe is empty or the stdin read times out. If the proxy cannot confirm cancellation, the CLI reports the flow ID when available.
+
+When the proxy uses `codexAuthMethod: "device-only"`, the CLI refuses `--code` before reading stdin and refuses `--json` without `--no-wait`. In either case, it attempts to cancel the device grant started by the proxy. Use `ocx account login openai` for interactive device login or `ocx account login openai --no-wait --json` for a JSON handoff.
 
 `ocx account login openai --device` runs OpenAI's device-code login instead of the browser
 callback. Use it when the proxy host has no browser, or when nothing can reach its
@@ -1102,16 +1327,34 @@ ocx account login openai --device --no-wait --json
 ```
 
 Open that URL on any other machine, enter the short code, and the login completes. Without
-`--no-wait` the command polls until you finish; the device grant lives 15 minutes, and the
-command waits that long rather than the 5 minutes a browser login allows, because the point
-is that you walk away to another device. `kimi`, `nous`, and `github-copilot` accept the flag
-as a no-op because their only login is already a device flow; a provider with no device grant
-rejects it.
+`--no-wait` the command polls until you finish; for the Codex pool that window is the 15-minute
+device grant rather than the 5 minutes a browser login allows, because the point is that you
+walk away to another device.
 
-In the dashboard, the same login is selected by the **"Don't open a browser on the proxy
-machine"** checkbox on the add-account modal. That setting already means the operator is not
-sitting at the proxy host, which is exactly when a callback URL is useless — so ticking it
-switches the Codex login to the device flow and shows a copyable code instead.
+`ocx account login xai --device` starts xAI's device authorization instead of its
+`127.0.0.1:56121` callback. It prints the verification URL and a short code to confirm in any
+browser, polls once per provider interval, and finishes on its own with nothing to paste. The
+deadline comes from xAI's `expires_in` on that authorization response, so treat the window as
+provider-issued rather than fixed, bounded to 30 minutes and to a poll no faster than once a
+second; an expired grant is reported, not retried. If xAI answers a poll with `429` or a `5xx`,
+its `Retry-After` sets that one wait instead of the interval, still inside the grant deadline. A
+redirect on either device request is refused rather than followed, and fails the login at once
+as an authentication failure instead of being retried as a network or code problem. `kimi`,
+`nous`, and `github-copilot` accept the flag as a no-op because their only login is already a
+device flow; a provider with no device grant rejects it. A device login has nothing to paste, so
+`--device` with `--code` is refused. For xAI device login, `--json` requires `--no-wait`:
+`ocx account login xai --device --no-wait --json` returns one JSON handoff with the
+verification URL, short code and flow ID. Complete authorization in a browser; the proxy
+continues the login in the background. Cancel that specific attempt with
+`ocx account cancel xai --flow <flow-id>`; omitting `--flow` cancels the latest attempt.
+
+The dashboard does not expose a provider's device grant this way. On the add-account modal the
+**"Don't open a browser on the proxy machine"** checkbox only stops the proxy from launching a
+browser: it keeps the flow's own protocol, still in `callback` mode, and you complete the
+returned authorization URL yourself. Choosing a device flow is a separate, explicit control where
+one exists — the Codex account modal has a **Device code login** entry, and native Kiro device
+login is started from its own panel — never from that checkbox. There is no dashboard control that
+starts xAI device authorization, so use `ocx account login xai --device` for it.
 
 ### `ocx account remove <provider> <id|alias|main> --yes [--json]`
 
@@ -1144,40 +1387,28 @@ security find-generic-password -w openrouter | ocx account add-key openrouter --
 
 `--json` returns `{ ok: true, id: string | null, label?: string }` and never includes the key.
 
-### `ocx account reset-credits <id|main> [--consume --yes]`
+### `ocx account reset-credits <id|main> [--confirm-account] [--json]`
 
-Inspect Codex reset credits for an account. Consuming a credit is destructive and requires both
-`--consume` and `--yes`.
+Inspect Codex reset credits. Inspection works with an admin token. The legacy `--consume --yes` flags cannot authorize redemption.
 
-After a confirmed `reset`, fresh usage can recover the same account's eligible existing
-shared reset-derived cooldown. Paused accounts, accounts needing reauthentication and
-cooldowns owned by an in-flight probe remain excluded from this recovery. A failed or busy
-usage refresh after confirmed consumption does not require another credit: check usage
-again instead of repeating `--consume`. Consume success does not guarantee routability;
-see the [management API recovery contract](/reference/management-api/#codex-authentication-delegation)
-for reset/replay, freshness and scope limits.
+```bash
+ocx account reset-credits main --confirm-account --json
+```
 
-### `ocx account grok-reset-coupons [<account-id>] [--consume --yes [--token-id <id>] [--operation-id <uuid>]] [--json]`
+To redeem, open **Reset Credits** for the account in the OCX dashboard. The read-only `--confirm-account` option requires an `accountReceipt` for the inspected account; if the server cannot supply one, inspection fails. A receipt does not authorize spending.
 
-Inspects remaining reset coupons or redeems one for an xAI / Grok account.
+After a confirmed reset, refresh usage to check availability rather than spending another credit. See the [management API recovery contract](/reference/management-api/#codex-authentication-delegation).
 
-When invoked without `--consume`, returns the available coupon tokens and validity windows:
+### `ocx account grok-reset-coupons [<account-id>] [--json]`
+
+Inspect remaining Grok reset coupons and their validity windows. Omit the account ID to inspect the selected xAI account. Inspection works with an admin token. The legacy `--consume --yes` flags cannot authorize redemption.
 
 ```bash
 ocx account grok-reset-coupons
 ocx account grok-reset-coupons acc_xai_01 --json
 ```
 
-Redeeming a reset coupon mutates billing state and permanently exhausts one coupon token. `--consume` strictly requires `--yes`:
-
-```bash
-ocx account grok-reset-coupons --consume --yes
-ocx account grok-reset-coupons --consume --yes --token-id <token-id>
-```
-
-Pass `--operation-id <uuid>` (must be a valid UUIDv4) to guarantee idempotent settlement. If the network drops or the command is retried, identical operation IDs replay the durably recorded outcome instead of consuming a second coupon.
-
-The command exits nonzero unless the settled code is `redeemed` (including a replayed `redeemed`). When the outcome is unconfirmed (a missing or unrecognized settled code, `attempt_unresolved`, `attempt_in_progress`, `attempt_reconcile_failed`, `operation_state_changed`, `operation_token_mismatch`, `attempt_mark_failed`, or `ledger_unavailable`/`capacity` with an operation ID), it prints the `--operation-id` to preserve; rerun with that same ID instead of starting a new operation. A recorded refusal (`auth_failed`, `fetch_resets_failed`, `no_coupons_available`, `coupon_unavailable`, or `token_unresolved`), such as a replayed failure, prints `Coupon was not redeemed (<code>)`; any other settled code counts as unconfirmed.
+To redeem, open **Providers > xAI Grok > Accounts** in the OCX dashboard and select the account’s ticket badge.
 
 ### `ocx account main <subcommand>`
 
@@ -1327,6 +1558,10 @@ and rejects an entire catalog containing any other value, so `add`, `edit`, and 
 all refuse the bad value rather than storing something the catalog writer would have to strip later
 (#759).
 
+For `models add`, `--reasoning-efforts=` explicitly declares an empty reasoning-effort list,
+both locally and with `--live`. The `ocx models list-custom` table shows `[]` for an explicit
+empty list and `-` when the model inherits its reasoning efforts.
+
 ### Live custom models and local save outcomes
 
 Use configured provider names and raw upstream model IDs. For an authorized
@@ -1420,10 +1655,19 @@ tickets. Spending remains off by default: enable **Use credits** for that accoun
 unlimited credits can keep an account eligible after included usage reaches 100%; an upstream refusal or overage limit still
 blocks that evidence. Credit evidence expires after five minutes, and usage headers do not
 renew its clock. `pause-exhausted` uses this rule. Reset tickets alone never grant automatic
-headroom, and a credits-only response cannot clear a request cooldown. The default-on main-account
-hard lock remains a separate local policy and is not lifted by the credits switch.
+headroom, and a credits-only response cannot clear a request cooldown. For the main account, enabled spendable credits after limit bypass the local hard lock.
 
 `ocx account history openai <pool-account-id> [--limit 1-200] [--json]` reads stored observations without contacting the provider. The output separates actual observation time, WHAM or response-header source, window family and usage percentage. At most 200 observations per account are retained for 30 days, with global storage bounds.
+
+`ocx account history openai --pool-windows [--json]` reads a read-only pool-wide diagnostic backed by `GET /api/codex-auth/quota/pool-windows`. It includes only selectable accounts with a fresh (at most 30 minutes old) current-credential shared five-hour window whose duration is exactly 18,000 seconds and whose weekly headroom is known. Stale, missing, weekly-blocked, weekly-unverified, unsupported or ambiguous, and excluded rows are reported separately. For comparable accounts it shows the implied window start (reset minus five hours) and cyclic phase gaps, then a separately labelled hypothetical target gap of `300 / N` minutes for at least two accounts. The diagnostic treats provider activation semantics as unverified, does not propose an activation time, and never refreshes, warms up, schedules, starts or spends quota. A change to account membership or credential generation during the read fails safely so evidence from different generations is never combined.
+
+When the same pool account keeps reporting two different seven-day windows (for example 100% used
+with a reset in a few hours, then 24% used with a reset next week), the account row carries
+`weeklyQuotaConflicts` with each window's usage, reset, source and last observation time. The
+QUOTA column of `ocx account list openai --quota` adds `(weekly windows conflict)`, and the
+dashboard card explains that the reset it shows may not restore the full allowance. OpenCodex does
+not pick either window and does not change account selection, hard locks or credit use because of
+it. The warning clears once the earlier reset time has passed.
 
 Ordinary token refresh preserves history. Reauthentication, removal or account replacement retires the old publication. Native main and probes performed before a login is published are not included. Missing history means insufficient observations, not zero usage. This command does not spend quota. Effective estimates, when supported by observations, carry the limitations below.
 
@@ -1439,7 +1683,7 @@ ocx account routes anthropic --file routes.json
 ocx account routes anthropic --clear
 ```
 
-The file is limited to 64 KiB. The server validates each route and stores it under `anthropicAccountPool.routes`; writes require the running proxy. Use stored account IDs from `ocx account list anthropic --json`. Rules only affect the enabled pool and never claim that an account is entitled to a model. Request logs identify a matched rule as `route:#<n>` (1-based list position), without its operator name.
+The file is limited to 64 KiB and may start with a UTF-8 BOM. The server validates each route and stores it under `anthropicAccountPool.routes`; writes require the running proxy. Use stored account IDs from `ocx account list anthropic --json`. Rules only affect the enabled pool and never claim that an account is entitled to a model. Request logs identify a matched rule as `route:#<n>` (1-based list position), without its operator name.
 
 Vision and web-search helpers match their own model independently and can fail locally when their
 strict route has no eligible account. See [Anthropic helper account routing](/reference/configuration/providers/#anthropicaccountpool-experimental).

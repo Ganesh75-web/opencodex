@@ -1,6 +1,9 @@
 import type { UpstreamHttpVersion, ReasoningSummaryDelivery, CodexAccountMode, ThinkingDisplayPolicy } from "./wire";
 import type { AccountAutoPausePolicy, AccountPauseDetails } from "./account-auto-pause";
 import type { AnthropicAccountPoolConfig } from "./anthropic-account-pool";
+import type { OpenRouterProviderRouting } from "../providers/openrouter-routing-contract";
+
+export type { OpenRouterProviderRouting };
 
 /**
  * Per-provider proactive-refresh policy. The guardian only ever touches a provider whose EFFECTIVE
@@ -10,6 +13,25 @@ import type { AnthropicAccountPoolConfig } from "./anthropic-account-pool";
  */
 export type RefreshPolicy = "proactive" | "lazy-only" | "disabled";
 
+/**
+ * Per-provider conversation affinity to the credential that served a conversation's
+ * last turn, so that credential's upstream prompt cache is read again instead of
+ * rebuilt on another key. `auto` keeps a binding only while the cache it built is
+ * measured to be worth keeping and still warm; `session` keeps it while the
+ * credential stays eligible; `turn` only across immediate continuations; `off`
+ * disables binding entirely. See src/providers/cache-affinity.ts.
+ */
+export type CacheAffinityMode = "auto" | "session" | "turn" | "off";
+
+/** Video job wires a provider row can speak (see `OcxProviderConfig.videoApi`). */
+export const OCX_VIDEO_APIS = ["xai", "openai"] as const;
+export type OcxVideoApi = typeof OCX_VIDEO_APIS[number];
+
+/** Provider cache-affinity outcome recorded on a request-log row. */
+export type CacheAffinityOutcome = "kept" | "bound" | "released";
+/** Why that outcome happened; mirrors the store's keep reasons plus lifecycle outcomes. */
+export type CacheAffinityLogReason = "cache" | "session" | "turn" | "continuation" | "new" | "quota" | "auth";
+
 /** Request-owned identity of the configured key, before env/keychain resolution. */
 export interface ProviderApiKeySelection {
   entryId?: string;
@@ -17,15 +39,12 @@ export interface ProviderApiKeySelection {
   revision?: string;
   /** Request-local allocation; does not replace the saved active key. */
   distributed?: boolean;
-}
-
-export interface OpenRouterProviderRouting {
-  /** OpenRouter provider slugs to try first, in priority order. */
-  order?: string[];
-  /** Restrict routing to these OpenRouter provider slugs. */
-  only?: string[];
-  /** Whether OpenRouter may use providers outside `order`. Defaults to OpenRouter's policy. */
-  allowFallbacks?: boolean;
+  /** Request-local cache-affinity pick; survives selection re-reads while its entry stays live. */
+  cacheAffinity?: boolean;
+  /** Opaque process-local credential and destination generation for an affinity pick. */
+  cacheAffinityGeneration?: string;
+  /** Request-local fallback pick (e.g. Mistral model-scope refusal); does not replace the saved active key. */
+  requestLocal?: boolean;
 }
 
 export interface VercelGatewayRouting {
@@ -56,19 +75,23 @@ export interface ResponsesItemIdRepairConfig {
  * Opt-in retry for pre-stream transient upstream statuses (500/502/503/504/520/521/522) on
  * `providers.<name>.transientRetryOn5xx`.
  *
- * Disabled unless the object is present; a bare `{}` opts in with defaults. Separate from
- * `retryOn429`, which handles rate limiting with its own waits.
+ * An object opts in for supported key-auth adapters. Canonical ChatGPT forward auth
+ * requires an explicit send total. Separate from `retryOn429`, which handles rate limiting.
  */
 export interface TransientRetryPolicy {
-  /** Master switch. Presence of the object also enables the policy (default true). */
+  /** Master switch for a qualifying policy (default true). */
   enabled?: boolean;
+  /** Longer waits for explicit pre-output capacity refusals on the canonical ChatGPT route. */
+  overloadBackoff?: "extended";
   /**
-   * TOTAL upstream sends allowed for one request, including the first (1..10, default 3).
+   * Total upstream sends allowed for one request, including the first (1..10, key-auth default 3).
    *
    * Not a per-layer retry count: the connection-reset and transient-status recovery layers
    * share this single budget, so `3` means at most three real requests reach the provider.
    */
   attempts?: number;
+  /** Maximum time to hold empty Responses lifecycle frames while waiting for a replayable refusal. */
+  holdMaxMs?: number;
 }
 
 /**
@@ -179,6 +202,11 @@ export type PromptLengthPricing =
   };
 
 /** Complete base rates for one model, with automatic pricing when policy is absent. */
+export interface ProviderModelPriceReference {
+  provider: string;
+  modelId: string;
+}
+
 export interface ProviderCostOverlay {
   input: number;
   output: number;
@@ -228,6 +256,7 @@ export interface FastWire {
 
 /** Durable per-attempt service-tier fact produced at the adapter serialization boundary. */
 export interface AttemptTierOutcome {
+  jevQuotaPacing?: import("../lib/jev-quota-pacing-report").JevQuotaPacingReport;
   canonical?: "priority";
   wireKind?: FastWire["kind"] | null;
   wireValue?: string | null;
@@ -237,6 +266,10 @@ export interface AttemptTierOutcome {
   callerFastSuppressedByConfig?: boolean;
   confirmation: "confirmed" | "assumed" | "downgraded" | "unknown";
   responseServiceTier?: string;
+  /** The Fast wire was serialized for the official Anthropic Messages endpoint. */
+  firstPartyAnthropicFast?: true;
+  /** Exact wire model when the official key-auth Responses endpoint received Flex. */
+  firstPartyOpenAiFlexModel?: string;
   /** False retains the raw echo as evidence only, including during cost estimation. */
   responseTierAuthoritative?: boolean;
 }
@@ -246,6 +279,8 @@ export interface AttemptTierOutcome {
  * This is not persisted; the final adapter turns it into AttemptTierOutcome after serialization.
  */
 export interface TierObservationContext {
+  /** Planning evidence only. The sent tier is added to the outcome at the physical send. */
+  jevQuotaPacing?: Omit<import("../lib/jev-quota-pacing-report").JevQuotaPacingReport, "sentTier">;
   capability: boolean | undefined;
   eligibility:
     | "eligible"
@@ -286,6 +321,13 @@ export interface ReasoningCapabilities {
   defaultThinkingEnabled?: boolean;
 }
 
+/** Which per-model declarations a capability probe wrote, and when. Only `true` flags are stored. */
+export interface ModelCapabilityProbeRecord {
+  probedAt: string;
+  inputModalities?: true;
+  reasoningEfforts?: true;
+}
+
 /** Explicit per-model operator declarations; absent axes keep legacy behavior. */
 export interface ModelCapabilities extends ReasoningCapabilities {
   inputModalities?: Array<"text" | "image" | "audio" | "video">;
@@ -296,8 +338,16 @@ export interface ModelCapabilities extends ReasoningCapabilities {
   deepseekImageFiles?: boolean;
   /** Images a first-party Mistral Chat request may carry for this model; older ones are pruned. */
   mistralMaxImages?: number;
+  /** Images one Chat request may carry for this model at any destination; outranks `mistralMaxImages`. */
+  maxImagesPerRequest?: number;
+  /** False marks a Chat model served without a tool-call parser: no tools are sent upstream (#9556). */
+  toolCalling?: boolean;
   /** Exact-model Responses custom-tool support; absent inherits the provider contract. */
   responsesCustomTools?: boolean;
+  /** Whether this exact Responses model accepts output.encrypted_content in include. */
+  responsesOutputEncryptedContent?: boolean;
+  /** Whether this exact Responses model accepts search_content_types on hosted web_search. */
+  responsesWebSearchContentTypes?: boolean;
 }
 
 /**
@@ -334,6 +384,27 @@ export interface OcxProviderConfig {
   codexToolMode?: "code_mode_only" | "shell";
   /** Optional outbound request-start pacing shared by this provider and its model overrides. */
   requestPacing?: ProviderRequestPacingConfig;
+  /**
+   * Per-provider override of the global `connectTimeoutMs` (response-header arrival deadline) for
+   * routed HTTP adapter sends, including routed model sends in the image/video and web-search
+   * bridges. A runTurn owns its transport and uses adapter-specific deadlines.
+   * A positive value applies verbatim, `0` disables the header deadline on covered paths,
+   * and an omitted value inherits the global setting.
+   */
+  connectTimeoutMs?: number;
+  /**
+   * Per-provider override of the global `stallTimeoutSec` for routed HTTP responses, streaming runTurn
+   * delivery, and inactivity in the image/video bridge. A positive value sets the inactivity budget,
+   * `0` disables it on covered paths, and an omitted value inherits the global setting.
+   * The web-search plan also uses the setting to size its independent bridge watchdog.
+   */
+  stallTimeoutSec?: number;
+  /**
+   * Wall-clock ceiling (ms) for one turn of a coding-agent CLI adapter (`claude-cli`, `codebuddy`,
+   * `qoder`). Omitted keeps the 300000 default and `0` disables the ceiling. Other adapters ignore
+   * it. Client cancellation and `stallTimeoutSec` still apply.
+   */
+  turnTimeoutMs?: number;
   /** Cursor MCP compatibility bounds; positive integers when configured. */
   mcpMaxTools?: number;
   mcpMaxSchemaBytes?: number;
@@ -380,9 +451,10 @@ export interface OcxProviderConfig {
    */
   chatCompletionsPath?: string;
   /**
-   * Command Code protocol version sent as `x-command-code-version` on /alpha/generate requests.
-   * The internal endpoint's schema drifts with the CLI version; operators can pin a known-good
-   * version here instead of waiting for a code change. Absent uses the adapter's current default.
+   * Command Code protocol version sent as `x-command-code-version` on `/v1/generate`
+   * and `/v1/*` quota/billing requests. The internal endpoint's schema and version gate
+   * drift with the CLI version; operators can pin a known-good version here instead of
+   * waiting for a code change. Absent uses the adapter's current default (`1.96.2`).
    */
   commandCodeVersion?: string;
   /** Include bounded repository context in Command Code envelopes. Default omitted/off sends empty memory/taste/skills. */
@@ -492,6 +564,8 @@ export interface OcxProviderConfig {
    * than silently retried without the effort, since the operator asked for it.
    */
   modelReasoningEffortsAuthoritative?: boolean;
+  /** Exact model IDs whose saved reasoning ladders were chosen by the user. */
+  userReasoningEffortModels?: string[];
   /**
    * Drop replayed Responses `reasoning` items from input history before forwarding.
    * Some OpenAI-compatible Responses upstreams accept tool-call replay but reject
@@ -520,6 +594,15 @@ export interface OcxProviderConfig {
    * link-local, or unique-local upstreams. Metadata endpoints remain blocked.
    */
   allowPrivateNetwork?: boolean;
+  /**
+   * Video job API this row speaks when it serves video (`images.videoProvider` or a public
+   * `/v1/videos` request). Absent or `"xai"` keeps the xAI wire (`POST /videos/generations`,
+   * poll `GET /videos/{id}`, public `video.url`). `"openai"` selects the OpenAI Videos wire
+   * (`POST /videos`, poll `GET /videos/{id}`, bytes from `GET /videos/{id}/content`) and is the
+   * opt-in that lets the row serve the public `/v1/videos` routes. The registry `xai` row always
+   * uses the xAI wire.
+   */
+  videoApi?: OcxVideoApi;
   /**
    * Outbound egress for THIS provider, overriding the process-wide `proxy` decision.
    *
@@ -573,6 +656,20 @@ export interface OcxProviderConfig {
    */
   upstreamWebsocket?: boolean;
   /**
+   * Opt-in, default false. Applies only to canonical pooled Codex (`openai` forward provider in
+   * pool mode). After ordinary WebSocket eligibility passes and before a socket is acquired, two
+   * distinct qualifying transport disconnects (after send, before any upstream application event)
+   * within a rolling 300 seconds open a 120-second HTTP/SSE preference for a client conversation
+   * window when x-codex-window-id is present, otherwise for that account, plus canonical
+   * destination and effective egress route. One generation-tagged probe is claimed after
+   * preference expiry; concurrent turns stay on HTTP. Explicit HTTP, complete-body requirements,
+   * WS-only continuations and active steering/injection are never redirected. HTTP preference
+   * turns cannot use mid-turn steering or injection. Persist false to disable future cooldowns;
+   * a restart clears only the current process history. State is
+   * process-local and bounded, with no timers or persistence.
+   */
+  upstreamWebsocketCooldown?: boolean;
+  /**
    * Google only. When `false`, the AI Studio (direct) path sends Gemini Flash ids
    * unchanged to the wire instead of applying the `-tiered` suffix (`gemini-3.7-flash`
    * -> `gemini-3.7-flash-tiered`). Set this to `false` when the configured upstream still
@@ -587,6 +684,8 @@ export interface OcxProviderConfig {
    * failover engine; "direct" pins the caller's main Codex login and never touches pool state.
    */
   codexAccountMode?: CodexAccountMode;
+  /** Preferred concrete Daybreak Blue model on Codex login. Omit to select the newest eligible model. */
+  codexDaybreakModel?: string;
   apiKey?: string;
   /**
    * Key-auth header style for Anthropic-compatible providers.
@@ -594,13 +693,19 @@ export interface OcxProviderConfig {
    * `Authorization: Bearer <key>` instead.
    */
   apiKeyTransport?: "x-api-key" | "bearer";
+  /** Opt-in translated OAuth compatibility: move caller system instructions to user content,
+   * losing system-role precedence. Default false; API-key and native passthrough are unchanged. */
+  anthropicOAuthUserInstructions?: boolean;
   /**
    * Multi-key pool (API-key twin of OAuth multiauth). `apiKey` always mirrors the ACTIVE
    * entry so routing stays single-key; managed via /api/providers/keys. A legacy bare
    * `apiKey` seeds a one-entry pool on first management touch.
    */
   apiKeyPool?: Array<{ id: string; key: string; label?: string; addedAt?: number; disabled?: boolean; pauseDetails?: AccountPauseDetails; pauseRevision?: string }>;
-  /** Explicit opt-in permanent account refusal policy; default off. */
+  /**
+   * Permanent account refusal policy. Explicit opt-in; with no key at all, a Cloud Code Assist
+   * provider still pauses on the first Terms of Service account ban (see `effectiveAccountAutoPause`).
+   */
   accountAutoPause?: AccountAutoPausePolicy;
   /**
    * Optional proactive ordering for `apiKeyPool` when the committed key is already
@@ -658,6 +763,11 @@ export interface OcxProviderConfig {
    */
   retainModels?: string[];
   /**
+   * Exact native model ids this provider may serve at POST /v1/embeddings.
+   * They are omitted from chat catalogs and cannot be selected for chat or as combo targets.
+   */
+  embeddingModels?: string[];
+  /**
    * Override for newly discovered models. Absent/"inherit" uses the install policy. `admit`
    * appends arrivals to a custom `selectedModels` (never a preset-derived one).
    */
@@ -698,6 +808,12 @@ export interface OcxProviderConfig {
   inferContextWindow?: boolean;
   /** Per-model Copilot upstream tier; only the github-copilot route sends it. */
   modelContextTiers?: Record<string, "default" | "long_context">;
+  /**
+   * GitHub Copilot OAuth account host: github.com (default) or a GitHub Enterprise Cloud
+   * data-residency tenant hostname such as `octocorp.ghe.com`. Applies to new logins only;
+   * each stored credential keeps its own recorded host.
+   */
+  githubCopilotHost?: string;
   /** Model-specific Codex catalog input modalities, e.g. ["text"] or ["text", "image"]. */
   modelInputModalities?: Record<string, string[]>;
   /**
@@ -707,6 +823,13 @@ export interface OcxProviderConfig {
    */
   inputModalities?: string[];
   modelCapabilities?: Record<string, ModelCapabilities>;
+  /**
+   * Provenance for per-model declarations written by `POST /api/providers/probe-capabilities`.
+   * An axis flag means that model's `modelCapabilities[model].inputModalities` or
+   * `modelReasoningEfforts[model]` came from a live probe at `probedAt` (ISO 8601). A manual edit of
+   * that axis drops its flag, and a flag never outlives the declaration it labels; absent when empty.
+   */
+  modelCapabilityProbes?: Record<string, ModelCapabilityProbeRecord>;
   /** Model-specific max input token limits. Values cap auto_compact_token_limit. */
   modelMaxInputTokens?: Record<string, number>;
   /**
@@ -732,6 +855,26 @@ export interface OcxProviderConfig {
    * all-zero entry means "not billable here" and falls through to the catalogs.
    */
   modelCosts?: Record<string, ProviderCostOverlay>;
+  /**
+   * Per-model display pricing references keyed by exact model id:
+   * `{ "cursor/composer-2.5": { "provider": "cursor", "modelId": "composer-2.5" } }`.
+   * Evaluated after manual `modelCosts` and before model-level/online fallback.
+   * Unknown or invalid references stay unpriced. Display-time estimation only;
+   * never changes routing, credentials, or billing.
+   */
+  modelPriceReferences?: Record<string, ProviderModelPriceReference>;
+  /**
+   * Opt-in relay multiplier (finite, > 0, <= 1000) applied to every automatic price
+   * (official, models.dev, OpenRouter) for this provider in the `~$` estimate, for a relay that
+   * charges a markup or discount over the vendor's list price. Never applied to `modelCosts`.
+   * Absent means 1; the stored form is sparse.
+   */
+  priceMultiplier?: number;
+  /**
+   * USD per provider credit (for example Kiro credits). For a model with a matched token price
+   * and a valid `providerCredits` reading, the estimate uses credits × this price.
+   */
+  creditPriceUsd?: number;
   /**
    * Provider-wide auto-review (approval) model for routed models of this provider.
    *
@@ -946,6 +1089,11 @@ export interface OcxProviderConfig {
    */
   messagePhaseInference?: boolean;
   /**
+   * Opt-in (#7427): on a native Responses route, add estimated `usage` to a completed response the
+   * provider sent without one, marked by `x-opencodex-usage-estimated`. Never used for cost, spend or quota.
+   */
+  estimateMissingUsage?: boolean;
+  /**
    * Opt-in hosted-web-search bridge for this KEY-auth Responses passthrough provider (#3761).
    * Absent or disabled leaves the passthrough byte-identical to today.
    */
@@ -1065,12 +1213,22 @@ export interface OcxProviderConfig {
   foldDeveloperRoleToSystem?: boolean;
   /** Merge text-only Chat instruction messages into one leading system message. LM Studio seeds true. */
   singleLeadingSystemMessage?: boolean;
+  /** Drop `image_url.detail` from outbound Chat images for a destination whose schema refuses the field. */
+  omitImageDetail?: boolean;
   /**
    * Opt-in: forward `prompt_cache_key` to the upstream `/chat/completions` body.
    * OpenAI-specific extension; strict backends (Groq, Cerebras, etc.) reject unknown
    * fields. Default off; only enable for providers that document this parameter.
    */
   promptCacheKey?: boolean;
+  /**
+   * Conversation affinity to the key-pool credential that served a conversation's
+   * last turn, so its upstream prompt cache is read again on the next turn instead
+   * of rebuilt on another key. Only affects providers with 2+ key-pool entries;
+   * eligibility (cooldowns, pacing, disabled keys) always outranks the preference.
+   * Default `auto`. See src/providers/cache-affinity.ts.
+   */
+  cacheAffinity?: CacheAffinityMode;
   /**
    * Opt-in: forward caller `service_tier` values to the upstream `/chat/completions` body.
    * On a classified route it governs foreign values (for example `flex`), not proxy-owned
@@ -1105,7 +1263,7 @@ export interface OcxProviderConfig {
   /**
    * Default to displaying provider-authored summaries when Responses summary is omitted.
    * Explicit wire summary:"none" wins; false disables a seeded provider default.
-   * Raw reasoning is never relabeled as a summary.
+   * Raw reasoning is controlled separately by rawReasoningAsSummary.
    */
   showThinkingSummary?: boolean;
   /**
@@ -1117,6 +1275,12 @@ export interface OcxProviderConfig {
    */
   hideRawReasoning?: boolean;
   /**
+   * Default-off Chat-to-Responses display compatibility: expose raw reasoning on the summary
+   * channel, verbatim (not a generated summary). hideRawReasoning and wire summary:"none" win.
+   * Native Responses passthrough and direct Chat/Messages delivery are unchanged.
+   */
+  rawReasoningAsSummary?: boolean;
+  /**
    * Opt-in same-target 429 retry policy. Codex itself never retries 429 (it retries 5xx only,
    * openai/codex#30471), and single-key pools have no failover, so the proxy waits and replays
    * the identical request on the same key before any failover. Pre-stream only: a 429 arrives
@@ -1125,8 +1289,8 @@ export interface OcxProviderConfig {
   retryOn429?: RateLimitRetryPolicy;
   /**
    * Opt-in retry for pre-stream transient upstream statuses
-   * (`providers.<name>.transientRetryOn5xx`). Disabled unless present; a bare `{}` opts in
-   * with defaults. Key-auth `openai-chat` only.
+   * (`providers.<name>.transientRetryOn5xx`). A bare `{}` opts in with defaults on supported
+   * key-auth OpenAI adapters. Canonical ChatGPT forward providers require explicit `attempts`.
    */
   transientRetryOn5xx?: TransientRetryPolicy;
   /**
@@ -1179,6 +1343,15 @@ export interface OcxProviderConfig {
    * other EOFs remain truncation errors. Absent = strict default behavior.
    */
   anthropicEofTolerance?: boolean;
+  /** Opt in to one owner-bound image-context recovery after an upstream 413. */
+  anthropicImageContextRecovery?: boolean;
+  /**
+   * Opt in to prompt-cache-stable image history (#7307): over the 100-image cap or the
+   * image byte budget, drop and demote older images in blocks so appending an image
+   * does not change earlier history. Large PNG and JPEG images are sent as WebP and none is
+   * shrunk for its age, so the budget is reached later. Omits up to 19 more older images. Absent = off.
+   */
+  anthropicStableImageHistory?: boolean;
   /**
    * Claude Code's typed Advisor server tool (`advisor_20260301`) on the translated Messages lane.
    * Absent: forwarded only to an `anthropic`-adapter provider on first-party `api.anthropic.com`.
@@ -1186,6 +1359,14 @@ export interface OcxProviderConfig {
    * the `advisor-tool-2026-03-01` beta too. `false`: never forwarded, even first-party.
    */
   forwardAdvisorTool?: boolean;
+  /**
+   * Experimental, default off (#6895). On an `anthropic`-adapter provider that sends to
+   * `api.anthropic.com` with an API key, a Codex conversation that changes reasoning effort keeps
+   * the top-level `output_config.effort` at its first turn's value and sends each change as an
+   * effort-only system message (beta `mid-conversation-output-config-2026-07-01`), so the prompt
+   * cache survives the change. Any turn the history cannot prove is sent exactly as without it.
+   */
+  perMessageEffort?: boolean;
   /**
    * Model ids that do NOT accept image inputs. The proxy gives them "eyes" via the vision sidecar:
    * attached images are described by a gpt vision model and replaced with text before the call.

@@ -44,6 +44,7 @@ One row per line. The fields worth branching on:
 | `conversationId` | groups a conversation; also printed as `conv=<id>` in human output |
 | `accountLogLabel` | which account served it (`main`, `p<hex6>`, `o<hex6>`); also printed as `acct=<label>` in human output |
 | `provider` / `model` | what actually served it |
+| `inferenceProvider` | the backend a gateway such as OpenRouter chose, as it names itself in its response (for example `ModelRun`). Recorded only for requests served through the OpenAI Chat adapter behind `/v1/responses` (Codex), so it is absent on native `/v1/chat/completions` and `/v1/messages` rows and when the upstream names none. Also printed as `via=<provider>` in human output |
 | `requestedModel` / `requestedAlias` | what the client asked for |
 | `status` / `durationMs` | outcome |
 | `usageStatus` | `reported`, `estimated`, `unreported`, or `unsupported` |
@@ -319,6 +320,9 @@ fields vary by flow. `flowId`, account identity and device code are different.
 Live OAuth logout returns `{schemaVersion:1, success:true, provider, live:true}`.
 Local logout instead uses `{schemaVersion:1, ok, provider, removed}`, with
 `reason:"not_found"` and exit 4 when absent. Never invent `removed` for live logout.
+A provider whose login serves several rows (`kimi`, `kimi-responses`) adds
+`credentialSlot` and `affectedRows` to both success shapes: the active account
+of that shared login was removed for every listed row.
 
 ## Settings and v2 receipts
 
@@ -336,7 +340,7 @@ replace missing evidence with the requested value. Pending or native apply refus
 can also make the saved result nonzero.
 
 Injection default-sync writes return `{ok, multiAgentGuidanceEnabled,
-syncCodexSubagentDefaults, model, effort, prompt}` with actual normalized values.
+subagentAnyModel, syncCodexSubagentDefaults, model, effort, prompt}` with actual normalized values.
 New sidecar-option writes return `{ok, webSearch|vision, codexWebSearch}`; the selected
 section contains validated public fields only. `codexWebSearch` is `{applied:true}`
 or `{applied:false, reason, retryable}`. An unverified new field is marked as such;
@@ -404,6 +408,7 @@ On a Home, each `ocx link status` row can carry `child`:
 `{homeVersion, runningVersion, installedVersion, installKind, versionSkew, update:{route, reason, observedAt},
 catalog:{state, pulledAt, homeChangedAt}, codex, activity:{idle, inFlight, lastDataEndAt}, activeJob, lastOperation}`.
 `installedVersion`, `installKind` and `update` come from the last `ocx link check` and are null until one ran;
+`update.mode: "manual"` is present only on a Windows Child while the policy says `auto-when-idle`: it is never updated automatically;
 `runningVersion` is the version the Child sent over the link. `versionSkew` is `same`, `behind`, `ahead` or
 `unknown` (always `unknown` for an `ocx-child`). `catalog.state` is `current` when the Child's last pulled or
 synced catalog has the Home's current etag, `behind` when not and `unknown` without a pull; a pull proves a fetch,
@@ -482,6 +487,19 @@ usage has its existing Hub envelope and rejects caller key-ID selection.
 Rename returns `{id,name,createdAt}` plus allowedProviders/allowedModels when
 present. It returns no plaintext or key prefix; list remains masked. Omitted
 scope fields in the PATCH preserve policy, and rename is not rotation or CAS.
+
+`access key list/get --json` rows, and the key `access key set --json` prints,
+carry `status` (`active`, `disabled`, `expired`), `disabled:true` and
+`expiresAt` when set, and `budgets` when present. Each budget keeps its
+`{id,metric,limit,period,provider?,model?}` and adds `used` (in its metric's
+unit), `unpricedRequests` (usage with no known price, counted as $0),
+`periodStart`/`resetsAt` (ISO, `null` for `total`), `exhausted`,
+`unavailable` (`importing` or `storage`: usage cannot be counted yet, `used`
+is no measurement, and covered requests get the temporary
+`key_budget_usage_unavailable` refusal), and `ambiguous` (earlier usage logged
+as `openai-<name>` for a configured namespace `<name>`, outside `used`). The list
+envelope's dataset-level `budgetHistory` is `complete`, `importing` or
+`incomplete`; while importing, every budget reads `unavailable:"importing"`.
 
 ## Filtered log snapshots
 

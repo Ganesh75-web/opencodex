@@ -9,13 +9,14 @@ import { readSessionListCache, writeSessionListCache } from "../session-list-cac
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
 import SubagentSurfaceWarningModal from "../components/SubagentSurfaceWarningModal";
-import { SUBAGENT_SURFACE_GUIDE_URL } from "../subagent-surface";
+import PlaintextV2ConsentModal from "../components/PlaintextV2ConsentModal";
+import { SUBAGENT_SURFACE_GUIDE_URL, confirmsPlaintextV2Mode, type SubagentSurfaceMode } from "../subagent-surface";
 import { useSubagentDelegation, type UltraModePatch, type UltraModeState } from "./use-subagent-delegation";
 import { InEffectSummary } from "../components/v2-subagents/InEffectSummary";
 import { formatNamespacedModelId } from "../provider-icons";
 import { sectionAnchorId } from "../section-anchors";
 
-type CachedSubagents = { available: string[]; chosen: string[]; fallback?: string[]; pollMs?: number; fallbackAvailable?: string[] };
+type CachedSubagents = { available: string[]; chosen: string[]; unavailable?: string[]; fallback?: string[]; pollMs?: number; fallbackAvailable?: string[] };
 
 const UNLOADED_ULTRA_MODE: UltraModeState = {
   enabled: false, hintText: null, recommendation: null,
@@ -76,7 +77,7 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
    * for. Switching endpoints with the dialog open must not apply one proxy's answer to another,
    * and tagging beats clearing it from an effect, which would be a cascading render.
    */
-  const [pendingSurface, setPendingSurface] = useState<{ mode: "default" | "v2"; apiBase: string } | null>(null);
+  const [pendingSurface, setPendingSurface] = useState<{ mode: "default" | "v2" | "v2-plaintext"; apiBase: string } | null>(null);
   const [ultraLoadFailed, setUltraLoadFailed] = useState(false);
   const ultraLoadGeneration = useRef(0);
   const currentUltraApiBase = useRef(apiBase);
@@ -94,10 +95,12 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
     const res = await fetch(`${apiBase}/api/v2`, { signal });
     const data = await readJsonOrThrow<{
       enabled?: boolean;
-      multiAgentMode?: "v1" | "default" | "v2";
+      multiAgentMode?: SubagentSurfaceMode;
       multiAgentModeHintText?: string | null;
       keepNativeChatGptOnV1?: boolean;
       multiAgentModeHintRecommendation?: { text?: unknown; revision?: unknown };
+      supportsPlaintextV2Mode?: boolean;
+      plaintextAgentMessagesEnabled?: boolean;
     }>(res, t("sub.ultraModeLoadFail"));
     if (!data) return false;
     if (signal?.aborted || generation !== ultraLoadGeneration.current || currentUltraApiBase.current !== apiBase) return false;
@@ -119,8 +122,15 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
       // Ultra mode replaces Codex's effort-derived policy for every model. The
       // `default` surface still preserves upstream V1 pins (for example luna),
       // so only an explicitly forced V2 catalog is an effective surface here.
-      multiAgentV2Enabled: data.enabled === true && data.multiAgentMode === "v2",
-      multiAgentMode: data.multiAgentMode ?? "default",
+      // 'v2-plaintext' is also a forced V2 surface: every catalog row is pinned v2
+      // while the global feature stays off.
+      multiAgentV2Enabled: (data.enabled === true && data.multiAgentMode === "v2")
+        || data.multiAgentMode === "v2-plaintext",
+      multiAgentMode: data.multiAgentMode === "v1" || data.multiAgentMode === "v2" || data.multiAgentMode === "v2-plaintext"
+        ? data.multiAgentMode
+        : "default",
+      supportsPlaintextV2Mode: data.supportsPlaintextV2Mode === true,
+      plaintextAgentMessagesEnabled: data.plaintextAgentMessagesEnabled === true,
     } });
     return true;
   }, [apiBase, t]);
@@ -150,12 +160,21 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      await readJsonOrThrow(res, t("sub.ultraModeSaveFail"));
+      const receipt = await readJsonOrThrow(res, t("sub.ultraModeSaveFail"));
+      if (patch.multiAgentMode === "v2-plaintext" && !confirmsPlaintextV2Mode(receipt)) {
+        throw new Error(t("sub.ultraModeSaveFail"));
+      }
       if (currentUltraApiBase.current !== requestApiBase || !await loadUltraMode()) return;
       setOk(true);
       setStatus(t("sub.ultraModeSaved"));
     } catch (error) {
       if (currentUltraApiBase.current !== requestApiBase) return;
+      if (patch.multiAgentMode === "v2-plaintext") {
+        // A failed receipt cannot prove the write failed. Reconcile this server's state
+        // without turning the original save failure into a success notification.
+        try { await loadUltraMode(); } catch { /* retain the save error */ }
+        if (currentUltraApiBase.current !== requestApiBase) return;
+      }
       setOk(false);
       setStatus(error instanceof Error && error.message ? error.message : t("sub.networkError"));
     } finally {
@@ -222,7 +241,7 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
     // Auxiliary fallback discovery must neither reject nor delay the roster resource.
     const rosterReadRevision = rosterRevision.current;
     const rosterRes = await fetch(`${apiBase}/api/subagent-models`, { signal });
-    const response = await readJsonOrThrow<{ available?: string[]; chosen?: string[] }>(rosterRes, t("sub.loadFail"));
+    const response = await readJsonOrThrow<{ available?: string[]; chosen?: string[]; unavailable?: string[] }>(rosterRes, t("sub.loadFail"));
     if (!response) throw new Error(t("sub.loadFail"));
     const available = response.available ?? [];
     const availableSet = new Set(available);
@@ -230,6 +249,7 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
     const next = {
       ...fallbackSnapshot.current,
       available,
+      ...(response.unavailable ? { unavailable: response.unavailable } : {}),
       chosen: rosterCurrent ? (response.chosen ?? []).filter(model => availableSet.has(model)) : committed.current?.chosen ?? [],
     };
     if (signal?.aborted) throw signal.reason;
@@ -332,7 +352,7 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
       setFallback(d.models);
       setFallbackPollMs(d.pollMs);
       fallbackSnapshot.current = { ...fallbackSnapshot.current, fallback: d.models, pollMs: d.pollMs };
-      const next = { available, chosen: committed.current?.chosen ?? [], ...fallbackSnapshot.current };
+      const next = { ...committed.current, available, chosen: committed.current?.chosen ?? [], ...fallbackSnapshot.current };
       committed.current = next;
       writeSessionListCache(cacheKey, next);
       setOk(true);
@@ -394,6 +414,7 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
         available={available}
         fallbackAvailable={fallbackAvailable ?? []}
         chosen={chosen}
+        unavailable={snapshot?.unavailable}
         onToggle={toggle}
         onMove={move}
         fallback={fallback}
@@ -415,14 +436,17 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
           available: delegation.available,
           guidanceEnabled: delegation.guidanceEnabled,
           syncCodexDefaults: delegation.syncCodexDefaults,
+          anyModel: delegation.anyModel,
           saving: delegation.saving,
           onSave: patch => { void delegation.save(patch); },
           ultraMode,
           ultraSaving: ultraSaving || !ultraModeCurrent,
           // This page carries the same v1/base/v2 switch as Models and the Dashboard, so it
           // needs the same gate: base and v2 wait for an answer, everything else writes.
+          // 'v2-plaintext' also waits — for its own consent dialog, which stages the
+          // plaintext acknowledgement onto the same request as the mode.
           onUltraModeSave: patch => {
-            if (patch.multiAgentMode === "default" || patch.multiAgentMode === "v2") {
+            if (patch.multiAgentMode === "default" || patch.multiAgentMode === "v2" || patch.multiAgentMode === "v2-plaintext") {
               setPendingSurface({ mode: patch.multiAgentMode, apiBase });
               return;
             }
@@ -432,7 +456,20 @@ export default function Subagents({ apiBase }: { apiBase: string }) {
           onUltraModeRetry: () => { void retryUltraMode(); },
         }}
       />
-      {pendingSurface && pendingSurface.apiBase === apiBase && (
+      {pendingSurface && pendingSurface.apiBase === apiBase && pendingSurface.mode === "v2-plaintext" && (
+        <PlaintextV2ConsentModal
+          busy={ultraSaving}
+          onConfirm={() => {
+            setPendingSurface(null);
+            void saveUltraMode({
+              multiAgentMode: "v2-plaintext",
+              plaintextAgentMessagesAcknowledged: true,
+            });
+          }}
+          onDismiss={() => setPendingSurface(null)}
+        />
+      )}
+      {pendingSurface && pendingSurface.apiBase === apiBase && pendingSurface.mode !== "v2-plaintext" && (
         <SubagentSurfaceWarningModal
           reason="selection"
           mode={pendingSurface.mode}

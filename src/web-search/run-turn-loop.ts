@@ -1,3 +1,5 @@
+import { currentTurnReplayState, turnReplayRefusal } from "../lib/turn-replay-gate";
+import { replayRefusalEvent, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 // LOCAL PATCH (runturn-websearch): web-search sidecar loop for runTurn adapters.
 //
 // Upstream's runWithWebSearch (loop.ts) only drives the buildRequest/fetch/
@@ -45,6 +47,10 @@ import {
 } from "../lib/translator-budget";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
 import { newSidecarSearchCellId, rememberSidecarSearch, restoreSidecarSearchResults } from "./sidecar-search-replay";
+
+export function runTurnWebSearchIterationLimit(maxSearches: number): number {
+  return maxSearches + 3;
+}
 
 export interface RunTurnWebSearchDeps {
   parsed: OcxParsedRequest;
@@ -204,12 +210,18 @@ export async function* runTurnWebSearchLoop(
   deps: RunTurnWebSearchDeps,
 ): AsyncGenerator<AdapterEvent> {
   const { parsed, plan, abortSignal } = deps;
+  // Every later iteration, empty-completion retry and forced answer is another send of the turn:
+  // a sealed turn gets the fixed no-retry refusal instead (src/lib/turn-replay-gate.ts, #7148).
+  const turnReplay = currentTurnReplayState();
+  const dispatch = (iterParsed: OcxParsedRequest): AsyncIterable<AdapterEvent> => turnReplayRefusal(turnReplay) === undefined
+    ? deps.dispatch(iterParsed)
+    : (async function* () { yield replayRefusalEvent(UPSTREAM_RESET_REPLAY_REFUSED_CODE, true); })();
   const messages: OcxMessage[] = [...parsed.context.messages];
   const allTools = [...(parsed.context.tools ?? []), buildWebSearchTool()];
   const failedQueries = new Set<string>();
   let searchesExecuted = 0;
   let executedSearchCount = 0;
-  const HARD_CAP = plan.maxSearches + 3;
+  const HARD_CAP = runTurnWebSearchIterationLimit(plan.maxSearches);
   let source = first;
   const loopT0 = Date.now();
 
@@ -430,7 +442,7 @@ export async function* runTurnWebSearchLoop(
           firstEvents: source,
           continuation: () => {
             ordinaryEmptyRetries++;
-            return deps.dispatch(currentParsed);
+            return dispatch(currentParsed);
           },
         });
       }
@@ -517,7 +529,7 @@ export async function* runTurnWebSearchLoop(
               console.warn("[web-search-runturn] empty forced answer — retrying once without tools");
               yield { type: "heartbeat" };
               if (abortSignal?.aborted) { yield abortEvent(); return; }
-              source = deps.dispatch({
+              source = dispatch({
                 ...parsed,
                 options: { ...parsed.options, toolChoice: "none" as const },
                 context: {
@@ -572,7 +584,7 @@ export async function* runTurnWebSearchLoop(
         },
       };
       currentParsed = iterParsed;
-      source = deps.dispatch(iterParsed);
+      source = dispatch(iterParsed);
     }
 
     // Repeated over-budget calls terminate instead of leaving an unfinished stream.

@@ -5,6 +5,7 @@ import { resolveEffectiveProjectModelProvider } from "../project-config-warnings
 import {
   OCX_ROUTING_MARKER_LINE,
   REALTIME_WS_BASE_URL_KEY,
+  isAdvisorTableLeader,
   isOcxRoutingMarkerLine,
   isRootOpenaiBaseUrlLine,
   isRootRealtimeWsBaseUrlLine,
@@ -14,8 +15,9 @@ import {
 } from "../injected-marker";
 import {
   CODEX_CONFIG_PATH,
-  DEFAULT_CATALOG_PATH,
-  resolveCodexConfigPath,
+  defaultCodexCatalogPathForConfig,
+  resolveCodexCatalogPath,
+  sameCodexCatalogPath,
   tomlString,
 } from "../paths";
 import { normalizeStructuralWhitespace, rootAssignmentKey, rootSourceLines, sourceAssignment, sourceAssignmentSpan, sourceText, type SourceLine } from "../toml-source-lines";
@@ -85,6 +87,8 @@ export function applyEol(content: string, eol: "\r\n" | "\n"): string {
 
 /** Label Codex shows for the injected provider when the operator has not chosen one. */
 export const DEFAULT_CODEX_PROVIDER_DISPLAY_NAME = "OpenCodex Proxy";
+/** The legacy table's Cyber access-program opt-in; see buildProviderTableBlockForTarget. */
+export const OCX_PROVIDER_CAPABILITIES_LINE = "capabilities = { cyber_access_programs = true }";
 
 /** Longest label accepted, matching the display-label policy used for provider names. */
 const MAX_CODEX_PROVIDER_DISPLAY_NAME_LENGTH = 128;
@@ -174,6 +178,11 @@ export function buildProviderTableBlockForTarget(
     lines.push(`env_key = ${tomlString(target.tokenEnv)}`);
   }
   if (supportsWebsockets) lines.push("supports_websockets = true");
+  // Codex defaults explicit Cyber access-program selections to off for any provider id other
+  // than `openai` (openai/codex 708e3e2c70; codex-rs/model-provider-info/src/lib.rs:706-710
+  // @5505daf388). This table is the `opencodex` id, so it opts in. Inline, so the owned span stays
+  // one table with no child header; Codex releases before this field ignore it.
+  lines.push(OCX_PROVIDER_CAPABILITIES_LINE);
   return lines.join("\n") + "\n";
 }
 
@@ -246,7 +255,7 @@ function insertRootSourceLines(content: string, added: string[]): string {
   if (rootEnd === lines.length) {
     return content.replace(/(?:\r?\n)+$/, "") + eol + added.join(eol) + eol;
   }
-  let at = rootEnd;
+  let at = isAdvisorTableLeader(lines, rootEnd - 1) ? rootEnd - 1 : rootEnd;
   while (at > 0 && lines[at - 1]!.structural && lines[at - 1]!.text.trim() === "") at -= 1;
   lines.splice(at, 0, ...added.map(text => ({ text, eol, structural: true })));
   return bom + sourceText(lines);
@@ -493,49 +502,70 @@ export function setRootModelProvider(content: string): string {
   return insertRootSourceLines(content, ['model_provider = "opencodex"']);
 }
 
-function readRootModelCatalogPath(content: string): string | null {
-  const { lines, rootEnd } = rootSourceLines(content);
-  let ownedCatalogPath: string | null = null;
-  for (let index = 0; index < rootEnd; index += 1) {
-    if (!lines[index].structural) continue;
-    const catalogPath = rootTomlString(lines[index].text, "model_catalog_json");
-    if (catalogPath === null) continue;
-    if (!isOpencodexCatalogPath(catalogPath)) return catalogPath;
-    ownedCatalogPath ??= catalogPath;
-  }
-  return ownedCatalogPath;
+interface CatalogBindingOwner {
+  configPath?: string;
+  journaledPath?: string | null;
 }
 
-export function setRootModelCatalogPath(content: string, catalogPath: string): string {
-  const { bom, lines, rootEnd } = rootSourceLines(content);
-  const key = `model_catalog_json = ${tomlString(catalogPath)}`;
-  const ownedAssignments: number[] = [];
-  let hasUserAssignment = false;
+function ownedCatalogPath(binding: string, owner: CatalogBindingOwner): string | null {
+  const configPath = owner.configPath ?? CODEX_CONFIG_PATH;
+  const defaultPath = defaultCodexCatalogPathForConfig(configPath);
+  if (sameCodexCatalogPath(configPath, binding, defaultPath)) return defaultPath;
+  const journaled = owner.journaledPath;
+  return journaled && sameCodexCatalogPath(configPath, binding, journaled)
+    ? resolveCodexCatalogPath(configPath, journaled) : null;
+}
+
+function* catalogAssignments(lines: SourceLine[], rootEnd: number) {
   for (let i = 0; i < rootEnd; i++) {
     if (!lines[i].structural || rootAssignmentKey(lines[i].text) !== "model_catalog_json") continue;
-    const existing = rootTomlString(lines[i].text, "model_catalog_json");
-    if (existing !== null && isOpencodexCatalogPath(existing)) {
-      ownedAssignments.push(i);
+    const assignment = sourceAssignment(lines, i, rootEnd);
+    const value = assignment?.value;
+    yield { start: i, end: assignment?.end ?? i + 1, binding: typeof value === "string" ? value : null };
+  }
+}
+
+function readRootModelCatalogPath(content: string, owner: CatalogBindingOwner): string | null {
+  const { lines, rootEnd } = rootSourceLines(content);
+  let owned: string | null = null;
+  for (const { binding } of catalogAssignments(lines, rootEnd)) {
+    if (binding === null) continue;
+    if (!ownedCatalogPath(binding, owner)) return binding;
+    owned ??= binding;
+  }
+  return owned;
+}
+
+export function updateRootModelCatalogPath(content: string, binding: string | null, owner: CatalogBindingOwner = {}):
+  { content: string; injectedBinding: string | null } {
+  const { bom, lines, rootEnd } = rootSourceLines(content);
+  const ownedLines = new Set<number>();
+  let hasUserAssignment = false;
+  for (const existing of catalogAssignments(lines, rootEnd)) {
+    if (existing.binding && ownedCatalogPath(existing.binding, owner)) {
+      for (let line = existing.start; line < existing.end; line++) ownedLines.add(line);
     } else {
       hasUserAssignment = true;
     }
   }
-  if (hasUserAssignment) {
-    const owned = new Set(ownedAssignments);
-    return bom + sourceText(lines.filter((_, index) => !owned.has(index)));
+  const injectedBinding = hasUserAssignment ? null : binding;
+  const kept = lines.filter((_, i) => !ownedLines.has(i));
+  if (injectedBinding === null) return { content: bom + sourceText(kept), injectedBinding };
+
+  const key = "model_catalog_json = " + tomlString(injectedBinding);
+  const firstOwned = ownedLines.values().next().value;
+  if (firstOwned === undefined) {
+    return { content: insertRootSourceLines(content, [key]), injectedBinding };
   }
-  if (ownedAssignments.length > 0) {
-    lines[ownedAssignments[0]].text = key;
-    const duplicates = new Set(ownedAssignments.slice(1));
-    return bom + sourceText(lines.filter((_, index) => !duplicates.has(index)));
-  }
-  return insertRootSourceLines(content, [key]);
+  const eol = lines[firstOwned].eol;
+  kept.splice(firstOwned, 0, { text: key, eol, structural: true });
+  return { content: bom + sourceText(kept), injectedBinding };
 }
 
 export function removeProfileSection(content: string): string {
   const { bom, lines } = rootSourceLines(content);
   let inProfile = false;
-  const kept = lines.filter(line => {
+  const kept = lines.filter((line, index) => {
     if (line.structural && /^\s*\[/.test(line.text)) {
       try {
         const parsed = Bun.TOML.parse(line.text) as Record<string, unknown>;
@@ -543,7 +573,7 @@ export function removeProfileSection(content: string): string {
           && Object.hasOwn(parsed.profiles, "opencodex");
       } catch { inProfile = false; }
     }
-    return !inProfile;
+    return !inProfile || isAdvisorTableLeader(lines, index);
   });
   return normalizeStructuralWhitespace(bom + sourceText(kept));
 }
@@ -592,25 +622,15 @@ export function ensureFastModeFeature(content: string, fastMode?: boolean): stri
     }
   }
 
-  let insertAt = featuresEnd;
+  let insertAt = isAdvisorTableLeader(lines, featuresEnd - 1) ? featuresEnd - 1 : featuresEnd;
   while (insertAt > featuresStart + 1 && lines[insertAt - 1].structural && lines[insertAt - 1].text.trim() === "") insertAt--;
   if (insertAt > 0 && !lines[insertAt - 1].eol) lines[insertAt - 1].eol = eol;
   lines.splice(insertAt, 0, { text: `fast_mode = ${fastMode ? "true" : "false"}`, eol, structural: true });
   return bom + sourceText(lines);
 }
 
-function isOpencodexCatalogPath(path: string): boolean {
-  return path.replace(/\\/g, "/").split("/").pop() === "opencodex-catalog.json";
-}
-
-export function stripOpencodexCatalogPath(content: string): string {
-  const { bom, lines, rootEnd } = rootSourceLines(content);
-  return bom + sourceText(lines
-    .filter((line, index) => {
-      if (index >= rootEnd || !line.structural) return true;
-      const path = rootTomlString(line.text, "model_catalog_json");
-      return path === null || !isOpencodexCatalogPath(path);
-    }));
+export function stripOpencodexCatalogPath(content: string, owner: CatalogBindingOwner = {}): string {
+  return updateRootModelCatalogPath(content, null, owner).content;
 }
 
 export function buildProfileFile(port: number, catalogPath?: string | null, supportsWebsockets?: boolean, includeApiAuthHeader?: boolean, hostname?: string, fastMode?: boolean): string;
@@ -763,44 +783,26 @@ function topLevelTableNamesOf(content: string): Set<string> {
 export function chooseCatalogPathForInjection(
   content: string,
   requested?: string | null,
+  owner: CatalogBindingOwner = {},
 ): string | null {
-  if (requested !== undefined) return requested;
+  const configPath = owner.configPath ?? CODEX_CONFIG_PATH;
+  if (requested !== undefined) return requested ? resolveCodexCatalogPath(configPath, requested) : null;
 
-  const existing = readRootModelCatalogPath(content);
+  const existing = readRootModelCatalogPath(content, owner);
   if (existing) {
-    const resolved = resolveCodexConfigPath(existing);
-    if (!isOpencodexCatalogPath(resolved) || existsSync(resolved))
-      return existing;
+    const owned = ownedCatalogPath(existing, owner);
+    if (!owned) return resolveCodexCatalogPath(configPath, existing);
+    if (existsSync(owned)) return owned;
   }
 
-  return existsSync(DEFAULT_CATALOG_PATH) ? DEFAULT_CATALOG_PATH : null;
+  const defaultPath = defaultCodexCatalogPathForConfig(configPath);
+  return existsSync(defaultPath) ? defaultPath : null;
 }
 
-/**
- * The effective `model_catalog_json` is one of ours and the file is gone.
- *
- * Codex does not degrade on this: a catalog path it cannot read stops it loading its
- * configuration at all, which looks exactly like the routing lockout in #5261 and is what the
- * reporter's machine was left in after the catalog file was deleted by hand.
- *
- * Injection already repairs it — the chooser refuses a missing owned path and the caller strips
- * the stale line. That only helps someone who runs opencodex again, and the whole difficulty of
- * this state is that Codex is the thing that stopped working, so nothing prompts them to. This
- * predicate exists so the CLI can say it out loud.
- *
- * A user-owned catalog assignment wins here exactly as it does during injection: if they named
- * the file, its absence is theirs to explain, and we do not claim it.
- *
- * Ownership is decided by basename, which is a weak test — a file the user happens to name
- * `opencodex-catalog.json` is read as ours wherever it sits. That is deliberate rather than
- * overlooked: it is the same test injection already applies, and a detector that drew the line
- * somewhere else would report a state injection would then treat differently. Tightening it is a
- * change to injection, not to this.
- */
-export function missingOwnedCatalogPath(content: string): string | null {
-  const existing = readRootModelCatalogPath(content);
-  if (!existing) return null;
-  const resolved = resolveCodexConfigPath(existing);
-  if (!isOpencodexCatalogPath(resolved)) return null;
-  return existsSync(resolved) ? null : existing;
+/** Diagnose a missing default catalog, which prevents Codex from loading the config (#5261). */
+export function missingOwnedCatalogPath(content: string, configPath = CODEX_CONFIG_PATH): string | null {
+  const owner = { configPath };
+  const existing = readRootModelCatalogPath(content, owner);
+  const owned = existing ? ownedCatalogPath(existing, owner) : null;
+  return owned && !existsSync(owned) ? owned : null;
 }

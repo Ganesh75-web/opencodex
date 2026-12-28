@@ -114,7 +114,7 @@ ocx logout <provider>
 | `xai` | `openai-chat` | `https://cli-chat-proxy.grok.com/v1` | OAuth は独立した Grok CLI サブスクリプションゲートウェイを使用します。API キーのオーバーライドは `https://api.x.ai/v1` を使用し、Priority Processing を注入する場合があります。ライブ一覧を優先し、フォールバックのデフォルトモデルは `grok-4.5`。 |
 | `anthropic` | `anthropic` | `https://api.anthropic.com` | Claude モデル; ライブモデル一覧は `/v1/models` から取得。 |
 | `kimi` | `openai-chat` | `https://api.kimi.com/coding/v1` | Kimi Code のモデル。`kimi-for-coding` は現在 K2.8 Preview を指し、100 万トークンのコンテキスト、`low`/`high`/`max` の推論、テキストと画像入力に対応します。`k3-256k` の上限は固定で 256K です。 |
-| `kimi-responses` | `openai-responses` | `https://api.kimi.com/coding/v1` | `kimi` と同じ OAuth ログインとモデル一覧を Responses 方式で使用します。推論内容はサーバー側で暗号化されたままですが、ツール呼び出しと結果は確認できます。 |
+| `kimi-responses` | `openai-responses` | `https://api.kimi.com/coding/v1` | `kimi` と同じ OAuth ログインとモデル一覧を Responses 方式で使用します。推論内容はサーバー側で暗号化されたままですが、ツール呼び出しと結果は確認できます。 ダッシュボードの **Add provider** ピッカー（**Kimi (Responses)**）または `ocx provider add kimi-responses --live` で追加できます。独自のログインは持たないため、Kimi にログイン済みなら追加時に再ログインは不要です。ピッカーのこの項目からログインした場合も作成されるのはこの行だけで、`kimi` 行には触れません。どちらの行からログアウトしても（`ocx logout kimi` または `ocx logout kimi-responses`、ローカルでも `--live` でも、ダッシュボードのどちらの行の **Logout** でも）、両方の行で有効な Kimi アカウントが削除され、そのことが表示されます。別の Kimi アカウントが保存されていれば、両方の行でそれがアクティブになります。一時停止中はどちらの行でも使われず、再ログインが必要な場合はそのアカウントに再ログインしてください。ダッシュボード（または `--live`）で一方の行を削除しても、もう一方が使っている間はログインが残り、最後の行を削除するとログインも削除されます。ローカルの `ocx provider remove` は、他のプロバイダーと同様に保存済みのログインを残します。 |
 | `nous` | `openai-chat` | `https://inference-api.nousresearch.com/v1` | Nous Research サブスクリプションゲートウェイ（Hermes Agent と同じバックエンド）。`portal.nousresearch.com` へのデバイスグラントログイン; access トークンはリクエストごとの inference JWT。有料 + `:free` モデルの混在カタログ（`tencent/hy3:free`、`stepfun/step-3.7-flash:free` など）はサインイン中のアカウントからライブ探索されます。Refresh トークンは単回使用で、更新のたびにローテーションされます。 |
 | `kiro` | `kiro` | `https://runtime.us-east-1.kiro.dev` | 初回ログインは、インストール済みでサインインした `kiro-cli` セッションを取り込みます（Unix では `curl -fsSL https://cli.kiro.dev/install` &#124; `bash`、Windows PowerShell では `irm 'https://cli.kiro.dev/install.ps1'` &#124; `iex` でインストールしてから `kiro-cli login` を実行）。**アカウントを追加**は `kiro-cli` をログアウトして新しいブラウザログインを開始し、`kiro-cli` 自体のアカウントを切り替えてアカウント別プロファイルメタデータを保存します。既存の OpenCodex アカウントは保持され、キャンセルまたは失敗時には以前の `kiro-cli` セッションが復元されます。 |
 | `google-antigravity` | `google` | `https://daily-cloudcode-pa.googleapis.com` | Google OAuth を Cloud Code Assist wire で使用。ライブ探索は認証済みの CCA `v1internal:fetchAvailableModels` エンドポイントを使用し、ログイン中のアカウントで利用可能な agent モデルのみを公開します。管理されたカタログはフォールバックとして残ります。 |
@@ -122,6 +122,19 @@ ocx logout <provider>
 | `devin` | `devin` | `https://server.codeium.com` | 実験的な非公式 Cognition/Devin ブリッジ。ログインはまず、インストール済み Devin CLI が保持する認証情報を取り込みます（`devin auth login` が `devin-session-token` を自身の `credentials.toml` に書き込みます）。なければ Auth0 のブラウザサインインを開き、貼り付けたトークンを `RegisterUser` で長期 API キーに交換します。`ocx login devin-cli` は非推奨エイリアスとして引き続き使えます。モデル一覧は `GetCascadeModelConfigs` でアカウントごとに取得し、ストリーミングは Connect-RPC 上の `runTurn` 経路のみを使います。ダッシュボードのプリセットには既定で含まれません。 |
 | `dsh-account` | `dsh-account` | `https://api.deepseek.com/anthropic` | 実験的なインポート優先アカウントプロバイダー。インストールおよびサインイン済みの DeepSeek Harness (DSH) Desktop アカウントを再利用します。明示的なインポート時に `~/.dsh/.credentials.yaml` から厳格に読み取り専用で資格情報を読み込みます。DeepSeek API キー課金とは完全に独立しています。 |
 | `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | 実験的。GitHub デバイスフロー + `copilot_internal` 交換（VS Code OAuth クライアント）。有効な Copilot サブスクリプションが必要で、公式のサードパーティ API ではありません。 |
+
+
+### データレジデンシー対応 GitHub Enterprise Cloud の GitHub Copilot
+
+既定の `github.com` ログインは変わりません。`octocorp.ghe.com` のようなデータレジデンシーのテナントでは、ログイン前に `github-copilot` プロバイダーへスキームなしのホスト名を設定します。
+
+```sh
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
+ocx provider edit github-copilot --github-copilot-host octocorp.ghe.com
+ocx login github-copilot
+```
+
+指定できるのは `github.com`、省略、または単一ラベルの `<tenant>.ghe.com` のみです。GitHub Enterprise Server や任意のホストは拒否されます。サインインとトークン更新は `https://<tenant>.ghe.com`、アカウントとトークン交換は `https://api.<tenant>.ghe.com`、モデル検出と推論はテナントの `copilot-api.<tenant>.ghe.com`（または `copilot-proxy.<tenant>.ghe.com`）のみを使用します。テナント外のエンドポイントは公開 Copilot ホストへフォールバックせず拒否され、保存済みの各資格情報は発行時のホストを保持します。`--github-copilot-host -` で設定を消去できます。
 
 Google Antigravity のアカウント・プロバイダーのクォータ確認は、モデル一覧へのフォールバックも含め、固定の Google エンドポイントを使用します。その宛先では透過 Fake-IP DNS に対応し、TLS 検証、リダイレクト拒否、プライベートアドレス検査を維持します。カスタム base URL はモデル要求にのみ適用されます。`NO_PROXY` は直接接続のポリシーを維持します。
 
@@ -210,7 +223,7 @@ Kiro のログインには Kiro CLI が必要です。Unix では `curl -fsSL ht
 
 ## 3. API キーカタログ
 
-opencodex には組み込みプリセットが 107 個含まれています。キー方式 86、OAuth 17、ローカル 3、
+opencodex には組み込みプリセットが 129 個含まれています。キー方式 105、OAuth 18、ローカル 5、
 デフォルト ChatGPT 転送プリセット 1 です。ダッシュボードの **Add provider** ピッカーはキー発行ページを開き、
 入力したキーを検証した後保存します(検証はプロバイダー固有です)。主な項目は以下のとおりです:
 
@@ -263,7 +276,7 @@ Cline IDE/CLI のみで API からは使えません。`minimax/minimax-m2.5` �
 | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` |
 | Z.AI (GLM Coding) | `https://api.z.ai/api/coding/paas/v4` |
 | Zhipu AI (BigModel) | `https://open.bigmodel.cn/api/paas/v4` |
-| [BigModel Coding Plan — Responses (静的モデル一覧)](/guides/providers/#bigmodel-coding-plan-over-responses) | `https://open.bigmodel.cn/api/v1` |
+| [BigModel Coding Plan — Responses (静的モデル一覧)](/guides/api-key-catalog/#bigmodel-coding-plan-over-responses) | `https://open.bigmodel.cn/api/v1` |
 | Qwen Cloud | トークンプラン(デフォルト): `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` · 従量課金: `https://dashscope.aliyuncs.com/compatible-mode/v1` · またはカスタム |
 | Tencent Cloud Coding Plan | `https://api.lkeap.cloud.tencent.com/coding/v3` |
 | SiliconFlow | `https://api.siliconflow.cn/v1` |
@@ -353,14 +366,14 @@ Nscale の service token は [Nscale Console](https://console.nscale.com) で作
 ID には `x-api-key` で Anthropic Messages を使います。Command Code がそれらを
 `/provider/v1/messages` でのみ提供するためです。別のエンドポイントに `commandcode` という名前を
 再利用したプロバイダーは、独自の通信方式を維持します。OAuth プリセット（`command-code`）は
-保存済みアカウントの bearer を使って認証付き discovery を行い、`/alpha/generate` からの生成を
+保存済みアカウントの bearer を使って認証付き discovery を行い、`/v1/generate` からの生成を
 NDJSON としてストリーミングします。ゲートウェイがテキストとして返した MiMo のツール呼び出し
 マークアップは、実際の呼び出しと重複する場合に取り除きます。MiMo モデルでネイティブの呼び出しが
 存在しない完全な宣言済みツール呼び出しは、正常に終了した場合にのみ復元します。中断または
 フィルターされたターンではマークアップをテキストのまま残します。Provider API キーは
 [Command Code Studio](https://commandcode.ai/studio/) で作成します。
 
-**Command Code の quota:** ダッシュボードと `ocx account refresh` は、正規ホスト `https://api.commandcode.ai` 上の `/alpha/billing/credits` ウィンドウ（5時間と週次）を照会します。OAuth プリセット (`command-code`) は保存済みアカウント bearer を使い、Provider-API キープリセット (`commandcode`) は設定済みの有効キーを使います。ユーザーが編集した類似ホストは照会しません。期間支出が返る場合は、残りの monthly / purchased / free credits を USD ウィンドウとして表示します。
+**Command Code の quota:** ダッシュボードと `ocx account refresh` は、正規ホスト `https://api.commandcode.ai` 上の `/v1/billing/credits` ウィンドウ（5時間と週次）を照会します。OAuth プリセット (`command-code`) は保存済みアカウント bearer を使い、Provider-API キープリセット (`commandcode`) は設定済みの有効キーを使います。ユーザーが編集した類似ホストは照会しません。期間支出が返る場合は、残りの monthly / purchased / free credits を USD ウィンドウとして表示します。
 
 OrcaRouter のブラウザーログイン（`ocx login orcarouter-oauth`）では、キー交換の成功応答本文は
 64 KiB 以下の有効な UTF-8 JSON である必要があります。このキー交換リクエストの既存の
@@ -464,7 +477,7 @@ Sol/Terra/Luna をフォールバックリストに入れています。
 
 | Codex 経路 | 事前登録されたモデル ID | Codex に表示されるコンテキスト |
 | --- | --- | --- |
-| Codex ログイン(Pool または Direct) | `gpt-5.6-*` | 922,000 |
+| Codex ログイン(Pool または Direct) | `gpt-5.6-*` | 272,000 / 872,000 |
 | OpenAI (API キー) | `openai-apikey/gpt-5.6-*` と `*-pro` | 922,000 (max input 922,000) |
 | OpenRouter | `openrouter/openai/gpt-5.6-sol`、`openrouter/openai/gpt-5.6-terra`、`openrouter/openai/gpt-5.6-luna` | 922,000 |
 | Codex | `gpt-6.1-terra` | 500,000 / 872,000 |
@@ -546,6 +559,16 @@ opencodex をローカルの OpenAI 互換サーバーに向けてください �
 | Ollama (local) | `http://localhost:11434/v1` |
 | vLLM | `http://localhost:8000/v1` |
 | LM Studio | `http://localhost:1234/v1` |
+| oMLX | `http://localhost:8000/v1`（Responses API。プリセットでメッセージ phase の推定が有効になります） |
+| Rapid-MLX | `http://localhost:8000/v1` |
+
+組み込み ID `vllm` は、`adapter: "openai-responses"` を保存しても既定で Chat Completions を使用します。
+この組み合わせを設定すると、ダッシュボードに確認画面が表示され、プロバイダー設定にも理由が表示されます。
+特定のモデルには `providers.vllm` に `"modelAdapters": { "org/model": "openai-responses" }` を追加します。
+`org/model` は上流サーバーのモデル一覧（通常は `/v1/models`）にある正確な ID に置き換えてください。
+Responses を既定にするには、`vllm-res` など別の ID でカスタムプロバイダーを作成し、`openai-responses` を選択します。
+カスタム ID にはローカルプリセットのネットワーク権限が引き継がれません。信頼できるローカルまたはプライベートネットワークの
+サーバーに接続する場合に限り、このプロバイダーに `"allowPrivateNetwork": true` を設定してください。
 
 ## すべての OpenAI 互換エンドポイント
 

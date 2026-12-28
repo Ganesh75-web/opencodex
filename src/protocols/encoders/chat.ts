@@ -1,3 +1,4 @@
+import { responsesExtraContentFromProviderMetadata } from "../../responses/provider-opaque-metadata";
 import { isProxyError, hasProxyErrorMessage } from "../../lib/client-error-body";
 import type { FailureVerdictSink } from "../../chat/failure-verdict";
 import { ownedChatErrorResponse } from "../../chat/outbound";
@@ -31,6 +32,7 @@ import {
 import {
   encodeAdapterEventStream,
   type AdapterEventEncodeOptions,
+  encoderOriginalErrorEvidence,
   type ClientFrameSink,
   type ClientWireWriter,
 } from "./adapter-events";
@@ -44,9 +46,12 @@ export interface ChatCompletionEncodeOptions extends AdapterEventEncodeOptions {
   model: string;
   failureVerdictSink?: FailureVerdictSink;
   proxyErrorContext?: object;
+  /** The client set `stream_options.include_usage`: a failed terminal's usage precedes its error frame. */
+  includeUsage?: boolean;
 }
 
-function createChatCompletionWriter(sink: ClientFrameSink, model: string, failureVerdictSink?: FailureVerdictSink, proxyErrorContext?: object): ClientWireWriter {
+function createChatCompletionWriter(sink: ClientFrameSink, model: string, failureVerdictSink?: FailureVerdictSink, proxyErrorContext?: object,
+  includeUsage = false): ClientWireWriter {
   const id = completionId();
   const created = Math.floor(Date.now() / 1000);
   let started = false;
@@ -109,7 +114,7 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
     frame.choices = [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }];
     emit(frame);
   };
-  const emitToolCall = (toolIndex: number, callId: string, name: string, args: string) => {
+  const emitToolCall = (toolIndex: number, callId: string, name: string, args: string, extra?: Record<string, unknown>) => {
     if (!callId || emittedToolIndexes.has(toolIndex)) return;
     emittedToolIndexes.add(toolIndex);
     ensureRole();
@@ -122,6 +127,7 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
           id: callId,
           type: "function",
           function: { name, arguments: args },
+          ...(extra ?? {}),
         }],
       },
       finish_reason: null,
@@ -148,8 +154,16 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
     sink.emitBatch(batch);
     terminated = true;
   };
-  const fail = (message: string, details?: ChatCompletionsStreamFailure) => {
+  const fail = (message: string, details?: ChatCompletionsStreamFailure, usage?: Rec | null) => {
     if (terminated) return;
+    // As the converter: the failed terminal's usage rides its own chunk before the error frame.
+    if (includeUsage && usage) {
+      try {
+        const frame = chunkBase(id, model, created);
+        frame.usage = chatCompletionsUsage(usage);
+        emit(frame);
+      } catch { /* the error frame below still ends the stream */ }
+    }
     terminated = true;
     failed = true;
     // A real error event, then an abnormal close without [DONE].
@@ -157,7 +171,7 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
     try {
       if (bounded) sink.emitBounded(dataFrame(payload));
       else sink.emit(dataFrame(payload), { terminal: true });
-      if (failureVerdictSink) { failureVerdictSink.verdict = verdict; failureVerdictSink.contract = details?.contract; failureVerdictSink.proxyAuthored = details?.proxyAuthored; }
+      if (failureVerdictSink) { failureVerdictSink.verdict = verdict; failureVerdictSink.contract = details?.contract; failureVerdictSink.proxyAuthored = details?.proxyAuthored; failureVerdictSink.replayVeto = details?.replayVeto; }
     } catch {
       /* the converter drops an unadmittable error frame the same way */
     }
@@ -228,7 +242,8 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
       toolIndexByItemId.set(call.itemId, toolIndex);
       if (call.name) toolNameByIndex.set(toolIndex, call.name);
       // The completed arguments are never empty ("{}" at least), so they win over the stream.
-      emitToolCall(toolIndex, call.callId, call.name || toolNameByIndex.get(toolIndex) || "", call.arguments);
+      emitToolCall(toolIndex, call.callId, call.name || toolNameByIndex.get(toolIndex) || "", call.arguments,
+        responsesExtraContentFromProviderMetadata(call.providerMetadata));
     },
     webSearchDone() { /* server-side search has no Chat representation */ },
     terminal(terminal) {
@@ -241,13 +256,22 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
         if ("finishReason" in outcome) {
           finish(outcome.finishReason, terminal.usageOnWire ? responsesUsage(terminal.usage) : null);
         } else {
-          fail(outcome.originalFailMessage, { contract: "stream_incomplete",
-            proxyAuthored: isProxyError(terminal) });
+          const explicitVeto = terminal.incomplete?.retryable === false || terminal.retryable === false;
+          fail(outcome.originalFailMessage, {
+            contract: outcome.contract ?? "stream_incomplete",
+            ...(outcome.code ? { code: outcome.code } : {}),
+            ...(outcome.type ? { type: outcome.type } : {}),
+            ...(outcome.status ? { status: outcome.status } : {}),
+            ...(explicitVeto ? { replayVeto: "preserve_error" as const } : {}),
+            proxyAuthored: isProxyError(terminal),
+          }, terminal.usageOnWire ? responsesUsage(terminal.usage) : null);
         }
         return;
       }
-      const failure = chatCompletionsFailedResponse((terminal.error ?? {}) as unknown as Rec);
-      fail(failure.message, { ...failure.details, proxyAuthored: hasProxyErrorMessage(proxyErrorContext, failure.message, failure.details) });
+      const failure = chatCompletionsFailedResponse((terminal.error ?? {}) as unknown as Rec, terminal.retryable,
+        encoderOriginalErrorEvidence(terminal)?.status, proxyErrorContext);
+      fail(failure.message, { ...failure.details, proxyAuthored: hasProxyErrorMessage(proxyErrorContext, failure.message, failure.details) },
+        terminal.usageOnWire ? responsesUsage(terminal.usage) : null);
     },
     overflow() {
       fail("upstream translation buffer exceeded the safe limit", {
@@ -265,7 +289,8 @@ export function encodeChatCompletionSse(
   events: AsyncIterable<AdapterEvent>,
   options: ChatCompletionEncodeOptions,
 ): ReadableStream<Uint8Array> {
-  return encodeAdapterEventStream(events, sink => createChatCompletionWriter(sink, options.model, options.failureVerdictSink, options.proxyErrorContext), options);
+  return encodeAdapterEventStream(events, sink => createChatCompletionWriter(sink, options.model, options.failureVerdictSink, options.proxyErrorContext,
+    options.includeUsage), options);
 }
 
 /**
@@ -287,7 +312,7 @@ export async function collectChatCompletionResponse(
     });
   } catch (err) {
     if (isChatCompletionsStreamError(err)) {
-      return ownedChatErrorResponse(err.status, err.message, err.type, err.code, failureVerdictSink?.contract, failureVerdictSink?.proxyAuthored);
+      return ownedChatErrorResponse(err.status, err.message, err.type, err.code, failureVerdictSink?.contract, failureVerdictSink?.proxyAuthored, failureVerdictSink?.replayVeto);
     }
     return ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error");
   }

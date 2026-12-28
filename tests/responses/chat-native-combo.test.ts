@@ -12,7 +12,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleChatCompletions } from "../../src/server/chat-completions";
-import { getRequestLogEntries } from "../../src/server/request-log";
+import { createComboProtocolLanes, dispatchNativeComboChild } from "../../src/server/responses/core-combo-native";
+import { createInferenceSendBudget } from "../../src/server/inference/context";
+import { createProtocolEnvelope } from "../../src/protocols/envelope";
+import { routeConcreteModel } from "../../src/router";
+import { beginRequestAttempt, getRequestLogEntries } from "../../src/server/request-log";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
@@ -23,6 +27,7 @@ import { resetProviderRequestPacingForTest } from "../../src/providers/request-p
 import { chatErrorStream, chatStream, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { createTestTranslatorBudget } from "../helpers/translator-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import {
   ADVISOR_ADMISSION_SCOPE_HEADER,
@@ -173,6 +178,140 @@ async function send(config: OcxConfig, body: Rec, options: {
 }
 
 describe("native Chat candidates in a combo", () => {
+  test("union Chat ingress keeps inline audio and dispatches to its audio member", async () => {
+    const text = upstream(() => twoChoiceCompletion());
+    const audio = upstream(() => twoChoiceCompletion());
+    const config = comboConfig({
+      a: provider("openai-chat", text.baseUrl, { inputModalities: ["text"] }),
+      b: provider("openai-chat", audio.baseUrl, { inputModalities: ["text", "audio"] }),
+    }, [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }], NATIVE_ON);
+    config.combos!.pair!.capabilityPolicy = "union";
+    const part = { type: "input_audio", input_audio: { data: "AA==", format: "wav" } };
+    const messages = [{ role: "user", content: [part] }];
+    const { response, rows } = await send(config, { stream: false, messages });
+    expect(response.status).toBe(200);
+    expect(text.bodies).toHaveLength(0);
+    expect(audio.bodies).toHaveLength(1);
+    expect(audio.bodies[0]!.messages).toEqual(messages);
+    expect(rows[0]!.protocolTrace!.attempts![0]!.mode).toBe("native");
+  });
+
+  test.each([false, true])("union image uses a native member or rejects when vision auth is missing (metered=%s)", async metered => {
+    const blind = upstream(() => chatStream("blind"));
+    const image = upstream(() => twoChoiceCompletion());
+    const config = comboConfig({
+      a: provider("openai-chat", blind.baseUrl, { inputModalities: ["text"] }),
+      b: provider("openai-chat", image.baseUrl, { inputModalities: ["text", "image"] }),
+    }, [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }], NATIVE_ON);
+    config.visionSidecar = { enabled: true, backend: "openai" };
+    config.combos!.pair!.capabilityPolicy = "union";
+    config.combos!.pair!.onUnservable = "reject";
+    config.combos!.pair!.targets[1]!.metered = metered;
+    const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }];
+    const { response } = await send(config, { stream: false, messages });
+    expect(response.status).toBe(metered ? 400 : 200);
+    expect(blind.bodies).toHaveLength(0);
+    expect(image.bodies).toHaveLength(metered ? 0 : 1);
+    if (!metered) expect(image.bodies[0]!.messages).toEqual(messages);
+  });
+
+  test.each(["native", "reject", "degrade"] as const)("union handles failed required descriptions with %s", async outcome => {
+    const blind = upstream(() => chatStream("blind"));
+    const image = upstream(() => twoChoiceCompletion());
+    const helper = upstream(() => Response.json({ error: { message: "fixture describe failure" } }, { status: 502 }));
+    const config = comboConfig({
+      a: provider("openai-chat", blind.baseUrl, { inputModalities: ["text"] }),
+      b: provider("openai-chat", image.baseUrl, { inputModalities: ["text", "image"] }),
+      helper: provider("openai-chat", helper.baseUrl, { inputModalities: ["text", "image"] }),
+    }, [{ provider: "a", model: "m1" }, ...(outcome === "native" ? [{ provider: "b", model: "m2" }] : [])], NATIVE_ON);
+    config.port = Number(new URL(helper.baseUrl).port);
+    config.visionSidecar = { enabled: true, backend: "routed", model: "helper/vlm" };
+    config.combos!.pair!.capabilityPolicy = "union";
+    config.combos!.pair!.onUnservable = outcome === "degrade" ? "degrade" : "reject";
+    const url = "data:image/png;base64,AA==";
+    const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }];
+    const { response, text } = await send(config, { stream: false, messages });
+    expect(helper.bodies).toHaveLength(1);
+    expect(response.status, text).toBe(outcome === "reject" ? 400 : 200);
+    expect(blind.bodies).toHaveLength(outcome === "degrade" ? 1 : 0);
+    expect(image.bodies).toHaveLength(outcome === "native" ? 1 : 0);
+    if (outcome === "native") expect(image.bodies[0]!.messages).toEqual(messages);
+    if (outcome === "reject") expect(text).toContain("No target of this combo can accept image input");
+    if (outcome === "degrade") {
+      expect(JSON.stringify(blind.bodies[0])).toContain("omitted");
+      expect(JSON.stringify(blind.bodies[0])).not.toContain(url);
+    }
+  });
+
+  test.each([["empty", []], ["unknown", undefined]] as const)("native adaptive Chat strips unsupported effort controls with ladder %s", (_label, ladder) => {
+    const target = { provider: "a", model: "m1" };
+    const config = comboConfig({
+      a: provider("openai-chat", "http://127.0.0.1:9/v1", { reasoningEfforts: ladder ? [...ladder] : undefined }),
+    }, [target], NATIVE_ON);
+    config.combos!.pair!.capabilityPolicy = "union";
+    config.combos!.pair!.reasoningEffortMode = "adaptive";
+    const originalBody = {
+      model: "combo/pair", messages: MESSAGES, stream: false,
+      reasoning_effort: "high", reasoning: { effort: "high", summary: "auto" },
+      thinking_budget: 1_024, thinking: { type: "enabled", budget_tokens: 1_024 },
+    };
+    const req = new Request("http://localhost/v1/chat/completions");
+    const logCtx = { model: "combo/pair", provider: "combo" };
+    const translatorBudget = createTestTranslatorBudget();
+    try {
+      const envelope = createProtocolEnvelope({ inbound: "chat", body: originalBody, translatorBudget });
+      const lanes = createComboProtocolLanes({
+        source: { inbound: "chat", envelope, dispatchNativeChild: async () => { throw new Error("planning only"); } },
+        req, logCtx, config, admissionScope: undefined, comboId: "pair", targets: [target],
+      });
+      const plan = lanes?.nativeChild(target, routeConcreteModel(config, "a/m1"),
+        createInferenceSendBudget(req, logCtx), undefined, false);
+      expect(plan?.body.reasoning).toEqual({ summary: "auto" });
+      for (const field of ["reasoning_effort", "thinking_budget", "thinking"]) {
+        expect(plan?.body).not.toHaveProperty(field);
+      }
+      expect(originalBody.reasoning.effort).toBe("high");
+    } finally {
+      translatorBudget.dispose();
+    }
+  });
+
+  test.each([
+    [{ reasoning_effort: "xhigh" }],
+    [{ reasoning: { effort: "xhigh" } }],
+  ])("union/adaptive clamps native caller effort from %j", async effort => {
+    const a = upstream(() => twoChoiceCompletion());
+    const config = comboConfig({ a: provider("openai-chat", a.baseUrl, { reasoningEfforts: ["low", "high"] }) },
+      [{ provider: "a", model: "m1" }], NATIVE_ON);
+    config.combos!.pair!.capabilityPolicy = "union";
+    config.combos!.pair!.reasoningEffortMode = "adaptive";
+    const { response, rows } = await send(config, { stream: false, ...effort });
+    expect(response.status).toBe(200);
+    expect(rows[0]!.protocolTrace!.attempts![0]!.mode).toBe("native");
+    expect(a.bodies).toHaveLength(1);
+    expect(a.bodies[0]!.reasoning_effort).toBe("high");
+  });
+
+  test("union image degradation only considers targets with metered consent", async () => {
+    const text = upstream(() => chatStream("degraded"));
+    const image = upstream(() => chatStream("metered"));
+    const config = comboConfig({
+      a: provider("openai-chat", text.baseUrl, { modelCapabilities: { m1: { inputModalities: ["text"] } } }),
+      b: provider("openai-chat", image.baseUrl, { modelCapabilities: { m2: { inputModalities: ["text", "image"] } } }),
+    }, [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }]);
+    config.combos!.pair!.capabilityPolicy = "union";
+    config.combos!.pair!.targets[1]!.metered = true;
+    config.visionSidecar = { enabled: false };
+    const { response } = await send(config, {
+      stream: false,
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }],
+    });
+    expect(response.status).toBe(200);
+    expect(text.bodies).toHaveLength(1);
+    expect(JSON.stringify(text.bodies[0])).not.toContain("data:image");
+    expect(image.bodies).toHaveLength(0);
+  });
+
   test("distributed 401 recovery stays bounded and avoids the failed key on subsequent requests", async () => {
     const keys: string[] = [];
     const a = upstream((_body, hit, headers) => {
@@ -218,6 +357,23 @@ describe("native Chat candidates in a combo", () => {
       inbound: "chat", mode: "native", requestPath: ["chat", "chat"],
       attempts: [{ ordinal: 1, mode: "native", requestPath: ["chat", "chat"] }],
     });
+  });
+
+  test("a code-only replay refusal from a native Chat child stops before the backup", async () => {
+    const first = upstream(() => Response.json({ error: { code: "upstream_response_refused" } }, { status: 403 }));
+    const backup = upstream(() => responsesStream("backup"));
+    const config = comboConfig(
+      { a: provider("openai-chat", first.baseUrl), b: provider("openai-responses", backup.baseUrl) },
+      [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }],
+      NATIVE_ON,
+    );
+    const { response, text, rows } = await send(config, { stream: false });
+    expect(first.bodies).toHaveLength(1);
+    expect(backup.bodies).toHaveLength(0);
+    expect(rows[0]?.protocolTrace?.attempts).toMatchObject([{ mode: "native", requestPath: ["chat", "chat"] }]);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(text).error.code).toBe("upstream_response_refused");
   });
 
   test("native combo plaintext reasoning replay follows admission without changing parent callbacks", async () => {
@@ -350,6 +506,76 @@ describe("native Chat candidates in a combo", () => {
         { ordinal: 2, requestPath: ["chat", "responses"] },
       ],
     });
+  });
+
+  for (const model of ["a/m1", "combo/pair"]) test(`explicit Auto on native Chat stays Standard under forced Fast (${model})`, async () => {
+    const server = upstream(() => twoChoiceCompletion());
+    const config = comboConfig({
+      a: provider("openai-chat", server.baseUrl, { supportsServiceTier: true, chatServiceTier: true }),
+    }, [{ provider: "a", model: "m1" }], NATIVE_ON);
+    config.fastMode = true;
+    config.combos!.pair!.targets[0]!.speedTiers = ["fast"];
+    for (const enabled of [false, true]) {
+      config.autoSpeed = { enabled };
+      const { response, text, rows } = await send(config, { model, stream: false, service_tier: " AuTo " });
+      expect(response.status, text).toBe(200);
+      expect(JSON.parse(text).choices).toHaveLength(2);
+      expect(server.bodies.at(-1)?.service_tier).toBe(enabled ? undefined : "priority");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.attempts?.[0]?.tierOutcome?.jevQuotaPacing?.sentTier).toBe(enabled ? "standard" : undefined);
+      expect(rows[0]!.tierOutcome?.jevQuotaPacing?.sentTier).toBe(enabled ? "standard" : undefined);
+    }
+  });
+
+  test("a throwing Auto Chat child returns the one-copy budget before the next target", async () => {
+    const targets = [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }];
+    const adapter = provider("openai-chat", "http://127.0.0.1:9/v1");
+    const config = comboConfig({ a: adapter, b: { ...adapter } }, targets, NATIVE_ON);
+    config.autoSpeed = { enabled: true };
+    const body = { model: "combo/pair", messages: MESSAGES, service_tier: "auto", stream: false };
+    const bytes = Buffer.byteLength(JSON.stringify(body));
+    const translatorBudget = createTestTranslatorBudget({ maxTurnBytes: bytes });
+    const envelope = createProtocolEnvelope({ inbound: "chat", body, translatorBudget });
+    const source = { inbound: "chat" as const, envelope, dispatchNativeChild: async () => { throw new Error("child failed"); } };
+    const req = new Request("http://localhost/v1/chat/completions");
+    const logCtx = { model: body.model, provider: "combo" };
+    const lanes = createComboProtocolLanes({ source, req, logCtx, config, admissionScope: undefined, comboId: "pair", targets })!;
+    const budget = createInferenceSendBudget(req, logCtx);
+    const plan = lanes.nativeChild(targets[0]!, routeConcreteModel(config, "a/m1"), budget, undefined, false)!;
+    expect(plan.body).not.toHaveProperty("service_tier");
+    expect(translatorBudget.snapshot().currentBytes).toBe(bytes);
+    await expect(dispatchNativeComboChild({
+      source, plan, logCtx, childLog: { model: "", provider: "" },
+      attempt: beginRequestAttempt(1, "a", "m1", "openai-chat"), startedAt: Date.now(),
+      onFirstOutput: () => {}, callbacks: { onTerminal: () => {}, onCancel: () => {}, onResponseComplete: () => {} },
+    })).rejects.toThrow("child failed");
+    expect(translatorBudget.snapshot().currentBytes).toBe(0);
+    const next = lanes.nativeChild(targets[1]!, routeConcreteModel(config, "b/m2"), budget, undefined, false)!;
+    expect(next.body.model).toBe("b/m2");
+    expect(next.quotaPacing?.sentTier).toBe("standard");
+    expect(body).toMatchObject({ model: "combo/pair", service_tier: "auto" });
+    envelope.releaseBody(next.body);
+    expect(translatorBudget.snapshot().currentBytes).toBe(0);
+  });
+
+  test("Chat's native Combo lane sends its approved tier on the primary and standard on fallback", async () => {
+    const primary = upstream(() => Response.json({ error: { message: "fixture rate limit", code: "rate_limit_exceeded" } }, { status: 429 }));
+    const backup = upstream(() => twoChoiceCompletion());
+    const tierSupport = { supportsServiceTier: true, chatServiceTier: true };
+    const config = comboConfig({
+      a: provider("openai-chat", primary.baseUrl, tierSupport),
+      b: provider("openai-chat", backup.baseUrl, tierSupport),
+    }, [
+      { provider: "a", model: "m1" },
+      { provider: "b", model: "m2" },
+    ], NATIVE_ON);
+    config.combos!.pair!.targets[0]!.speedTiers = ["fast"];
+    const { response, text } = await send(config, { stream: false, service_tier: "priority" });
+    expect(response.status, text).toBe(200);
+    expect(JSON.parse(text).choices).toHaveLength(2);
+    expect(primary.bodies.map(body => body.service_tier)).toEqual(["priority"]);
+    expect(backup.bodies).toHaveLength(1);
+    expect(backup.bodies[0]).not.toHaveProperty("service_tier");
   });
 
   test("Chat reasoning intent survives an empty-ladder first target and reaches failover", async () => {

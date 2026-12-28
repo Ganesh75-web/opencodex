@@ -1,4 +1,7 @@
-import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
+import { sealCredentialRefusal } from "./credential-recovery-attempt";
+import { recordSessionInspectorPayload, wrapSessionInspectorResponse } from "../session-inspector/request-log-hook";
+import { retainAdapterFailureResponse } from "./responses/image-context-recovery";
+import { recordSyntheticReplayRefusal, recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import { normalizeNativeChatContent } from "../adapters/openai-chat/native-content";
 import { attachComboFailureEvidence, ownedChatErrorPayload, type ClientErrorContract } from "../lib/client-error-body";
 import type { FailureVerdictSink } from "../chat/failure-verdict";
@@ -7,7 +10,8 @@ import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/a
 import { createPhysicalSendReporter } from "../lib/request-execution-budget";
 import { createInferenceSendBudget } from "./inference/context";
 import { observeAdvisorNativeReasoning } from "./inference/advisor-diagnostics";
-import { buildOpenAIChatPassthroughRequest, createOpenAIChatAdapter } from "../adapters/openai-chat";
+import { buildOpenAIChatPassthroughRequest, createOpenAIChatAdapter, stripBracketedModelSuffix } from "../adapters/openai-chat";
+import { affinityLaneFromRequest } from "./request-log-conversation";
 import type { AdapterRequest, ProviderAdapter } from "../adapters/base";
 import { isNativeChatRouteEligible } from "./chat-native-eligibility";
 import {
@@ -17,8 +21,9 @@ import {
   collectChatCompletion,
   isChatCompletionsStreamError,
 } from "../chat/outbound";
-import { applyChatEffortCap, chatCollabSurface, effortCapAppliesTo, resolvePinnedEffort, supportedLadderFor } from "./effort-policy";
-import { mapReasoningEffort } from "../reasoning-effort";
+import { applyChatEffortCap, chatCollabSurface, effortCapAppliesTo, resolvePinnedEffort, supportedLadderFor, supportsPersistent } from "./effort-policy";
+import { isNewReasoningLevel, isPersistentReasoningEffort, mapReasoningEffort } from "../reasoning-effort";
+import { newReasoningLevelVerdict } from "./new-reasoning-level";
 import {
   classifyError,
   cyberPolicyErrorType,
@@ -38,13 +43,18 @@ import {
   applyUpstreamRecoveryInit,
   fetchWithResetRetry,
   fetchWithTransientRetry,
-  isNonReplayableResponse, isSameTargetRetryHold,
-  isReplayRefusalCode,
+  carryReplayRefusal, carryReplayRefusalToClient, hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isSameTargetRetryHold,
   isReplayRefusalResponse,
+  hasExplicitClientReplayVeto,
+  observedReplayRefusalCode,
+  replayRefusalBodyVerdict,
+  replayRefusalProviderErrorVerdict,
+  requireClientReplayVeto,
+  projectReplayRefusal,
   prepareSameTarget429Wait,
-  REPLAY_REFUSAL_CLIENT_HEADERS,
-  REPLAY_REFUSED_STATUS,
-  retainReplayRefusal,
+  REPLAY_REFUSAL_MESSAGE,
+  replayRefusalClientHeaders,
+  replayRefusedStatus,
   SendBudgetExhaustedError, errorDestinationLabel,
   TRANSIENT_RETRY_MAX_ATTEMPTS,
   UpstreamRetryEvidenceError,
@@ -57,34 +67,43 @@ import { authorizeResendForRecovery } from "../lib/request-resend-gate";
 import { ambiguousResendAllowanceFor, selfContainedChatBody } from "./responses/reset-replay";
 import {
   hasKeyPoolFailover,
+  readQuotaResetAt,
+  QueuedMistralKeysExhaustedError,
+  reselectQueuedMistralKey,
   selectProactiveApiKeyTransport,
   rateLimitRetryDelayMs,
   rateLimitRetryPolicyFor,
   rotateProviderTransportOn429,
   rotateProviderTransportOn401,
+  rotateProviderTransportOnConcurrentLimit,
+  rotateProviderTransportOnMistralKeyScope,
   transientRetryPolicyFor,
 } from "../providers/key-failover";
+import { mistralKeyScopeRefusalResponse } from "../providers/mistral-key-scope-refusal";
 import { fastPolicyForModel } from "../providers/service-tier";
 import { RequestPacingQueueOverloadError } from "../providers/request-pacing";
 import { stampApiKeyAccountLabel } from "../providers/label";
-import { distributedKeyPhysicalFetch, distributedKeyResponseOwner } from "../providers/api-key-response-ownership";
+import { distributedKeyPhysicalFetch, distributedKeyResponseOwner, recordDistributedResponseFailure } from "../providers/api-key-response-ownership";
+import { passiveKeyPhysicalFetch } from "../providers/passive-key-observation";
 import { isProviderApiKeyPaused, ProviderApiKeyPausedError } from "../providers/api-key-pause";
-import { providerApiKeySelectionIsCurrent, resolveCurrentProviderApiKeyTransport } from "../providers/api-key-selection";
+import { providerAffinityGenerationIsCurrent, providerApiKeySelectionIsCurrent, resolveCurrentProviderApiKeyTransport } from "../providers/api-key-selection";
+import { isXaiGrokOAuth, isXaiLegacyPrivacyError, xaiPrivacyModeRefusal } from "../providers/xai-privacy-mode";
 import type { OcxProviderTransport } from "../providers/xai-transport";
 import type { RouteResult } from "../router";
-import type { OcxConfig, OcxProviderConfig } from "../types";
+import type { OcxComboSpeedTier, OcxConfig, OcxProviderConfig } from "../types";
+import { comboBlocksSpeedTier, routeComboSpeedTiers } from "../combos/speed";
 import { fetchWithHeaderTimeout, physicalSendObserverInit, providerFetch, safeHostLabel, sendWithConnectionPolicy } from "./responses/fetch-helpers";
+import { adoptAttemptWire } from "./responses/attempt-wire-marks";
 import { isLocalUpstream } from "../lib/local-upstream";
 import { resolveConnectTimeoutMs, resolveJsonBodyReadTimeoutMs } from "../stall-timeout";
 import { linkAbortSignal } from "./responses";
 import {
   noteProviderAttemptSend,
-  recordKeyAttemptFailure,
   recordKeyWireAttemptUsage,
   recordFirstOutput,
-  recordAttemptCredentialSource,
   type RequestLogContext,
 } from "./request-log";
+import { recordKeyAttemptFailure } from "./request-log-key-failure";
 import { chatResponseHasUndeclaredToolCalls, UNDECLARED_CHAT_TOOL_MESSAGE, jsonCompletionSse, nativeChatSse, structuredError, usageFromChat } from "./chat-native-sse";
 import { beginInferenceAttempt, type InferenceAttempt } from "./inference/attempt";
 import { createFinalRequestLog } from "./inference/final-log";
@@ -92,10 +111,12 @@ import { registerTurn, unregisterTurn } from "./lifecycle";
 import { attachRequestSpendTracker } from "./responses/request-spend";
 import { workflowRefusalResponse, workflowSendCeilingRefusalResponse } from "./workflow-refusal";
 import type { ComboProtocolSource } from "./responses/core-combo-native";
+import { nativeAutoSendObserver, prepareNativeAutoSpeed } from "./native-auto-speed";
 import type { ProtocolEnvelope } from "../protocols/envelope";
 import { protocolTraceSuppressed } from "../protocols/trace";
 import { nativeChatReplayScope, bindNativeChatReplayScope, nativeChatReasoningCapture } from "./chat-native-reasoning";
 import { resolveMistralTransport } from "../providers/mistral-transport";
+import { runInTurnReplayIngress } from "../lib/turn-replay-gate";
 
 export { isNativeChatRouteEligible, nativeChatDeclineReason } from "./chat-native-eligibility";
 
@@ -148,10 +169,18 @@ function normalizePinnedChatEffort(options: HandleNativeChatOptions): void {
   logCtx.requestedEffort = from;
   // Compaction is normally excluded by native-route eligibility; preserve that boundary here too.
   const compaction = chatBody.compaction_trigger !== undefined;
-  const pinned = !compaction
+  // Codex Persistent ("persistent" or its wire value "disabled") is never forwarded raw. A route that
+  // can run it keeps the caller's choice over an operator pin; any other route gets a standard rung.
+  const persistent = isPersistentReasoningEffort(from);
+  const pinned = !compaction && !(persistent && supportsPersistent(route))
     ? resolvePinnedEffort(route, selector, config)
     : undefined;
-  let normalizeForWire = false;
+  let normalizeForWire = persistent;
+  // A level this target does not list is left out, as on the Responses route (#10031).
+  if (from !== undefined && isNewReasoningLevel(from) && newReasoningLevelVerdict(route, config, from) === "not-listed") {
+    delete chatBody.reasoning_effort;
+    logCtx.requestedEffort = `${from}->none`;
+  }
   if (pinned !== undefined) {
     logCtx.requestedEffort = from ? `${from}->${pinned}` : pinned;
     if (pinned === "none") delete chatBody.reasoning_effort;
@@ -205,6 +234,7 @@ export type NativeChatFinishLog = (
 ) => void;
 
 export interface NativeChatExecution extends HandleNativeChatOptions {
+  comboSpeedTiers?: readonly OcxComboSpeedTier[];
   finishLog: NativeChatFinishLog;
   /**
    * A combo child's per-target budget (PF-07). With it the attempt opens no spend tracker of its
@@ -217,6 +247,7 @@ export interface NativeChatExecution extends HandleNativeChatOptions {
   comboDispatchPermit?: SingleUseDispatchPermit;
   /** The shared observer records a Combo child's refusal on its parent's context. */
   workflowRefusalContext?: Pick<RequestLogContext, "localTerminalReason">;
+  onWireSend?: () => void;
   /** Replaces the request-relative first-output mark; a combo child records its own. */
   onFirstOutput?: () => void;
   /** The lease a streamed body holds; defaults to `logIds.turnAdmissionLease`. */
@@ -233,7 +264,12 @@ export interface NativeChatExecution extends HandleNativeChatOptions {
  * The native Chat ingress: opens the attempt on the request's log context and owns the
  * request's final log row, then runs the attempt.
  */
-export async function handleNativeChatCompletions(options: HandleNativeChatOptions): Promise<Response> {
+export function handleNativeChatCompletions(options: HandleNativeChatOptions): Promise<Response> {
+  // One replay seal for every send of this logical request (src/lib/turn-replay-gate.ts).
+  return runInTurnReplayIngress(() => handleNativeChatCompletionsInTurn(options));
+}
+
+async function handleNativeChatCompletionsInTurn(options: HandleNativeChatOptions): Promise<Response> {
   const { logCtx, logIds, route } = options;
   if (!protocolTraceSuppressed(logCtx)) logCtx.inboundProtocol = "chat";
   const attemptHandle = beginInferenceAttempt(logCtx, {
@@ -283,7 +319,9 @@ export function createNativeChatComboSource(input: {
       finishLog: child.finishLog,
       sendBudget: child.sendBudget,
       comboDispatchPermit: child.comboDispatchPermit,
+      comboSpeedTiers: child.comboSpeedTiers,
       workflowRefusalContext: input.workflowRefusalContext,
+      onWireSend: child.onWireSend,
       onFirstOutput: child.onFirstOutput,
       ...(child.turnAdmissionLease ? { turnAdmissionLease: child.turnAdmissionLease } : {}),
       ...(input.admission ? { admission: input.admission } : {}),
@@ -331,6 +369,8 @@ export async function runNativeChatAttempt(
   logCtx.requestedServiceTier = typeof execution.chatBody.service_tier === "string"
     ? execution.chatBody.service_tier
     : undefined;
+  const auto = prepareNativeAutoSpeed(config, execution.chatBody);
+  const onWireSend = execution.onWireSend ?? nativeAutoSendObserver(attempt, auto?.report);
 
   const upstream = new AbortController();
   const cleanupAbort = linkAbortSignal(upstream, req.signal);
@@ -358,7 +398,10 @@ export async function runNativeChatAttempt(
   // Transport variant: the bare picker answers with the persisted row, which for a built-in
   // provider carries no adapter id or base URL until routedProviderConfig backfills it.
   try {
-    const proactiveKeyProvider = selectProactiveApiKeyTransport(config, route.providerName, route.provider);
+    const affinityLane = affinityLaneFromRequest(req, logCtx, config, execution.admission ?? logIds?.admission);
+    if (affinityLane) logCtx.affinityLane = affinityLane;
+    const chatMessages = Array.isArray(execution.chatBody.messages) ? execution.chatBody.messages : [];
+    const proactiveKeyProvider = selectProactiveApiKeyTransport(config, route.providerName, route.provider, undefined, Date.now(), { lane: affinityLane, model: route.modelId, log: logCtx, continuation: (chatMessages.at(-1) as { role?: unknown } | undefined)?.role === "tool" });
     if (proactiveKeyProvider) route.provider = proactiveKeyProvider;
     if (isProviderApiKeyPaused(route.provider)) throw new ProviderApiKeyPausedError();
   } catch (error) {
@@ -367,6 +410,7 @@ export async function runNativeChatAttempt(
       return failLocal(403, error.message, "permission_error");
     }
     if (!(error instanceof RequestPacingQueueOverloadError)) throw error;
+    logCtx.terminalSource = "synthetic";
     const refusal = failLocal(429, error.message, "rate_limit_error");
     const advice = formatClientRetryAfter(error.retryAfterSeconds);
     if (advice !== undefined) refusal.headers.set("Retry-After", advice);
@@ -379,8 +423,8 @@ export async function runNativeChatAttempt(
   const physicalBudget = sendBudget ?? createInferenceSendBudget(req, logCtx);
   let activeAdapter: ProviderAdapter = createOpenAIChatAdapter(activeProvider);
   let activeRequest: AdapterRequest;
-  const replayScope = nativeChatReplayScope(req.headers,
-    resolveContextPrincipal(req, config, execution.admission ?? logIds?.admission));
+  const clientPrincipalId = resolveContextPrincipal(req, config, execution.admission ?? logIds?.admission);
+  const replayScope = nativeChatReplayScope(req.headers, clientPrincipalId);
   let retainedRequestBytes = 0;
   const releaseRetainedRequest = () => {
     if (retainedRequestBytes === 0) return;
@@ -394,20 +438,40 @@ export async function runNativeChatAttempt(
   };
   const buildActiveRequest = () => {
     bindNativeChatReplayScope(replayScope, activeProvider, route.providerName, route.modelId);
-    recordAttemptCredentialSource(attempt, route.providerName, activeProvider, activeAdapter.name);
+    const fastPolicy = fastPolicyForModel(activeProvider, route.modelId, route.providerName, "chat");
+    const allowed = execution.comboSpeedTiers ?? routeComboSpeedTiers(config, route.combo, route.credentialDomainRewrite);
+    const callerTier = typeof execution.chatBody.service_tier === "string" ? execution.chatBody.service_tier : undefined;
+    const blocked = comboBlocksSpeedTier(allowed, config.fastMode, callerTier, fastPolicy);
+    const chatBody = auto?.body ?? (blocked ? { ...execution.chatBody } : execution.chatBody);
+    if (blocked) delete chatBody.service_tier;
     const request = buildOpenAIChatPassthroughRequest(
       activeProvider,
-      execution.chatBody,
+      chatBody,
       route.modelId,
       requestedStream,
-      fastPolicyForModel(activeProvider, route.modelId, route.providerName, "chat"),
-      config.fastMode,
+      fastPolicy,
+      blocked || auto ? false : config.fastMode,
       route.providerName,
       replayScope,
       undefined,
       translatorBudget,
+      req.headers,
+      clientPrincipalId,
     );
+    if (activeProvider.modelSuffixBracketStrip) {
+      const wireModel = stripBracketedModelSuffix(route.modelId);
+      if (wireModel !== route.modelId) logCtx.wireModel = wireModel;
+    }
     observeAdvisorNativeReasoning(req.headers, logCtx, request.body);
+    recordSessionInspectorPayload(logCtx, {
+      body: request.body,
+      headers: request.headers,
+      endpointUrl: request.url,
+      provider: route.providerName,
+      model: route.modelId,
+      wireFormatHint: "openai-chat",
+      payloadSource: "outbound",
+    });
     return request;
   };
   try {
@@ -488,6 +552,8 @@ export async function runNativeChatAttempt(
   };
 
   let responseOwnsDistributedKey = true;
+  let wireSends = 0;
+  const triedKeyPoolKeys = new Set<string>();
   const send = async (
     request: AdapterRequest,
     recovery?: "rate-limit-429" | "key-401" | "key-429" | UpstreamSendRecovery,
@@ -517,15 +583,21 @@ export async function runNativeChatAttempt(
           providerFetch(activeProvider, undefined, {
             providerName: route.providerName,
             modelId: route.modelId,
+            onWireSend,
             onPhysicalDispatch: comboReceipt
               ? () => { if (!physicalBudget.spendEnforced) settleNonEnforcedSend(request.url); }
               : undefined,
             dispatchOverride: async (_input, init, execute, reacquirePacing) => {
               for (let attempt = 0; !providerApiKeySelectionIsCurrent(config, route.providerName, activeProvider); attempt++) {
                 if (outputDelivered) throw new Error("Provider key selection is unavailable during the native Chat turn");
+                if (!providerAffinityGenerationIsCurrent(config, route.providerName, activeProvider)) throw new Error("Provider affinity selection is no longer available");
                 if (attempt >= 3) throw new Error("Provider key selection changed repeatedly before native Chat dispatch");
-                let current = resolveCurrentProviderApiKeyTransport(config, route.providerName, activeProvider);
-                if (!current && activeProvider.requestPacing?.enabled
+                const local = activeProvider._apiKeyAttempt?.requestLocal;
+                let current = local
+                  ? reselectQueuedMistralKey(config, route.providerName, activeProvider, triedKeyPoolKeys,
+                    typeof execution.chatBody.prompt_cache_key === "string" ? execution.chatBody.prompt_cache_key : undefined)
+                  : resolveCurrentProviderApiKeyTransport(config, route.providerName, activeProvider);
+                if (!local && !current && activeProvider.requestPacing?.enabled
                   && (activeProvider.requestPacing.keys || activeProvider.requestPacing.keySelection === "round-robin")) {
                   const fresh = resolveCurrentProviderApiKeyTransport(config, route.providerName, { ...activeProvider, _apiKeyAttempt: undefined });
                   if (fresh) current = selectProactiveApiKeyTransport(config, route.providerName, fresh) ?? fresh;
@@ -572,12 +644,11 @@ export async function runNativeChatAttempt(
                 // before the wire refunds the booking rather than charging it.
                 if (physicalBudget.spendEnforced) initialSendStarted = true;
                 else if (!comboReceipt) settleNonEnforcedSend(request.url);
-                noteProviderAttemptSend(logCtx, route.providerName, activeProvider, logCtx.usageLogInputTokens, transportRecovery ?? recovery);
                 // A reselected provider transport is still a physical send: the connection policy
                 // and manual-redirect ownership wrap the selected implementation (#4992).
                 const physicalFetch = ((input, physicalInit) => sendWithConnectionPolicy(
-                  distributedKeyPhysicalFetch((activeProvider as OcxProviderTransport).fetch ?? execute,
-                    route.providerName, activeProvider, request.url),
+                  passiveKeyPhysicalFetch(distributedKeyPhysicalFetch((activeProvider as OcxProviderTransport).fetch ?? execute,
+                    route.providerName, activeProvider, request.url), config, route.providerName, activeProvider),
                   String(input), physicalInit, { providerName: route.providerName, provider: activeProvider },
                 )) as typeof fetch;
                 localUpstream = isLocalUpstream(request.url);
@@ -585,12 +656,16 @@ export async function runNativeChatAttempt(
                   request.url,
                   applyUpstreamRecoveryInit({
                     ...init, method: request.method, headers, body: request.body,
-                    ...physicalSendObserverInit(observeAutoPause, request.url),
+                    ...physicalSendObserverInit(observeAutoPause, request.url, () => {
+                      wireSends++;
+                      noteProviderAttemptSend(logCtx, route.providerName, activeProvider, logCtx.usageLogInputTokens, transportRecovery ?? recovery);
+                    }),
                   }, transportRecovery),
                   init.signal ?? upstream.signal,
                   resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream }),
                   requestedStream, physicalFetch,
                 );
+                adoptAttemptWire(dispatched, logCtx);
               } finally {
                 try { if (physicalBudget.spendEnforced) spendReport(1); }
                 finally { spendReport.close?.(); }
@@ -606,9 +681,8 @@ export async function runNativeChatAttempt(
       // A replacement bought by an ambiguous reset is ONE send. Routing it back through a retry
       // helper would let that helper spend sends the operator allowance never granted, which is
       // the duplicated inference the allowance exists to bound.
-      if (singleShot) return await dispatch("connection-reset");
       const fetchWithPolicy = requestTransientPolicy ? fetchWithTransientRetry : fetchWithResetRetry;
-      return await fetchWithPolicy(
+      const response = singleShot ? await dispatch("connection-reset") : await fetchWithPolicy(
         dispatch,
         {
           abortSignal: upstream.signal,
@@ -621,6 +695,8 @@ export async function runNativeChatAttempt(
             : {}),
         },
       );
+      await hasUpstreamReplayRefusal(response, upstream.signal, { requireCompleteBody: true });
+      return response;
     } finally {
       request.releaseBodyObservation?.();
     }
@@ -633,11 +709,12 @@ export async function runNativeChatAttempt(
     let retries = 0;
     let autoPauseMoves = 0;
     for (;;) {
-      const priorResponse = response;
-      for (; wasAccountAutoPaused(response) && config.providers[route.providerName]?.apiKey && autoPauseMoves < 3 && transientSendAvailable(); autoPauseMoves++) {
+      let priorResponse = response;
+      for (; wasAccountAutoPaused(response) && !isAutomaticReplayBlocked(response) && config.providers[route.providerName]?.apiKey && autoPauseMoves < 3 && transientSendAvailable(); autoPauseMoves++) {
         const fresh = resolveCurrentProviderApiKeyTransport(config, route.providerName, { ...activeProvider, _apiKeyAttempt: undefined });
         const next = fresh && (selectProactiveApiKeyTransport(config, route.providerName, fresh) ?? fresh);
         if (!next) break;
+        sealCredentialRefusal(logCtx, response.status, "key-401");
         try { void response.body?.cancel().catch(() => {}); } catch { /* closed */ }
         activeProvider = next;
         stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
@@ -654,8 +731,8 @@ export async function runNativeChatAttempt(
       // limit: waiting and re-sending here is exactly the duplicate inference the refusal
       // exists to stop. It kept the same shape under the old 502 only because 502 never
       // matched this branch.
-      && !isNonReplayableResponse(response) && !isSameTargetRetryHold(response)
-      && retryPolicy
+      && !isAutomaticReplayBlocked(response) && !isSameTargetRetryHold(response)
+      && retryPolicy && providerAffinityGenerationIsCurrent(config, route.providerName, activeProvider)
       && retries < retryPolicy.attempts
       && transientSendAvailable()
     ) {
@@ -670,34 +747,73 @@ export async function runNativeChatAttempt(
     }
     // Same reason as above, plus a second one: rotating here would write a cooldown against
     // a key that rate-limited nothing, and that false signal outlives the request.
-    while ((response.status === 429 || (response.status === 401 && activeProvider._apiKeyAttempt?.distributed))
-      && responseOwnsDistributedKey && !isNonReplayableResponse(response) && hasKeyPoolFailover(activeProvider)) {
+    while ((response.status === 429 || (response.status === 403 && !wasAccountAutoPaused(response))
+      || (response.status === 401 && (activeProvider._apiKeyAttempt?.distributed || activeProvider._apiKeyAttempt?.requestLocal)))
+      && responseOwnsDistributedKey && !isAutomaticReplayBlocked(response) && hasKeyPoolFailover(activeProvider)) {
       const failureStatus = response.status;
-      const rotate = failureStatus === 401 ? rotateProviderTransportOn401 : rotateProviderTransportOn429;
-      const rotated = rotate(config, route.providerName, activeProvider, {
+      if (activeProvider.apiKey) triedKeyPoolKeys.add(activeProvider.apiKey);
+      let errorBody = "";
+      let quotaResetAt: number | undefined;
+      if (failureStatus !== 401) {
+        const peeked = await readQuotaResetAt(response, { signal: upstream.signal });
+        carryReplayRefusal(response, peeked.response);
+        if (response === priorResponse) priorResponse = peeked.response;
+        response = peeked.response;
+        errorBody = peeked.text;
+        quotaResetAt = peeked.at;
+      }
+      const keyOpts = {
         retryAfter: response.headers.get("retry-after"),
         now: Date.now(),
         attemptedKey: activeProvider.apiKey,
         attemptedSelection: activeProvider._apiKeyAttempt,
         promptCacheKey: typeof execution.chatBody.prompt_cache_key === "string" ? execution.chatBody.prompt_cache_key : undefined,
-      });
-      if (!rotated) break;
+        excludedKeys: triedKeyPoolKeys,
+      };
+      const rotated = failureStatus === 401
+        ? rotateProviderTransportOn401(config, route.providerName, activeProvider, keyOpts)
+        : failureStatus === 403
+          ? rotateProviderTransportOnConcurrentLimit(config, route.providerName, activeProvider, 403, errorBody, keyOpts)
+            ?? rotateProviderTransportOnMistralKeyScope(config, route.providerName, activeProvider, 403, errorBody, keyOpts)
+          : rotateProviderTransportOn429(config, route.providerName, activeProvider, {
+            ...keyOpts,
+            quotaResetAt,
+            errorBody,
+          });
+      if (!rotated || (rotated.apiKey && triedKeyPoolKeys.has(rotated.apiKey))) break;
       // Rotation also records the failed key's cooldown and persists the next healthy key.
       // Keep that bookkeeping when this request has spent its final send, but preserve the
       // terminal 429 body and do not dispatch with the replacement credential.
       if (!transientSendAvailable()) break;
-      try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
+      const recovery = failureStatus === 401 ? "key-401" : "key-429";
+      const refusedProvider = activeProvider, refusedAdapter = activeAdapter;
+      const refusal = rotated._apiKeyAttempt?.requestLocal
+        ? (await retainAdapterFailureResponse(response, upstream.signal)).response : undefined;
+      sealCredentialRefusal(logCtx, failureStatus, recovery);
+      if (!refusal) try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
       activeProvider = rotated;
       stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
       activeAdapter = createOpenAIChatAdapter(activeProvider);
       releaseRetainedRequest();
       activeRequest = buildActiveRequest();
       retainRequest(activeRequest);
-      response = await send(activeRequest, failureStatus === 401 ? "key-401" : "key-429");
+      const before = wireSends;
+      try { response = await send(activeRequest, recovery); }
+      catch (error) {
+        const cause = error instanceof UpstreamRetryEvidenceError ? error.cause : error;
+        if (!refusal || !(cause instanceof QueuedMistralKeysExhaustedError) || wireSends !== before
+          || req.signal.aborted || upstream.signal.aborted || outputDelivered) throw error;
+        activeProvider = refusedProvider;
+        activeAdapter = refusedAdapter;
+        stampApiKeyAccountLabel(logCtx, route.providerName, activeProvider);
+        response = refusal;
+        break;
+      }
     }
       if (response !== priorResponse && wasAccountAutoPaused(response)) continue;
       break;
     }
+    if (isAutomaticReplayBlocked(response)) recordDistributedResponseFailure(response, config, route.providerName, upstream.signal);
 
   } catch (error) {
     releaseRetainedRequest();
@@ -709,12 +825,14 @@ export async function runNativeChatAttempt(
       return failLocal(403, sendError.message, "permission_error");
     }
     if (sendError instanceof RequestPacingQueueOverloadError) {
+      logCtx.terminalSource = "synthetic";
       const refusal = failLocal(429, sendError.message, "rate_limit_error");
       const advice = formatClientRetryAfter(sendError.retryAfterSeconds);
       if (advice !== undefined) refusal.headers.set("Retry-After", advice);
       return refusal;
     }
     if (sendError instanceof SendBudgetExhaustedError) {
+      logCtx.terminalSource = "synthetic";
       const refusal = workflowSendCeilingRefusalResponse(logCtx, req.headers.get("x-codex-parent-thread-id")?.trim() || undefined,
         execution.workflowRefusalContext);
       if (refusal) { finishLog(429); return refusal; }
@@ -748,6 +866,24 @@ export async function runNativeChatAttempt(
       upstream.abort();
       return failLocal(499, "Client cancelled request", "client_cancelled");
     }
+    // A replay code or retained transport verdict determines the fixed client envelope.
+    const verdict = replayRefusalBodyVerdict(bodyText);
+    const refusalCode = observedReplayRefusalCode(response) ?? verdict.refusalCode
+      ?? (isReplayRefusalResponse(response) ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : undefined);
+    const replayRefusal = refusalCode !== undefined;
+    const explicitVeto = hasExplicitClientReplayVeto(response) || verdict.explicitVeto;
+    if (!replayRefusal && isXaiGrokOAuth(route.providerName, route.provider) && isXaiLegacyPrivacyError(response.status, bodyText)) {
+      const refusal = xaiPrivacyModeRefusal(logCtx);
+      finishLog(refusal.status);
+      return carryReplayRefusalToClient(response, refusal);
+    }
+    const mistralScopeRefusal = !replayRefusal
+      ? mistralKeyScopeRefusalResponse(activeProvider, response.status, bodyText, logCtx)
+      : undefined;
+    if (mistralScopeRefusal) {
+      finishLog(mistralScopeRefusal.status, mistralScopeRefusal.message);
+      return carryReplayRefusalToClient(response, mistralScopeRefusal.response);
+    }
     const detail = activeAdapter.formatErrorBody?.(response.status, response.headers, bodyText) ?? "";
     let upstreamType: string | undefined;
     let upstreamCode: string | null | undefined;
@@ -777,18 +913,20 @@ export async function runNativeChatAttempt(
           : response.status >= 500 ? "server_error" : "invalid_request_error"),
       message,
     );
-    // The verdict is read once, from the response that carries it and from the code a
-    // re-wrapped body kept -- never from the status, which a real rate limit shares.
-    const replayRefusal = isReplayRefusalResponse(response) || isReplayRefusalCode(upstreamCode);
-    if (isCyberPolicyCode(upstreamCode) || classified.code === CYBER_POLICY_ERROR_CODE) {
+    if (replayRefusal) {
+      classified.code = refusalCode;
+      // Same verdict as the translated surface: this 429 is the proxy's own no-replay
+      // decision, not a provider rate-limit window, so the type names the upstream error.
+      classified.type = "upstream_error";
+      // The row says the same thing, keeping the code as received. Only a refusal this
+      // process built from a reset it observed is a synthetic terminal; a code read from
+      // the upstream body stays upstream evidence.
+      logCtx.errorCode = refusalCode;
+      logCtx.causeHint = "transport-ambiguous";
+      recordSyntheticReplayRefusal(logCtx, response);
+    } else if (isCyberPolicyCode(upstreamCode) || classified.code === CYBER_POLICY_ERROR_CODE) {
       classified.code = CYBER_POLICY_ERROR_CODE;
       classified.type = cyberPolicyErrorType(upstreamType);
-    } else if (replayRefusal) {
-      // 429 classifies as a rate limit and a rate limit already carries a code, so the branch
-      // below -- which only fills an EMPTY code -- could never restore this one. Without it the
-      // client is told the provider throttled the turn, when what happened is that this proxy
-      // declined to send it a second time.
-      classified.code = UPSTREAM_RESET_REPLAY_REFUSED_CODE;
     } else if (upstreamCode === "model_not_found") {
       classified.code = "model_not_found";
       classified.type = "invalid_request_error";
@@ -796,12 +934,12 @@ export async function runNativeChatAttempt(
       classified.code = upstreamCode;
     }
     const status = isCyberPolicyCode(classified.code) ? 400
-      : replayRefusal ? REPLAY_REFUSED_STATUS
+      : replayRefusal ? replayRefusedStatus(refusalCode, explicitVeto)
       : response.status;
     // A refusal this proxy made has no wait to report. Synthesizing one here would hand the
     // client the default two-second retry for a rate limit that never happened, which is the
     // duplicate send the refusal exists to prevent.
-    const retryAfter = isCyberPolicyCode(classified.code) || replayRefusal
+    const retryAfter = isCyberPolicyCode(classified.code) || replayRefusal || explicitVeto
       ? undefined
       : resolveClientRetryAfter({
         status: response.status,
@@ -811,23 +949,26 @@ export async function runNativeChatAttempt(
     finishLog(status, classified.message);
     const rewritten = new Response(JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
       evidence: { status: response.status, type: upstreamType, code: upstreamCode ?? undefined, message: upstreamMessage ?? detail },
+      contract: replayRefusal ? "replay_refused" : undefined,
       localReason: wasAccountAutoPaused(response) ? "credentials_paused" : undefined })), {
       status,
       headers: {
         "Content-Type": "application/json",
         ...(formatClientRetryAfter(retryAfter) ? { "Retry-After": formatClientRetryAfter(retryAfter)! } : {}),
-        ...(replayRefusal ? REPLAY_REFUSAL_CLIENT_HEADERS : {}),
+        ...(replayRefusal || explicitVeto ? replayRefusalClientHeaders(refusalCode, explicitVeto) : {}),
       },
     });
     attachComboFailureEvidence(rewritten, JSON.stringify(chatCompletionsErrorBody(status, classified.message, classified.type, classified.code)));
-    return replayRefusal ? retainReplayRefusal(rewritten) : rewritten;
+    return carryReplayRefusalToClient(response, rewritten);
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   const reasoningCapture = nativeChatReasoningCapture(activeProvider, route.modelId, replayScope, translatorBudget);
+  const failReceived = (...args: Parameters<typeof failUpstream>) => carryReplayRefusalToClient(response, failUpstream(...args));
   if (contentType.includes("text/event-stream") && response.body) {
     if (requestedStream) transferTurnToStream();
     let terminalStatus: number | undefined;
+    const headerResponse = response;
     const resilientBody = wrapWithZeroOutputRefetch(
       response.body,
       // One physical send, not one more trip through a retry helper: the allowance below buys a
@@ -847,7 +988,8 @@ export async function runNativeChatAttempt(
         // The origin returned a head and may already be running the turn, so this is the
         // ambiguous row of the stage table. Only the operator allowance the Responses stream
         // also draws on can authorise it; without one the original failure stands.
-        authorize: () => authorizeResendForRecovery("headers-only", "connection-reset", ambiguousResend()).allowed,
+        authorize: () => !isAutomaticReplayBlocked(headerResponse)
+          && authorizeResendForRecovery("headers-only", "connection-reset", ambiguousResend()).allowed,
         // A replacement must satisfy the contract already promised to the client. A 200 that is
         // not an event stream would reach the SSE translator as a non-SSE body and surface as a
         // malformed-stream error instead of the reset that actually happened.
@@ -902,14 +1044,14 @@ export async function runNativeChatAttempt(
       },
     });
     if (requestedStream) {
-      return new Response(stream, {
+      return wrapSessionInspectorResponse(logCtx, new Response(stream, {
         status: 200,
         headers: {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
         },
-      });
+      }), "openai-chat");
     }
     try {
       const completion = await collectChatCompletion(stream, requestedModel, translatorBudget, failureVerdictSink, collectorSource);
@@ -929,9 +1071,9 @@ export async function runNativeChatAttempt(
         return failLocal(499, "Client cancelled request", "client_cancelled");
       }
       if (isChatCompletionsStreamError(error)) {
-        return failUpstream(error.status, error.message, error.type, error.code);
+        return failReceived(error.status, error.message, error.type, error.code);
       }
-      return failUpstream(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
+      return failReceived(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
     }
   }
 
@@ -948,18 +1090,18 @@ export async function runNativeChatAttempt(
     cleanupAbort();
     upstream.abort();
     if (req.signal.aborted) return failLocal(499, "Client cancelled request", "client_cancelled");
-    return failUpstream(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
+    return failReceived(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
   }
   cleanupAbort();
   if (body.oversized) {
     upstream.abort();
-    return failUpstream(502, "upstream response exceeded the safe limit", "upstream_error", "translation_buffer_limit");
+    return failReceived(502, "upstream response exceeded the safe limit", "upstream_error", "translation_buffer_limit");
   }
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(body.text);
   } catch {
-    return failUpstream(502, "upstream returned malformed Chat Completions JSON", "upstream_error");
+    return failReceived(502, "upstream returned malformed Chat Completions JSON", "upstream_error");
   }
   const usage = isRec(parsedJson) ? usageFromChat(parsedJson.usage) : undefined;
   if (usage) {
@@ -968,15 +1110,24 @@ export async function runNativeChatAttempt(
       attempt.usage = usage;
     }
   }
+  const verdict = replayRefusalProviderErrorVerdict(parsedJson);
+  if (verdict.refusalCode) {
+    const refusal = projectReplayRefusal(verdict.refusalCode, hasExplicitClientReplayVeto(response) || verdict.explicitVeto);
+    finishLog(refusal.status, REPLAY_REFUSAL_MESSAGE);
+    return carryReplayRefusal(response, refusal);
+  }
   if (isRec(parsedJson)) parsedJson = normalizeNativeChatContent(parsedJson, activeProvider);
   const error = structuredError(parsedJson);
-  if (error) return failUpstream(error.status ?? 502, error.message, error.type, error.code);
+  if (error) {
+    if (verdict.explicitVeto) requireClientReplayVeto(response);
+    return failReceived(error.status ?? 502, error.message, error.type, error.code);
+  }
   const originalCompletion = chatCompletionJson(parsedJson);
   const completion = originalCompletion ? normalizeChatChoiceErrors(originalCompletion) : null;
-  if (!completion) return failUpstream(502, "upstream response contained no choices", "upstream_error");
+  if (!completion) return failReceived(502, "upstream response contained no choices", "upstream_error");
   reasoningCapture.json(completion);
   if (clientDeclaredEmptyToolCatalog && chatResponseHasUndeclaredToolCalls(completion, declaredLegacyFunctionNames)) {
-    return failUpstream(502, UNDECLARED_CHAT_TOOL_MESSAGE, "upstream_error", UNDECLARED_TOOL_CALL_ERROR_CODE);
+    return failReceived(502, UNDECLARED_CHAT_TOOL_MESSAGE, "upstream_error", UNDECLARED_TOOL_CALL_ERROR_CODE);
   }
   onFirstOutput?.();
   try {
@@ -985,15 +1136,15 @@ export async function runNativeChatAttempt(
       : JSON.stringify(completion);
     if (!requestedStream) translatorBudget.chargeRetained(Buffer.byteLength(serialized) * 2, { kind: "live_transient" });
     finishLog(200);
-    return new Response(serialized, {
+    return wrapSessionInspectorResponse(logCtx, new Response(serialized, {
       status: 200,
       headers: requestedStream
         ? { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" }
         : { "Content-Type": "application/json" },
-    });
+    }), "openai-chat");
   } catch (error) {
     if (isTranslatorBudgetExceededError(error)) {
-      return failUpstream(502, "upstream translation buffer exceeded the safe limit", "upstream_error", "translation_buffer_limit");
+      return failReceived(502, "upstream translation buffer exceeded the safe limit", "upstream_error", "translation_buffer_limit");
     }
     throw error;
   }

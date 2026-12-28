@@ -333,6 +333,10 @@ test.each(["mutation", "active config flight", "startup", "offline apply", "nati
       expect(await controller.transition(async () => "lock released")).toBe("lock released");
     } else {
       expect(outcome).toMatchObject({ diagnostic: { stage: "ca", cause: "ETIMEDOUT" } });
+      if (caller === "native PUT") {
+        expect(outcome).toMatchObject({ clientId: "claude-desktop", reason: "write_failed" });
+        expect(existsSync(join(root, "link", "apply-lock.sqlite"))).toBe(false);
+      }
       if (caller === "offline apply") expect(outcome).toMatchObject({ ok: false, reason: "ca_unavailable" });
     }
     expect(mutated).toBe(false);
@@ -359,8 +363,9 @@ test("new overlapping work cannot renew the admission deadline", async () => {
   let mutated = false, outcome: unknown = "pending";
   const admission = withConfigDirHardeningSettled(root, () => { mutated = true; }).catch(error => { outcome = error.code; });
   await nextTurn(); clock.advance(600);
-  const second = hardenSecretDirAsync(later, { required: false }); await secondEntered.promise;
-  firstRelease.resolve(); await first; await nextTurn();
+  // Registered while the first step still runs; its command starts only after that step has ended.
+  const second = hardenSecretDirAsync(later, { required: false });
+  firstRelease.resolve(); await first; await secondEntered.promise; await nextTurn();
   try {
     expect(outcome).toBe("pending");
     clock.advance(400); await nextTurn();

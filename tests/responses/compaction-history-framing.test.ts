@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createResponsesPassthroughAdapter } from "../../src/adapters/openai-responses/passthrough";
 import { CHECKPOINT_CONTINUATION_NOTE, COMPACT_PROMPT, SUMMARY_PREFIX, encodeCompactionSummary } from "../../src/responses/compaction";
-import { frameCompactionHistory, HISTORICAL_REQUEST_START, HISTORICAL_REQUEST_END } from "../../src/responses/compaction-history-framing";
+import { frameCompactionHistory, HISTORICAL_REQUEST_START, HISTORICAL_REQUEST_END, HISTORICAL_REQUEST_START_SHORT, HISTORICAL_REQUEST_END_SHORT } from "../../src/responses/compaction-history-framing";
 import { parseRequest } from "../../src/responses/parser";
 import { clearResponseStateForTests, expandPreviousResponseInput, previousResponseReplayPrefixLength, rememberResponseState } from "../../src/responses/state";
-import { handleResponses } from "../../src/server/responses";
+import { handleOwnedResponses as handleResponses } from "../helpers/response-replay-owner";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -44,11 +44,13 @@ describe("plaintext checkpoint historical framing", () => {
     expect(JSON.stringify(body)).toBe(before);
     expect(JSON.stringify(body)).not.toContain(HISTORICAL_REQUEST_START);
     expect(after.input).toHaveLength(body.input.length);
-    for (const index of [0, 1]) {
+    // Only the last retained request before the checkpoint carries the full guidance.
+    for (const [index, start, end] of [[0, HISTORICAL_REQUEST_START_SHORT, HISTORICAL_REQUEST_END_SHORT],
+      [1, HISTORICAL_REQUEST_START, HISTORICAL_REQUEST_END]] as const) {
       expect(after.input[index]!.content).toEqual([
-        { type: "input_text", text: HISTORICAL_REQUEST_START },
+        { type: "input_text", text: start },
         ...body.input[index]!.content,
-        { type: "input_text", text: HISTORICAL_REQUEST_END },
+        { type: "input_text", text: end },
       ]);
     }
     expect(JSON.stringify(after)).toContain("zebra_42"); // Deliberately omitted from the summary.
@@ -72,6 +74,35 @@ describe("plaintext checkpoint historical framing", () => {
     expect(frameCompactionHistory(stringInput).input[0]!.content).toBe(`${HISTORICAL_REQUEST_START}\n exact\r\n🦓 \n${HISTORICAL_REQUEST_END}`);
   });
 
+  test("hundreds of retained requests have bounded framing overhead without losing history", () => {
+    const retained = Array.from({ length: 505 }, (_, index) => user(`  request ${index}\r\nKeep detail zebra_${index}. 🦓 `));
+    const body = frozen({ instructions: "Existing instruction.", input: [...retained, checkpoint, later] });
+    const before = JSON.stringify(body);
+    const after = frameCompactionHistory(body);
+    let addedCharacters = 0;
+    for (let index = 0; index < retained.length; index++) {
+      const original = retained[index]!.content;
+      const projected = after.input[index]!.content;
+      expect(projected.slice(1, -1)).toEqual(original);
+      original.forEach((block, blockIndex) => expect(projected[blockIndex + 1]).toBe(block));
+      addedCharacters += projected.reduce((sum, block) => sum + block.text.length, 0)
+        - original.reduce((sum, block) => sum + block.text.length, 0);
+    }
+    // Absolute budgets independent of marker constants: one full frame is allowed,
+    // but growing both full and short markers must not evade a relative-ratio check.
+    expect(addedCharacters).toBeLessThanOrEqual((retained.length - 1) * 66 + 512);
+    expect(after.instructions.split(CHECKPOINT_CONTINUATION_NOTE)).toHaveLength(2);
+    expect(after.input.at(-2)).toBe(checkpoint);
+    expect(after.input.at(-1)).toBe(later);
+    expect(JSON.stringify(body)).toBe(before);
+    expect(frameCompactionHistory(after)).toBe(after);
+    const localSummary = frozen({ ...body, input: [...body.input, user(COMPACT_PROMPT)] });
+    expect(frameCompactionHistory(localSummary)).toBe(localSummary);
+    const remoteSummary = frameCompactionHistory({ ...body, input: [...body.input, { type: "compaction_trigger" }] });
+    expect(remoteSummary.input.slice(0, -1)).toEqual(after.input);
+    expect(remoteSummary.instructions).toBe(body.instructions);
+  });
+
   test("context wrappers, images, files, tools, assistant turns and checkpoints remain unchanged", () => {
     const kept = [user("<environment_context>test</environment_context>"), user("# AGENTS.md instructions"),
       user("# Context from my IDE\ncontext"), user(" "),
@@ -86,11 +117,11 @@ describe("plaintext checkpoint historical framing", () => {
     kept.forEach((item, index) => expect(after.input[index]).toBe(item));
   });
 
-  test("no-op controls: no readable checkpoint, opaque state, summarizer, empty candidates", () => {
+  test("no-op controls: no readable checkpoint, opaque state, local summarizer, empty candidates", () => {
     for (const input of [
       "direct input", [user(completed)], [checkpoint, later],
       [user(completed), { type: "compaction", encrypted_content: "gAAAA-native" }],
-      [user(completed), checkpoint, { type: "compaction_trigger" }],
+      [user(completed), checkpoint, user(COMPACT_PROMPT)],
       [user("<environment_context/>"), checkpoint],
       [user(completed), { role: "assistant", content: `${SUMMARY_PREFIX}\nnot a checkpoint` }],
     ]) {
@@ -99,14 +130,24 @@ describe("plaintext checkpoint historical framing", () => {
     }
   });
 
+  test("a remote compaction_trigger summary is framed like its ordinary request but gets no note (#7307)", () => {
+    const ordinary = frameCompactionHistory({ instructions: "base", input: [user(completed), checkpoint] });
+    const summary = frameCompactionHistory({ instructions: "base", input: [user(completed), checkpoint, { type: "compaction_trigger" }] });
+    expect(JSON.stringify(summary.input[0])).toContain(HISTORICAL_REQUEST_START);
+    expect(summary.input.slice(0, -1)).toEqual(ordinary.input);
+    expect(ordinary.instructions).toContain(CHECKPOINT_CONTINUATION_NOTE);
+    expect(summary.instructions).toBe("base");
+  });
+
   test("translated parser changes only context; raw body and continuation positions stay canonical", () => {
     const body = frozen({ model: "m", input: history() });
     const parsed = parseRequest(body);
     expect(parsed._rawBody).toBe(body);
     expect(parsed.context.messages).toHaveLength(body.input.length);
     const old = JSON.stringify(parsed.context.messages[0]);
-    expect(old).toContain(HISTORICAL_REQUEST_START);
+    expect(old).toContain(HISTORICAL_REQUEST_START_SHORT);
     expect(old).toContain(completed);
+    expect(JSON.stringify(parsed.context.messages[1])).toContain(HISTORICAL_REQUEST_START);
     expect(JSON.stringify(parsed.context.messages[1])).toContain("zebra_42");
     expect(JSON.stringify(parsed.context.messages.at(-1))).not.toContain(HISTORICAL_REQUEST_START);
     expect(parsed.context.systemPrompt).toContain(CHECKPOINT_CONTINUATION_NOTE);

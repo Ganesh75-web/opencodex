@@ -143,6 +143,26 @@ satırını dürüstçe etiketleyin. Komboyu kaldırmak bir sonraki senkronizasy
 normal yerel yönlendirmeyi ve katalog kimliğini geri yükler.
 :::
 
+## Codex hesap ad alanı hedefleri
+
+Bir hedefin `provider` alanı fiziksel bir sağlayıcı anahtarı yerine `codexAccountNamespaces` içinde yapılandırılmış bir seçiciyi adlandırabilir. OpenCodex bunu doğrudan `<selector>/<model>` rotasıyla aynı hesap çözümleyicisi üzerinden çözer: hedef kanonik `openai` sağlayıcısını yalnızca eşlenen kayıtlı Codex hesabıyla kullanır ve yalın yerel model kimliğini yukarı akışa gönderir. Yalnızca yalın yerel OpenAI ailesi model kimlikleri geçerlidir ve kanonik `openai` sağlayıcısı yapılandırılmış ve etkin olmalıdır.
+
+```json
+{
+  "combos": {
+    "two-accounts": {
+      "strategy": "failover",
+      "targets": [
+        { "provider": "team-a", "model": "gpt-5.6-sol" },
+        { "provider": "team-b", "model": "gpt-5.6-sol" }
+      ]
+    }
+  }
+}
+```
+
+İki seçici aynı modeli farklı hesaplarda adresleyebilir; yinelenen doğrulama farklı bağlamaları ayırır, ancak normal tekrarlanan `provider/model` hedefleri yine yinelenen sayılır. Hesap eksik, kaldırılmış, duraklatılmış, tükenmiş, bekleme süresinde, yeniden kimlik doğrulama gerektiriyor veya kullanılamıyorsa hedef kullanılamaz sayılır ve yalnızca başka bir kombo hedefine yük devreder; varsayılan hesaba veya aynı hedef içindeki başka bir hesaba asla geçmez. Çözülen hesap gönderim boyunca sabit kalır; eşleme değişikliği sonraki istekte uygulanır; seçici kayıtlı yapılandırmadan kaldırılırsa kombo doğrulaması başarısız olur ve yükleyici, yapılandırılmamış herhangi bir hedef sağlayıcıda olduğu gibi bu komboyu düşürür. Fiziksel sağlayıcı hedefleri değişmez.
+
 ## Bir strateji seçin
 
 ### Yük Devretme (Failover): sıralı birincil ve yedekler
@@ -307,6 +327,26 @@ Dört kurtarma seçeneğiniz vardır:
 v1/base/v2 modları ve tam şifrelenmiş görev iş akışı için [Alt Ajan
 Arayüzü](/tr/guides/sub-agent-surface/) sayfasına bakın.
 
+<a id="operator-model-profiles-and-cost-tiers-for-jev"></a>
+
+## JEV için operatör model profilleri ve maliyet katmanları
+
+Her JEV hedefi isteğe bağlı bir `modelProfile` notu (en fazla 512 karakter) ve isteğe bağlı göreli maliyet katmanı `costTier` (`"low"`, `"medium"` veya `"high"`) taşıyabilir. Varsayılan olarak yerleşik profili olmayan bir hedef yetenekleri belirtilmemiş olarak tanımlanır. TypeSafe, System One ve model kararları notu `state.operator_notes` kanıtı olarak alır; Decisions seçim açıklamaları ham notu ekler. JEV kombosunda `decisionTrustModelProfiles: true` ayarlandığında güvenilir profil sözleşmesi arka uca göre uygulanır:
+
+- TypeSafe ve System One: yerleşik profil yoksa kırpılmış not hedefin `instructions.model_profiles` girdisini doldurur. Yerleşik profiller yetkili kalır; operatör notu onları değiştirmeden tamamlar.
+- Decisions uç noktaları: ham not yerine çözümlenmiş profil (yerleşik profil veya yoksa operatör notu) her seçim açıklamasında kullanılır.
+- opencodex modeli: çözümlenmiş profil yalnızca bu anahtar açıkken her seçenek açıklamasına eklenir. Genişletilmiş model yükü veya serileştirilmiş çağrı zarfı (isteğe bağlı reasoning alanı dahil) 64 KiB'yi aşarsa arka uç, özgün kota içeren satırlardan güvenilir profil genişletmesi olmadan yeniden dener. Yeniden oluşturulan istek yalnızca 64 KiB'ye sığarsa modele iletilir; aksi halde JEV modeli çağırmadan `invalid` yedek sonucunu döndürür.
+
+Anahtar atlandığında veya `false` olduğunda güvenilir profil genişletmesi eklenmez; maliyet katmanları da atlanırsa karar yükü değişmez.
+
+`costTier`, operatörün atadığı isteğe bağlı göreli kaynak maliyeti katmanıdır: `"low"`, `"medium"` veya `"high"`. Mevcut olduğunda yapılandırılmış ölçütlere `cost_tier` ve açıklama ölçütlerine, Decisions seçim açıklamalarına ve model arka ucu seçenek açıklamalarına göreli maliyet ifadesi ekler. Uygunluğu, yedekleme sırasını, effort izin listelerini veya sağlayıcı faturalandırma ve kota politikasını değiştirmez. `decisionTrustModelProfiles` atlanmış veya `false` iken `costTier` atlanırsa karar yükü değişmez; `null`, API veya `--targets-file` ile `costTier` değerini temizler. Her ikisi de yalnızca JEV içindir ve isteğe bağlıdır.
+
+```bash
+ocx combo set jev-auto --decision-trust-model-profiles on --json
+```
+
+Bu komutu mevcut bir JEV kombosunda çalıştırın.
+
 ## Komboları yönetme
 
 ### Kontrol Paneli
@@ -426,3 +466,7 @@ Sonlandırıcı 400 hatalarının dar bir istisnası vardır: OpenRouter'ın opa
 ## Soğuma kurtarma rezervasyonu
 
 `cooldownReprobe: { enabled: true }` ile etkinleştirilen kurtarma denemesi yalnızca onu ayıran isteğe aittir; diğer istekler kayıtlı soğuma sürelerine uymaya devam eder. Rezervasyon, soğuma beklemesi ve JEV seçimi boyunca korunur. Bekleme sırasında yeniden kullanılabilir olan hedef, soğuma kaydı değişmediyse tekrar denenebilir. Yeni bir soğuma kaydı o hedefin rezervasyonunu geçersiz kılar. Başarı yalnızca yanıt veren hedefin değişmemiş soğuma kaydını kaldırır; denenmeyen hedefler ve yeni hatalar soğuma kayıtlarını korur. Sağlayıcının devre dışı olması, kota, istek uygunluğu ve iptal kontrolleri geçerliliğini korur. [Ayarlar ve sınırlar](/guides/combos/#retry-all-cooled-targets-opt-in) bölümüne bakın.
+
+## Önerilen kombolar
+
+Kombolar çalışma alanında, birden çok sağlayıcının sunduğu model için yük devretme taslağı oluşturabilir veya mevcut komboya eksik hedef ekleyebilirsiniz. Kapatılan kartlar bu tarayıcıda gizli kalır. Hariç tutulan sağlayıcılar `config.json` dosyasındaki `comboSuggestionExcludedProviders` alanına kaydedilir. Mevcut üyeler korunur ve kullanıma göre ücretlendirilen hedeflere onay kuralları uygulanır.

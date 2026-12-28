@@ -22,6 +22,10 @@ import {
   rememberReasoningReplayOpaqueBlobRejection,
 } from "../../src/responses/reasoning-replay-cache";
 import type { AdapterEvent, OcxReasoningReplayScopeRef } from "../../src/types";
+import {
+  conversationIdFromResponsesRequest,
+  reasoningReplayConversationIdFromResponsesRequest,
+} from "../../src/server/request-log-conversation";
 
 const THREAD = "thread-identity";
 const CALL_ID = "call_identity_collision";
@@ -206,6 +210,61 @@ describe("reasoning replay provider and credential identity", () => {
       providerDestinationDurableIdentity: "destination:other-backend",
     }))).toMatchObject({ destinationChanged: true, modelChanged: false, credentialChanged: false });
     expect(reasoningReplayServingIdentityChange({ clientThreadId: "unknown-thread" })).toBeUndefined();
+  });
+
+  test("a child turn leaves the parent's serving identity and replay policy unchanged (#8632)", () => {
+    const parentThread = reasoningReplayConversationIdFromResponsesRequest({
+      threadIdHeader: "parent-thread",
+    });
+    const childThread = reasoningReplayConversationIdFromResponsesRequest({
+      clientThreadId: "parent-thread",
+      threadIdHeader: "child-thread",
+    });
+    expect(parentThread).toBe("parent-thread");
+    expect(childThread).toBe("child-thread");
+    // A caller that only carries the parent header still shares one record.
+    expect(reasoningReplayConversationIdFromResponsesRequest({
+      clientThreadId: "parent-thread",
+    })).toBe("parent-thread");
+    // The request-log conversation id keeps preferring the parent header for both turns.
+    expect(conversationIdFromResponsesRequest({
+      clientThreadId: "parent-thread",
+      threadIdHeader: "child-thread",
+    })).toBe(conversationIdFromResponsesRequest({ clientThreadId: "parent-thread" }));
+
+    const claude = scope({
+      providerName: "anthropic",
+      providerDestinationIdentity: "destination:anthropic",
+      providerDestinationDurableIdentity: "destination:durable-anthropic",
+      adapterName: "anthropic",
+      modelId: "claude-opus-5-5",
+      credentialIdentity: "credential:anthropic",
+      credentialDurableIdentity: "credential:durable-anthropic",
+    });
+    const parent: OcxReasoningReplayScopeRef = { ...claude, clientThreadId: parentThread!, clientPrincipalId: "principal-a" };
+    const child: OcxReasoningReplayScopeRef = {
+      clientThreadId: childThread!,
+      clientPrincipalId: "principal-a",
+      current: {
+        providerName: "openai",
+        providerDestinationIdentity: "destination:chat",
+        providerDestinationDurableIdentity: "destination:durable-chat",
+        adapterName: "openai-responses",
+        modelId: "gpt-6-astra",
+        credentialIdentity: "credential:chat",
+        credentialDurableIdentity: "credential:durable-chat",
+      },
+    };
+
+    // Parent A serves, child B serves, then parent A comes back.
+    commitReasoningReplayServingIdentity(parent);
+    commitReasoningReplayServingIdentity(child);
+
+    expect(reasoningReplayServingIdentityChange(parent)).toBeUndefined();
+    expect(reasoningReplayOpaqueBlobRejectionMemoized(parent)).toBe(false);
+    rememberReasoningReplayOpaqueBlobRejection(child);
+    expect(reasoningReplayOpaqueBlobRejectionMemoized(child)).toBe(true);
+    expect(reasoningReplayOpaqueBlobRejectionMemoized(parent)).toBe(false);
   });
 
   test("opaque-blob rejection memos use the durable serving identity and refuse incomplete scopes", () => {
@@ -514,6 +573,31 @@ describe("selective opaque-blob rejection memos", () => {
       rememberReasoningReplayOpaqueBlobRejection(incomplete, new Set([digest(1)]));
       expect(getReasoningReplayOpaqueBlobRejection(incomplete)).toBeUndefined();
     }
+  });
+
+  test("incomplete veto evidence leaves the prior selection and its expiry intact", () => {
+    let clock = 1000;
+    clearReasoningReplayCacheForTests(() => clock);
+    const full = fingerprints(256);
+    rememberReasoningReplayOpaqueBlobRejection(scope(), full, "veto");
+    clock += 5 * 60 * 1000 - 1;
+    for (const evidence of [undefined, new Set<string>(), new Set(["bad"]), fingerprints(257), new Set([digest(256)])]) {
+      rememberReasoningReplayOpaqueBlobRejection(scope(), evidence, "veto");
+      expect(getReasoningReplayOpaqueBlobRejection(scope())).toEqual({ mode: "selective", fingerprints: full });
+    }
+    clock += 1;
+    expect(getReasoningReplayOpaqueBlobRejection(scope())).toBeUndefined();
+  });
+
+  test("veto evidence cannot prolong a blanket memo from a successful recovery", () => {
+    let clock = 1000;
+    clearReasoningReplayCacheForTests(() => clock);
+    rememberReasoningReplayOpaqueBlobRejection(scope());
+    clock += 5 * 60 * 1000 - 1;
+    rememberReasoningReplayOpaqueBlobRejection(scope(), fingerprints(1), "veto");
+    expect(getReasoningReplayOpaqueBlobRejection(scope())).toEqual({ mode: "blanket" });
+    clock += 1;
+    expect(getReasoningReplayOpaqueBlobRejection(scope())).toBeUndefined();
   });
 
   test("reads do not refresh five-minute expiry, expired memos do not merge, and clear resets both APIs", () => {

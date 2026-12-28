@@ -44,7 +44,7 @@ import {
   type TranslatorBudget,
   type TranslatorBufferKind,
 } from "../lib/translator-budget";
-import { adapterFailureFromEvent, emptyChunks, joinChunks, responsesUsage, toolCallArgumentsUsable, uuid, webSearchAction, webSearchCellItemId } from "./internal";
+import { adapterFailureFromEvent, emptyChunks, joinChunks, responsesUsage, toolCallArgumentsUsable, undeclaredToolCallMessageFor, undeclaredToolError, uuid, webSearchAction, webSearchCellItemId } from "./internal";
 import type { OutputItem, StringChunks } from "./internal";
 import { bridgeToResponsesSSE } from "./sse";
 import { createMaxOutputCompletion, type MaxOutputCompletionOptions } from "./max-output-completion";
@@ -93,6 +93,8 @@ function buildResponseJSONWithBudget(
     chatRawReasoningVisible?: boolean;
     /** Provider policy: suppress raw content-channel reasoning, keep provider-authored summaries. */
     hideRawReasoning?: boolean;
+    /** Opt-in verbatim raw reasoning on the summary channel for Chat-to-Responses clients. */
+    rawReasoningAsSummary?: boolean;
     toolNsMap?: Map<string, { namespace: string; name: string; freeform?: true }>;
     /** Request-visible tool names. Required for client calls when enforcement is explicitly enabled. */
     declaredToolNames?: ReadonlySet<string>;
@@ -100,6 +102,7 @@ function buildResponseJSONWithBudget(
     bareCustomToolNames?: ReadonlySet<string>;
     /** See `bridgeToResponsesSSE`: enforcement is separate from normalization (#4735). */
     enforceDeclaredToolNames?: boolean;
+    comboAttempt?: boolean;
     /**
      * Escape a quoted `<oai-mem-citation>` tag in visible text (default true). The Codex client
      * parses the tag and hides the rest of the answer; Chat Completions and Messages deliveries,
@@ -199,6 +202,8 @@ function buildResponseJSONWithBudget(
   };
   let usage: OcxUsage | undefined;
   let errorEvent: Extract<AdapterEvent, { type: "error" }> | undefined;
+  /** Set only for a direct-request undeclared-tool refusal; applied after classification. */
+  let undeclaredToolMessage: string | undefined;
   let incompleteEvent: Extract<AdapterEvent, { type: "incomplete" }> | undefined;
   let endTurn: boolean | undefined;
   let stopReason: string | undefined;
@@ -328,10 +333,12 @@ function buildResponseJSONWithBudget(
       currentRawReasoning = emptyChunks();
       return;
     }
+    const asSummary = options?.rawReasoningAsSummary === true;
     pushOutput({
       type: "reasoning", id: `rs_${uuid()}`,
-      summary: [],
-      content: [{ type: "reasoning_text", text: rawText }],
+      summary: asSummary ? [{ type: "summary_text", text: rawText }] : [],
+      ...(asSummary ? { encrypted_content: encodeReasoningEnvelope({ txt: rawText, rawSummary: true }, budget) }
+        : { content: [{ type: "reasoning_text", text: rawText }] }),
     }, currentRawReasoning.bytes, "reasoning");
     currentRawReasoning = emptyChunks();
   };
@@ -517,9 +524,9 @@ function buildResponseJSONWithBudget(
           errorEvent = {
             type: "error",
             message: UNDECLARED_TOOL_CALL_MESSAGE,
-            status: 502,
-            errorType: "upstream_error",
+            ...undeclaredToolError(options?.comboAttempt),
           };
+          if (!options?.comboAttempt) undeclaredToolMessage = undeclaredToolCallMessageFor(e.name);
           break;
         }
         currentToolCallId = e.id;
@@ -666,6 +673,7 @@ function buildResponseJSONWithBudget(
   }
 
   const failure = errorEvent ? adapterFailureFromEvent(errorEvent) : undefined;
+  if (failure && undeclaredToolMessage !== undefined) failure.error.message = undeclaredToolMessage;
   const gracefulComplete = maxOutputCompletion.completed && !errorEvent;
   const status = errorEvent
     ? "failed"

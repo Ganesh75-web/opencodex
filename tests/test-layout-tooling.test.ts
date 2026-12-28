@@ -1,7 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { initFixtureRepo, type GitRunner } from "./helpers/git-fixture";
 import { removeTreeWithRetry } from "./helpers/remove-tree";
 import { repoPath, repoRoot } from "./helpers/repo-root";
 import { listTestFiles, planMoves } from "../scripts/test-layout/plan";
@@ -13,6 +14,7 @@ import {
   anchors,
   currentPath,
   loadLayout,
+  readLayoutJson,
   resolveTarget,
   rewriteMetaDirEscapes,
   rewriteSource,
@@ -23,9 +25,47 @@ import {
 } from "../scripts/test-layout/schema";
 
 // Independent oracle: the basename -> directory table from devlog 001 §2.D, committed as a
-// fixture. The layout guard shares the resolver with the mover, so a resolver defect could move
-// a file to the wrong place and bless it; this fixture is the second opinion that catches it.
-const EXPECTED = JSON.parse(readFileSync(repoPath("tests", "fixtures", "test-layout-expected.json"), "utf8")) as Record<string, string>;
+// fixture (optionally split across `test-layout-expected-*.json` shards). The layout guard
+// shares the resolver with the mover, so a resolver defect could move a file to the wrong place
+// and bless it; this fixture is the second opinion that catches it.
+const EXPECTED_BASE_FILENAME = "test-layout-expected.json";
+const EXPECTED_SHARD_PATTERN = /^test-layout-expected-[a-z0-9-]+\.json$/;
+
+function loadExpectedFixtures(fixturesDir: string): Record<string, string> {
+  const entries = readdirSync(fixturesDir);
+  if (!entries.includes(EXPECTED_BASE_FILENAME)) {
+    throw new Error(`Missing required expected layout fixture: ${EXPECTED_BASE_FILENAME}`);
+  }
+  const shardNames = entries.filter(name => EXPECTED_SHARD_PATTERN.test(name)).sort();
+  const files = [EXPECTED_BASE_FILENAME, ...shardNames];
+  const merged: Record<string, string> = {};
+  const seenIn = new Map<string, string>();
+  for (const name of files) {
+    let parsed: unknown;
+    try {
+      parsed = readLayoutJson(join(fixturesDir, name));
+    } catch (err) {
+      throw new Error(`Malformed JSON in ${name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Expected layout fixture ${name} must be a JSON object`);
+    }
+    for (const [testName, target] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof target !== "string" || target.trim().length === 0) {
+        throw new Error(`Expected layout fixture ${name} has invalid target for ${testName}: must be a non-empty string`);
+      }
+      const prev = seenIn.get(testName);
+      if (prev !== undefined) {
+        throw new Error(`Duplicate expected layout entry "${testName}" in ${name} (already defined in ${prev})`);
+      }
+      seenIn.set(testName, name);
+      merged[testName] = target;
+    }
+  }
+  return merged;
+}
+
+const EXPECTED = loadExpectedFixtures(repoPath("tests", "fixtures"));
 
 describe("rewriteSpecifier", () => {
   const forms = [
@@ -253,6 +293,28 @@ describe("explicit layout shards", () => {
     return { path, cleanup: () => removeTreeWithRetry(root) };
   }
 
+  test("rejects duplicate keys before an inline map or shard can hide a target", () => {
+    const { path, cleanup } = fixture(["layout-a.json"], { "layout-a.json": {} });
+    try {
+      const original = readFileSync(path, "utf8");
+      writeFileSync(path, original.replace('"inline.test.ts":', '"inline.test.ts":"server","inline.test.ts":'));
+      expect(() => loadLayout(path)).toThrow(/layout\.json.*duplicate.*inline\.test\.ts/);
+      writeFileSync(path, original);
+      const shard = join(dirname(path), "layout-a.json");
+      writeFileSync(shard, String.raw`{"a.test.ts":"server","\u0061.test.ts" : "clients"}`);
+      expect(() => loadLayout(path)).toThrow(/layout-a\.json.*duplicate.*a\.test\.ts/);
+    } finally { cleanup(); }
+  });
+
+  test("names are local to each object and key-like text in a string is just data", () => {
+    const { path, cleanup } = fixture(undefined, {});
+    try {
+      const data = [{ target: '}"target":{' }, { target: "server", child: { target: "other" } }];
+      writeFileSync(path, JSON.stringify(data, null, 2));
+      expect(readLayoutJson(path)).toEqual(data);
+    } finally { cleanup(); }
+  });
+
   test("inline and sharded entries resolve together without changing legacy maps", () => {
     const legacy = fixture(undefined, {});
     const sharded = fixture(["layout-clients.json"], { "layout-clients.json": { "desktop.test.ts": "clients" } });
@@ -275,6 +337,65 @@ describe("explicit layout shards", () => {
   ])("rejects %s before resolving membership", (_name, names, shards, error) => {
     const { path, cleanup } = fixture(names, shards as Record<string, unknown>);
     try { expect(() => loadLayout(path)).toThrow(error as RegExp); } finally { cleanup(); }
+  });
+});
+
+describe("expected layout fixture shards", () => {
+  function fixtureDir(files: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), "ocx-expected-shards-"));
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(root, name), content, "utf8");
+    }
+    return { root, cleanup: () => removeTreeWithRetry(root) };
+  }
+
+  test("merges base and sharded fixtures with parity to a single-file map", () => {
+    const single = fixtureDir({
+      "test-layout-expected.json": JSON.stringify({ "a.test.ts": "server", "b.test.ts": "providers/cursor" }),
+    });
+    const sharded = fixtureDir({
+      "test-layout-expected.json": JSON.stringify({ "a.test.ts": "server" }),
+      "test-layout-expected-providers.json": JSON.stringify({ "b.test.ts": "providers/cursor" }),
+      "unrelated.json": JSON.stringify({ ignored: true }),
+    });
+    try {
+      expect(loadExpectedFixtures(sharded.root)).toEqual(loadExpectedFixtures(single.root));
+    } finally {
+      single.cleanup();
+      sharded.cleanup();
+    }
+  });
+
+  test.each([
+    ["missing base file", { "test-layout-expected-providers.json": JSON.stringify({ "a.test.ts": "providers" }) }, /Missing required expected layout fixture/],
+    ["duplicate inside one fixture", {
+      "test-layout-expected.json": '{"dup.test.ts":"server","dup.test.ts":"clients"}',
+    }, /duplicate.*dup\.test\.ts/],
+    ["duplicate across base and shard", {
+      "test-layout-expected.json": JSON.stringify({ "dup.test.ts": "server" }),
+      "test-layout-expected-providers.json": JSON.stringify({ "dup.test.ts": "providers" }),
+    }, /Duplicate expected layout entry "dup\.test\.ts"/],
+    ["duplicate across shards", {
+      "test-layout-expected.json": JSON.stringify({}),
+      "test-layout-expected-a.json": JSON.stringify({ "dup.test.ts": "server" }),
+      "test-layout-expected-b.json": JSON.stringify({ "dup.test.ts": "clients" }),
+    }, /Duplicate expected layout entry "dup\.test\.ts"/],
+    ["malformed JSON", {
+      "test-layout-expected.json": "{not-json",
+    }, /Malformed JSON/],
+    ["non-object shard", {
+      "test-layout-expected.json": JSON.stringify({}),
+      "test-layout-expected-providers.json": JSON.stringify(["a.test.ts"]),
+    }, /must be a JSON object/],
+    ["non-string target", {
+      "test-layout-expected.json": JSON.stringify({ "bad.test.ts": 42 }),
+    }, /must be a non-empty string/],
+    ["empty target", {
+      "test-layout-expected.json": JSON.stringify({ "empty.test.ts": "  " }),
+    }, /must be a non-empty string/],
+  ])("rejects %s", (_name, files, error) => {
+    const { root, cleanup } = fixtureDir(files);
+    try { expect(() => loadExpectedFixtures(root)).toThrow(error); } finally { cleanup(); }
   });
 });
 
@@ -348,6 +469,8 @@ describe("membership oracle", () => {
     // incorrectly on the day it is added.
     const pinnedOverrides = new Set([
       "openai-responses-passthrough.test.ts",
+      // Exercises native server handlers and TCP fallback; the native- seed names Codex integration.
+      "native-remote-local-fallback.test.ts",
       // Placed under routing/ by its author (#3523, restored by #3530): it exercises the oauth
       // routing quorum, not the Anthropic adapter, so the anthropic- seed is wrong for it.
       "anthropic-quorum-cache.test.ts",
@@ -369,16 +492,9 @@ describe("membership oracle", () => {
 });
 
 describe("move end to end", () => {
-  function scratchRepo(): { root: string; cleanup(): void } {
+  function scratchRepo(): { root: string; git: GitRunner; cleanup(): void } {
     const root = mkdtempSync(join(tmpdir(), "ocx-test-layout-"));
-    const git = (...args: string[]) => {
-      const proc = Bun.spawnSync(["git", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
-      if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${proc.stderr.toString()}`);
-      return proc.stdout.toString();
-    };
-    git("init", "-q");
-    git("config", "user.email", ["a", "b.com"].join("@"));
-    git("config", "user.name", "t");
+    const git = initFixtureRepo(root);
     mkdirSync(join(root, "tests", "helpers"), { recursive: true });
     mkdirSync(join(root, "tests", "providers"), { recursive: true });
     mkdirSync(join(root, "scripts", "test-layout"), { recursive: true });
@@ -403,11 +519,11 @@ describe("move end to end", () => {
     writeFileSync(join(root, "scripts", "test-layout", "seeds.json"), JSON.stringify({ keepAtRoot: layout.keepAtRoot, domains: layout.domains, migrated: layout.migrated }, null, 2));
     git("add", "-A");
     git("commit", "-q", "-m", "seed");
-    return { root, cleanup: () => removeTreeWithRetry(root) };
+    return { root, git, cleanup: () => removeTreeWithRetry(root) };
   }
 
   test("moves, rewrites, appends migrated, and refuses a dirty write set", () => {
-    const { root, cleanup } = scratchRepo();
+    const { root, git, cleanup } = scratchRepo();
     try {
       const layoutPath = join(root, "scripts", "test-layout", "layout.json");
       const layoutBefore = readFileSync(layoutPath, "utf8");
@@ -423,14 +539,14 @@ describe("move end to end", () => {
       writeFileSync(join(root, "scripts", "test.ts"), 'export const SERIAL_FULL_SUITE_FILES = [\n  "cursor-b.test.ts", // dirty\n] as const;\n');
       expect(() => runMove({ root, domains: ["server", "providers"], dryRun: false, layoutPath, log: l => logs.push(l) })).toThrow(/dirty files in the write set/);
       expect(readFileSync(join(root, "tests", "server-a.test.ts"), "utf8")).toContain("./helpers/remove-tree");
-      Bun.spawnSync(["git", "checkout", "--", "scripts/test.ts"], { cwd: root });
+      git("checkout", "--", "scripts/test.ts");
 
       // Dirt outside the write set does not abort.
       writeFileSync(join(root, "src", "thing.ts"), "export const thing = 2;\n");
       const dry = runMove({ root, domains: ["server", "providers"], dryRun: true, layoutPath, log: l => logs.push(l) });
       expect(dry.exitCode).toBe(0);
       expect(dry.manual).toEqual([]);
-      expect(Bun.spawnSync(["git", "status", "--porcelain"], { cwd: root }).stdout.toString()).toBe(" M src/thing.ts\n");
+      expect(git("status", "--porcelain")).toBe(" M src/thing.ts\n");
       const report = runMove({ root, domains: ["server", "providers"], dryRun: false, layoutPath, skipVerify: true, log: l => logs.push(l) });
       expect(report.exitCode).toBe(0);
       expect(report.manual).toEqual([]);
@@ -461,13 +577,42 @@ describe("move end to end", () => {
       expect(readFileSync(layoutPath, "utf8")).toBe(layoutBefore);
       expect(JSON.parse(readFileSync(join(root, "scripts", "test-layout", "seeds.json"), "utf8")).migrated).toEqual(["providers", "server"]);
       expect(readFileSync(join(root, "src", "thing.ts"), "utf8")).toBe("export const thing = 2;\n");
-      const status = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: root }).stdout.toString();
+      const status = git("status", "--porcelain");
       // Renamed in the index, then rewritten in the worktree: git reports "RM".
       expect(status).toContain("RM tests/server-a.test.ts -> tests/server/server-a.test.ts");
       expect(status).toContain("RM tests/cursor-b.test.ts -> tests/providers/cursor/cursor-b.test.ts");
     } finally {
       cleanup();
     }
+  });
+
+  test("domain verification distinguishes interrupted checks from completed diagnostics", () => {
+    const root = mkdtempSync(join(tmpdir(), "ocx-verify-exit-"));
+    try {
+      mkdirSync(join(root, "tests", "server"), { recursive: true });
+      writeFileSync(join(root, "tests", "server", "case.test.ts"), "");
+      mkdirSync(join(root, "scripts", "test-layout"), { recursive: true });
+      writeFileSync(join(root, "scripts", "test-layout", "tsconfig.verify.json"), '{"include":[]}');
+      const result = (exitCode: number | null) => ({
+        exitCode, stdout: Buffer.from(""), stderr: Buffer.from(""),
+      } as ReturnType<typeof Bun.spawnSync>);
+      const select = spyOn(runnerBun, "getTestRunnerBun").mockReturnValue(process.execPath);
+      const spawn = spyOn(Bun, "spawnSync").mockReturnValue(result(0));
+      try {
+        const verify = () => runVerify({ root, domains: ["server"], log: () => {} });
+        // git grep, then tsc, then (only if tsc finished) the domain tests.
+        spawn.mockReturnValueOnce(result(1)).mockReturnValueOnce(result(null));
+        expect(verify).toThrow(/typecheck.*without an exit code/);
+        expect(select).not.toHaveBeenCalled();
+        spawn.mockReturnValueOnce(result(1)).mockReturnValueOnce(result(0)).mockReturnValueOnce(result(null));
+        expect(verify).toThrow(/domain tests.*without an exit code/);
+        spawn.mockReturnValueOnce(result(1)).mockReturnValueOnce(result(2)).mockReturnValueOnce(result(0));
+        expect(verify()).toMatchObject({ ok: true, typecheckExit: 2, testExit: 0 });
+      } finally {
+        spawn.mockRestore();
+        select.mockRestore();
+      }
+    } finally { removeTreeWithRetry(root); }
   });
 
   const otherBunVersion = testRunnerBun === "1.4.3" ? "1.4.4" : "1.4.3";

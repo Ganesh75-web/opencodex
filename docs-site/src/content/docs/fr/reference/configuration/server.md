@@ -11,7 +11,7 @@ exécute des fonctionnalités d'assistance autour des demandes du fournisseur.
 | Champ | Type | Par défaut | Signification |
 | --- | --- | --- | --- |
 | `port` | `number` | `10100` | Port d'écoute proxy. |
-| `hostname?` | `string` | `"127.0.0.1"` | Adresse de liaison. Les liaisons hors bouclage nécessitent `OPENCODEX_API_AUTH_TOKEN`. |
+| `hostname?` | `string` | `"127.0.0.1"` | Adresse d’écoute. Hors bouclage, il faut une clé client `config.apiKeys` ou un token de données résolu depuis `OPENCODEX_API_AUTH_TOKEN`, puis `OCX_API_TOKEN_FILE`, puis le fichier privé installé `service-api-token`. Voir [Accès à distance](#remote-access). |
 | `proxy?` | `string` | — | URL du proxy HTTP(S) ou SOCKS5 sortant (`socks5://host:port`) ou `${ENV_VAR}`. Les URL HTTP s’appliquent à `HTTP_PROXY` / `HTTPS_PROXY` si elles sont vides. Les URL SOCKS5 utilisent le tunnel SOCKS5 intégré et sont aussi exposées via `ALL_PROXY` (`ocx start --socks5`); `HTTP(S)_PROXY` héritées sont effacées dans ce processus. Le bouclage reste dans `NO_PROXY`. |
 | `emptyCompletionRetry?` | `boolean` | `false` | Active une nouvelle tentative Responses identique lorsqu’une réponse ne contient ni texte ni appel d’outil. Cette tentative peut être facturée. `OCX_EMPTY_COMPLETION_RETRY=0` la désactive sans modifier la configuration ; les combinaisons et les tours de compactage routés restent exclus. |
 | `stallTimeoutSec?` | `number` | `300` (public) / désactivé (local) | Secondes sans progression utile en amont (Responses et Chat natif) avant la coupure du flux. Sans réglage, un amont **local** (loopback, privé ou nom `.local`/`.lan`) est désactivé par défaut et un amont public vaut 300 s ; une valeur positive s'applique aux deux (minimum 1 s) ; `0` désactive partout le watchdog de silence. Pour Responses qui replie le SSE canonique ChatGPT en JSON non-streaming, un plafond total indépendant de 15 minutes subsiste même lorsque ce watchdog est désactivé. Les lectures de corps en attente de `/v1/responses/compact` partagent ce budget mais valent 300 s par défaut même pour un amont local ; une valeur explicite, y compris `0`, prime. |
@@ -41,20 +41,18 @@ La commande réétiquette chaque ligne `opencodex` contenant un message utilisat
 
 Le Chat natif utilise aussi `stallTimeoutSec` pendant l’attente de la sortie amont. Le texte non vide, le raisonnement, le refus, les mises à jour d’outils et les événements de fin renouvellent ce délai ; les commentaires de maintien de connexion, le rôle seul et les statistiques seules ne le renouvellent pas. L’attente d’un client lent suspend le décompte. Un blocage produit `upstream_stall_timeout` : un événement d’erreur en streaming, ou HTTP 502 sans streaming. Une annulation avant le résultat terminal renvoie une erreur d’annulation plutôt qu’une réponse partielle réussie. Le Chat sans streaming accepte les délimiteurs SSE LF et CRLF et les champs data multilignes.
 
+<a id="remote-access"></a>
+
 ## Accès à distance
 
-La liaison par défaut à `127.0.0.1` est limitée au bouclage. Une adresse hors bouclage telle que `0.0.0.0`
-exige un identifiant pour le plan de données : `OPENCODEX_API_AUTH_TOKEN` ou au moins une entrée `apiKeys`
-configurée. Pour utiliser le jeton d’environnement, exportez-le avant le démarrage :
+La liaison par défaut à `127.0.0.1` est limitée au bouclage. Hors bouclage, par exemple sur `0.0.0.0`, les requêtes de modèle exigent une clé client configurée dans `config.apiKeys` ou un token de données partagé. Les routes de gestion `/api/*` utilisent l’identifiant indépendant `OPENCODEX_ADMIN_AUTH_TOKEN` ou le token administrateur généré, y compris en bouclage. Un identifiant de données ne donne aucun accès de gestion ; ne donnez jamais le token administrateur à un client de modèle.
 
 ```bash
 export OPENCODEX_API_AUTH_TOKEN="your-secret-token"
 ocx start
 ```
 
-Le proxy refuse une liaison distante sans identifiant du plan de données. L’installation d’un service exige
-spécifiquement `OPENCODEX_API_AUTH_TOKEN` ; exportez-le avant `ocx service install` afin que launchd, systemd
-ou le Planificateur de tâches le reçoive. Les clients du plan de données peuvent envoyer :
+L’exemple utilise un token d’environnement. L’export est facultatif si un token est déjà disponible dans `OCX_API_TOKEN_FILE` ou le fichier privé `service-api-token`, ou si une clé client valide est configurée. `ocx service install` peut créer le fichier de token manquant ; il n’exige pas que cette variable soit exportée. Les clients de modèles peuvent envoyer :
 
 ```text
 x-opencodex-api-key: your-secret-token
@@ -66,15 +64,13 @@ indépendant décrit dans la [documentation de l’API de gestion](/fr/reference
 
 | Point de terminaison | `Authorization: Bearer` | `x-opencodex-api-key` | `x-api-key` |
 | --- | --- | --- | --- |
-| `/v1/responses` | non accepté | **obligatoire** | non accepté |
-| `/v1/chat/completions` | non accepté | **obligatoire** | non accepté |
+| `/v1/responses` | accepté | accepté | non accepté |
+| `/v1/chat/completions` | accepté | accepté | non accepté |
 | `/v1/messages` | accepté | accepté | accepté |
 | `/v1/messages/count_tokens` | accepté | accepté | accepté |
 | `/v1/models` | accepté | accepté | accepté |
 
-Responses et Chat Completions réservent `Authorization` à un éventuel transfert direct vers Codex ; seul
-l'en-tête d'admission dédié y est donc accepté. Les `apiKeys` générées depuis le tableau de bord peuvent remplacer le
-jeton d'environnement après le démarrage ; les valeurs candidates sont comparées en temps constant.
+Responses et Chat Completions acceptent un identifiant reconnu du plan de données dans `x-opencodex-api-key` ou, si cet en-tête dédié est absent ou vide après suppression des espaces, dans `Authorization: Bearer`. Un en-tête dédié non vide après suppression des espaces est prioritaire même s’il est invalide ; un bearer valide ne corrige pas son refus. Un bearer sans rapport ne donne aucun accès au proxy et `x-api-key` n’est pas accepté sur ces routes. Les `apiKeys` générées par le tableau de bord et le token de données partagé sont comparés en temps constant ; les identifiants de gestion ne donnent pas accès aux modèles.
 
 Messages et `count_tokens` continuent d'accepter les trois formes d'admission pour assurer la compatibilité avec les clients routés. Le
 transfert natif vers Anthropic est plus strict sur une liaison hors bouclage : l'admission du proxy doit utiliser
@@ -204,7 +200,7 @@ Ces paramètres régissent `/v1/messages`, `/v1/messages/count_tokens`, le lance
 | `claudeCode.bodyMaxBytes?` | `number` | `67108864` | Plafond cumulatif du corps lors d'un transfert natif, pour les réponses diffusées en continu comme pour celles mises en mémoire tampon. La valeur exacte `0` désactive ce plafond. |
 | `claudeCode.authMode?` | `"proxy" \| "subscription"` | automatique | Manière dont le lancement gère `ANTHROPIC_AUTH_TOKEN`. Le mode automatique détecte l'authentification à chaque lancement ; une valeur explicite n'est jamais remplacée. |
 | `claudeCode.authModeMigratedAt?` | `string` | non défini | Marqueur de mise à niveau interne unique. Ne réglez pas manuellement. |
-| `claudeCode.subagentEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max"` | hériter | Effort écrit pour générer `~/.claude/agents/ocx-*.md` ; distinct des plafonds d’orientation et de proxy Codex. Redémarrez par `ocx claude` pour régénérer. |
+| `claudeCode.subagentEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max" \| "persistent"` | hériter | Effort écrit pour générer `~/.claude/agents/ocx-*.md` ; distinct des plafonds d’orientation et de proxy Codex. Redémarrez par `ocx claude` pour régénérer. |
 
 L'authentification automatique sélectionne l'abonnement lorsqu'une authentification Claude stockée est trouvée, le proxy lorsqu'aucune ne l'est et
 l'abonnement avec un avertissement lorsque la détection n'est pas concluante. Voir
@@ -247,6 +243,7 @@ Désactiver (`PATCH /api/providers?name=<provider>` avec `disabled: true`) ou su
 | --- | --- | --- | --- |
 | `provider?` | `string` | sélection automatique OpenAI | Fournisseur personnalisé `openai-responses` à clé API, sélectionné explicitement pour `/v1/images/generations` et `/v1/images/edits`. Les identifiants gérés par le registre sont rejetés. |
 | `timeoutMs?` | `number` | `300000` | Délai d’expiration de l’ensemble de la demande pour une demande d’images autonome. |
+| `videoProvider?` | `string` | xAI | Fournisseur à clé d'API qui traite le pont `video_gen` en cours de tour avec ses propres `baseUrl` et clé. `xai` reste fixé à `https://api.x.ai/v1` ; les autres identifiants du registre sont refusés. Une valeur inutilisable renvoie son erreur à chaque appel `video_gen` et n'envoie rien. Voir [Pont vidéo](/fr/guides/video-bridge/#choisir-le-fournisseur-vidéo). |
 
 La sélection explicite échoue de manière sûre lorsque le fournisseur est absent, désactivé, incompatible ou ne dispose pas d'une
 clé utilisable ; elle ne se rabat jamais sur un autre service en amont payant. Le point de terminaison doit implémenter les routes de
@@ -258,7 +255,7 @@ l'API Images d'OpenAI et la forme de réponse attendue par Codex.
 | --- | --- | --- | --- |
 | `enabled?` | `boolean` | activé lorsqu'il est utilisable | Interrupteur principal. Avec `false`, OpenCodex cesse d'intercepter `web_search` et l'intégration Codex écrit `web_search = "disabled"` dans `~/.codex/config.toml`. |
 | `backend?` | `"openai" \| "anthropic" \| "xai" \| "gemini" \| "exa"` | `openai` | Une valeur explicite est prioritaire ; l'absence de valeur sélectionne toujours `openai`. `anthropic` et `xai` ne s'exécutent que s'ils sont configurés explicitement ; `gemini` et `exa` restent réservés jusqu'à la livraison de leur executor. |
-| `model?` | `string` | dépendant du backend | `gpt-5.6-luna` pour OpenAI, `claude-sonnet-5` pour Anthropic ou `grok-4.6` pour xAI. L'héritage explicite `gpt-5.4-mini` migre au démarrage. |
+| `model?` | `string` | dépendant du backend | `gpt-6-luna` pour OpenAI, `claude-sonnet-5` pour Anthropic ou `grok-4.6` pour xAI. L'héritage explicite `gpt-5.4-mini` migre au démarrage. |
 | `exaApiKey?` | `string` | aucun | Clé opérateur pour le backend `exa`. Écriture seule : les lectures de gestion ne renvoient jamais la valeur stockée. |
 | `xSearch?` | `object` | omis | Activation facultative de `x_search` hébergé, propre à xAI : `enabled`, tableaux mutuellement exclusifs `allowedXHandles` / `excludedXHandles` (20 au maximum), et dates ISO `fromDate` / `toDate` (`YYYY-MM-DD`). |
 | `reasoning?` | `string` | `low` | Effort secondaire. `minimal` est rejeté lors de la recherche sur le Web. |
@@ -286,7 +283,7 @@ une garde d'inactivité, pas un délai de génération total.
 | --- | --- | --- | --- |
 | `enabled?` | `boolean` | activé lorsqu'il est utilisable | Commutateur principal de description d'images. |
 | `backend?` | `"openai" \| "anthropic"` | automatique | La valeur explicite prévaut ; si elle est omise, un identifiant OAuth Anthropic stocké et utilisable est privilégié, sinon `openai`. |
-| `model?` | `string` | dépendant du backend | `gpt-5.6-luna` pour OpenAI ou `claude-sonnet-5` pour Anthropic. |
+| `model?` | `string` | dépendant du backend | `gpt-6-luna` pour OpenAI ou `claude-sonnet-5` pour Anthropic. |
 | `maxDescriptionsPerTurn?` | `number` | `8` | Nouvelles descriptions des ratés du cache admises par tour principal. `0` désactive les appels ; les valeurs non valides utilisent la valeur par défaut. |
 | `timeoutMs?` | `number` | `45000` | Délai d'expiration de la récupération par le service auxiliaire. Entier 1–2147483647. |
 
@@ -360,3 +357,6 @@ Cette classification règle les délais, pas les autorisations réseau. Sans req
 Désactiver le délai d'en-tête préserve l'annulation client et toute échéance globale englobante. Un `stallTimeoutSec` explicitement positif borne le silence du corps local ; sans délais locaux header/stall configurés, aucune borne automatique ne précède les en-têtes. Le JSON local de Chat/Messages natif utilise le budget stall ; le JSON public conserve `max(connectTimeoutMs ?? 200000, 5000)`. Le corps compact conserve 300 secondes par défaut, même en local. Les budgets image/recherche restent inchangés.
 
 Le bloc facultatif `opencodeClientExport` accepte `headerTimeoutMs`, `chunkTimeoutMs` et `timeoutMs` : millisecondes positives ou `false` pour désactiver. Les valeurs absentes préservent les défauts OpenCode ; les champs invalides sont omis. Ces réglages couvrent tout le provider, dans options V1 et settings V2. Voir [modèles locaux lents](/guides/opencode/#slow-local-models-prefill-timeouts).
+
+
+La protection du compte principal utilise deux seuils indépendants, court et long, de 98 % par défaut : des entiers de 80 à 100 avec `short <= long`. Chaque fenêtre peut bloquer seule. Après son réinitialisation connue, elle cesse de bloquer et demande une nouvelle lecture ; sans date connue, le blocage observé reste jusqu'à de nouvelles données. `use-remaining` pour `__main__` et les crédits disponibles autorisés après la limite contournent le verrou. La carte principale permet de déverrouiller temporairement une fenêtre pour l'utiliser jusqu'à 100 % ; utilisez aussi `PUT /api/settings` avec `codexMainAccountHardLockUnlock` ou `codexMainAccountHardLockResume`, ou `ocx system settings --main-account-hard-lock-unlock short` / `--main-account-hard-lock-resume short` (valeurs `short`, `long`, `both`, envoyées seules). Modifiez les seuils dans la carte ou avec `--main-account-hard-lock-short N` et `--main-account-hard-lock-long N`. Le déverrouillage prend fin à la réinitialisation de la fenêtre, au changement de connexion principale, à l'observation d'une autre réinitialisation ou au redémarrage d'OpenCodex ; sans date connue, il dure au plus une fenêtre. À 100 %, Codex Desktop désactive Envoyer pour tous les modèles. Les réglages invalides figurent dans les diagnostics de démarrage et `mainAccountHardLock.configIssues`.

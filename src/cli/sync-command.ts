@@ -2,7 +2,7 @@ import type { CliDispatchDeps } from "./dispatch";
 import type { OwnedIntegrationRefreshOutcome } from "../integrations/owned-refresh";
 import { syncModelsToCodex } from "../codex/sync";
 import { HUB_GATED_SKIP_MESSAGE } from "../codex/desired-state";
-import { handleRestartScopeAfterWrite, readRestartScope, type RestartScope } from "./restart-scope";
+import { connectedSyncRestartReport, handleRestartScopeAfterWrite, readRestartScope, type RestartScope } from "./restart-scope";
 import { terminalSafeError, terminalSafeText } from "./runtime-api";
 import { parseSyncFanoutFlags } from "./sync-flags";
 import { projectLocalSyncResult } from "./local-sync-result";
@@ -60,7 +60,8 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
     if (expectation || clientState.kind === "connected") {
       try {
         const { syncConnectedClient } = await import("../client/connect");
-        const result = await syncConnectedClient(expectation ? { restartCodex, expect: expectation } : { restartCodex });
+        const result = await syncConnectedClient({ restartCodex, ...(expectation ? { expect: expectation } : {}),
+          ...(syncArgs.includes("--overwrite-conflict") ? { overwriteConflict: true, ...(flags.overwriteClient ? { overwriteClient: flags.overwriteClient } : {}) } : {}) });
         if (expectation) {
           // The root preflight skipped the shim repair for a pinned sync; the identity held, so
           // run it now, as an unpinned sync would have.
@@ -85,7 +86,33 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
             for (const line of describeHomeCodexSettings(settings.document.settings)) console.log(`  ${terminalSafeText(line)}`);
           }
         }
-        await handleConnectedSyncCatalogWrite(result, restartScope);
+        if (result.routeIntent) {
+          // Only a core (Codex) route failure fails the sync; optional clients are partial warnings.
+          const { splitRouteSyncOutcomes, OPTIONAL_CLIENT_WARNINGS_MARKER } = await import("../link/route-sync-warnings");
+          const { core, optional } = splitRouteSyncOutcomes(result.routeIntent.outcomes);
+          for (const row of core) {
+            console.error(`Route to ${row.client}: ${row.outcome}.`);
+            process.exitCode = 1;
+          }
+          for (const row of optional) {
+            console.error(`Route to ${row.client}: ${row.outcome} (warning${row.message ? `: ${terminalSafeText(row.message)}` : ""}).`);
+          }
+          if (optional.length > 0) {
+            // Freshness of the catalog and settings is reported above; this line only names the warnings.
+            console.error(`Partial sync: ${optional.length === 1 ? "1 optional client needs" : `${optional.length} optional clients need`} attention (${optional.map(row => row.client).join(", ")}); they do not fail this sync. See ocx route to status.`);
+            // The Home reads this exact line from a pinned sync (src/link/sync-fanout-classify.ts).
+            if (expectation) console.error(OPTIONAL_CLIENT_WARNINGS_MARKER);
+          }
+        }
+        // The same pinned Link Child command is used by the unattended scheduler.
+        const scope = expectation ? { ...restartScope, allowForce: false } : restartScope;
+        const restart = await handleConnectedSyncCatalogWrite(result, scope);
+        const restartReport = connectedSyncRestartReport(restart, Boolean(expectation));
+        if (restartReport === "withheld") {
+          // The Home reads this exact line from a restarting pinned sync (src/link/sync-fanout-classify.ts).
+          const { RESTART_WITHHELD_MARKER } = await import("../link/sync-fanout-classify");
+          console.error(RESTART_WITHHELD_MARKER);
+        } else if (restartReport === "incomplete") process.exitCode = 1;
         if (result.applyRecordFailed) {
           console.error("The Home's Codex settings were applied, but the apply record could not be written; the client runtime was not restarted. Run 'ocx sync' again.");
           process.exitCode = 1;
@@ -169,7 +196,8 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
     const requestedConfigRestart = (restartScope.appServers || restartScope.desktopApp)
       && synced.ok && synced.configChanged === true;
     if (synced.catalogWritten || synced.cacheSynced || requestedConfigRestart) {
-      await handleRestartScopeAfterWrite(restartScope, console);
+      const restart = await handleRestartScopeAfterWrite(restartScope, console);
+      if (restart.restartIncomplete) code = 1;
     }
     // `ocx sync` is a direct CLI path; it does not call the management
     // `/api/sync` route. Refresh already-connected file integrations here too,
@@ -179,7 +207,7 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
       if (live) {
         try {
           const config = deps.loadConfig();
-          const { refreshOwnedCatalogIntegrations } = await import("../integrations/catalog-refresh");
+          const { catalogRefreshClientIds, refreshOwnedCatalogIntegrations } = await import("../integrations/catalog-refresh");
           results.push(...await refreshOwnedCatalogIntegrations({
             models: async () => {
               const { loadExportModels } = await import("../server/management/model-rows");
@@ -187,10 +215,13 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
             },
             config,
             port: live.port,
-          }, ["mcode", "pi", "raycast", "omo", "cline", "commandcode", "droid", "opencode", "kilo", "qoder", "qoder-cn", "workbuddy", "workbuddy-ai", "hermes", "t3code"]));
+          }, catalogRefreshClientIds("cliSync")));
         } catch (error) {
           console.warn(`Client integrations were not refreshed: ${error instanceof Error ? error.message : String(error)}`);
         }
+        // Pi's raw nested selectors are proven by the serving proxy, so its refresh runs there.
+        const { refreshPiThroughServer } = await import("./pi-sync");
+        results.push(...await refreshPiThroughServer({ findLiveProxy: async () => live }));
       }
       // Even without a live proxy, report why Aside could not sync. Its server
       // owner is never bypassed, and another client's failure cannot hide it.
@@ -204,6 +235,18 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
         const label = result.profileId === undefined ? result.client : `${result.client}:${result.profileId}`;
         if (result.changed) console.log(`${label} integration refreshed from the current catalog.`);
         else if (result.reason) console.warn(`${label} integration was not refreshed: ${result.reason}${result.residual ? " Recovery did not finish." : ""}${result.snapshotPath ? ` Backup: ${result.snapshotPath}` : ""}`);
+      }
+    }
+    if (synced.status !== "refused") {
+      const { homeRouteIntentInUse, readRouteIntentState } = await import("../routing/route-intent-state");
+      if (homeRouteIntentInUse(readRouteIntentState())) {
+        const { syncHomeRouteTo } = await import("../routing/route-to-local");
+        const { packageVersion } = await import("../lib/package-version");
+        const outcomes = await syncHomeRouteTo({ ...deps.loadConfig(), ...(live ? { port: live.port } : {}) }, packageVersion("0.0.0"), syncArgs.includes("--overwrite-conflict"), flags.overwriteClient,
+          undefined, { onAsideUnresolved: message => console.warn(message) });
+        for (const row of outcomes) {
+          if (row.outcome !== "current" && row.outcome !== "not_installed") { console.error(`${row.client}: ${row.outcome}`); code = 1; }
+        }
       }
     }
     return code || (typeof process.exitCode === "number" ? process.exitCode : 0);
@@ -226,18 +269,22 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
       runChild: async (link, deadline, options) => {
         const runner = fanoutSshRunner(deadline);
         let platform: "posix" | "windows";
-        try { platform = link.remotePlatform ?? await requireRemotePlatformFramed(runner, link.alias, linkKnownHostsPath()); }
+        try { platform = link.remotePlatform ?? await requireRemotePlatformFramed(runner, link.alias, link.explicitRoute ?? null, linkKnownHostsPath()); }
         catch (error) {
           if (error instanceof FanoutProcessError && (error.reason === "deadline-exceeded" || error.reason === "termination-unconfirmed")) return { state: "timed-out", reason: error.reason, exit: null };
           return { state: "failed", reason: "platform-probe-failed", exit: null };
         }
         type Run = { state: ChildResult["state"]; reason: string | null; exit: number | null; executable?: "ocx-child" };
+        // An ephemeral ocx-child gets the plain catalog sync: it never reads route intent, so it
+        // has nothing to overwrite and refuses the flags.
+        const overwrite = link.childKind !== "ephemeral" && deps.args.includes("--overwrite-conflict");
+        const overwriteOptions = overwrite ? { overwrite: true, ...(flags.overwriteClient ? { overwriteClient: flags.overwriteClient } : {}) } : {};
         const runPinned = async (restart: ChildRestart): Promise<PinnedRun<Run>> => {
           // Revision 6: with the shared deadline spent before the restarting sync, nothing is sent to the Child.
           if (restart !== "none" && deadline - Date.now() <= 0) return { sync: { state: "timed-out", reason: "deadline-exceeded", exit: null }, notRun: true };
           try {
-            const result = await runFanoutProcess(buildExecArgv({ alias: link.alias, knownHostsFile: linkKnownHostsPath(),
-              argv: remotePinnedSyncArgv(link.id, platform, restart === "none" ? {} : { restart }) }), { timeoutMs: Math.max(0, deadline - Date.now()) });
+            const result = await runFanoutProcess(buildExecArgv({ alias: link.alias, knownHostsFile: linkKnownHostsPath(), route: link.explicitRoute ?? null,
+              argv: remotePinnedSyncArgv(link.id, platform, { ...(restart === "none" ? {} : { restart }), ...overwriteOptions }) }), { timeoutMs: Math.max(0, deadline - Date.now()) });
             const verdict = classifySyncResult(result, { expectSelectedKind: restart !== "none" });
             return { sync: { ...verdict, exit: result.code }, notRun: pinnedSyncRanNothing(verdict, result) };
           } catch (error) {
@@ -267,7 +314,7 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
 async function handleConnectedSyncCatalogWrite(
   result: { catalogWritten: boolean; cacheSynced: boolean },
   scope: RestartScope,
-): Promise<void> {
+) {
   if (!result.catalogWritten && !result.cacheSynced) return;
-  await handleRestartScopeAfterWrite(scope, console);
+  return await handleRestartScopeAfterWrite(scope, console);
 }

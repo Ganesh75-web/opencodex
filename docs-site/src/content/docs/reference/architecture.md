@@ -52,7 +52,8 @@ the `server/responses.ts` facade and its `server/responses/*.ts` modules:
    records request lifecycle metadata. Drain responses use the receiving listener's CORS policy. It serves `GET /v1/models`, `POST /v1/responses`,
    `POST /v1/responses/compact`, `POST /v1/images/generations` / `POST /v1/images/edits`
    (relayed to an OpenAI-family upstream by `server/images.ts` for codex's built-in `image_gen`
-   tool), `POST /v1/live` / `POST /v1/realtime/calls` (ChatGPT / Codex App voice and OpenAI
+   tool), `POST /v1/memories/trace_summarize` (relayed to the configured native ChatGPT provider),
+   `POST /v1/live` / `POST /v1/realtime/calls` (ChatGPT / Codex App voice and OpenAI
    Realtime call-create, relayed by `server/live.ts`), sideband WebSocket joins on
    `/v1/live/{callId}` (and `/v1/realtime?call_id=`), and the optional WebSocket upgrade on
    `/v1/responses`.
@@ -68,7 +69,9 @@ the `server/responses.ts` facade and its `server/responses/*.ts` modules:
 6. For routed models with a hosted `web_search` tool, `web-search/` exposes a synthetic function,
    executes the real search through the configured backend (the OpenAI/ChatGPT sidecar or Anthropic),
    feeds results back to the routed model, and repeats within the configured loop limit. This loop
-   supports only the standard HTTP path; adapters that implement `runTurn`, such as Cursor, bypass it.
+   uses the fetch-based path for ordinary HTTP adapters. Adapters that implement `runTurn`,
+   including Cursor, use the separate `runTurnWebSearchLoop` in
+   `server/responses/run-turn-execution.ts` when the search plan is eligible.
 7. `bridge/sse.ts` / `bridge/response-json.ts` produces Responses SSE or JSON. `server/request-log.ts` and `usage/` collect terminal
    status, latency, provider/model labels, and best-effort token usage without changing the response.
 
@@ -142,9 +145,12 @@ single non-streaming response object from the same events.
 `server/management/*.ts`. Its `/api/*` routes cover safe config/settings,
 provider CRUD and key pools, model selection/context caps/v2 controls, catalog sync, diagnostics and
 debug logs, usage and quotas, sidecar settings, updates, generated client API keys, OAuth login/status/
-logout and account selection, Codex account management, and graceful stop. `server/auth-cors.ts`
-requires `OPENCODEX_API_AUTH_TOKEN` for both `/api/*` and `/v1/*` when the proxy binds beyond
-loopback; configured `corsAllowOrigins` entries extend the local-origin allowlist.
+logout and account selection, Codex account management, and graceful stop. Management access to
+`/api/*` uses the separate `OPENCODEX_ADMIN_AUTH_TOKEN` or generated admin token; the dashboard
+uses management sessions. Model admission on `/v1/*` uses data-plane credentials, such as
+`OPENCODEX_API_AUTH_TOKEN` or configured client API keys. `server/auth-cors.ts` requires a data
+credential when binding beyond loopback; a model token does not grant management access.
+Configured `corsAllowOrigins` entries extend the local-origin allowlist.
 
 OAuth implementations live in `oauth/`; access tokens are loaded or refreshed immediately before a
 routed call, while `oauth/token-guardian.ts` can proactively refresh only providers whose policy
@@ -173,7 +179,7 @@ later quota updates are attributed to the serving account, not retroactively
 added to headers already sent. A failure after a WS request was sent does not
 trigger an automatic HTTP resend. These mappings do not enable the client-facing
 WebSocket setting or change other providers' transport selection.
-Bundled Bun 1.3.14, prereleases, and unverifiable runtime identities use HTTP/SSE. Successful
+The current package bundles Bun **1.5.0**. Older bundles such as Bun 1.3.14, prereleases, and unverifiable runtime identities use HTTP/SSE instead of that upstream WS optimization. Successful
 upstream WS responses keep the downstream SSE contract and bypass `tee()` through a bounded eager
 single-reader relay (4 MiB per raw/enveloped frame and an 8 MiB producer queue). Queue overflow
 closes the upstream and emits a terminal downstream `response.failed` event followed by `[DONE]`.
@@ -192,6 +198,10 @@ terminal `response.failed` event with `context_length_exceeded` instead of relay
 unknown status. This lets Codex stop its reconnect loop and apply its own context-compaction policy
 on the next turn. OpenCodex does not silently delete prompts or images; reduce the current input or
 retry after compaction. Non-streaming API callers continue to receive the provider's HTTP 413.
+A translated route whose provider answers HTTP 400 or 422 with a definite overflow verdict, such as
+Anthropic's `prompt is too long: N tokens > M maximum`, ends the same way and keeps the provider's
+wording. Non-streaming callers receive HTTP 400 with `context_length_exceeded`. Overflow wording quoted
+inside a parameter validation error, or a per-minute token limit, keeps its ordinary classification.
 
 Codex context compaction works for routed models. `server/responses/compact.ts` handles
 `POST /v1/responses/compact` by running an internal routed summarization turn and returning compacted
@@ -251,8 +261,9 @@ keepalives do not reset the adapter-event stall watchdog. The default stall
 timeout stays 300 seconds; encrypted compaction content is preserved unchanged.
 
 Native compact response buffering also enforces a body-byte inactivity deadline
-using `stallTimeoutSec` (300 seconds for a public upstream, disabled for a local one,
-and disabled everywhere when set to `0`). Nonempty chunks reset that
+using `stallTimeoutSec`. Unlike streaming, this route keeps its 300-second default even
+for a local upstream, because it buffers the whole body while holding an active-turn
+lease; an explicit value, including `0`, still wins. Nonempty chunks reset that
 deadline; a stalled body returns HTTP 504, client cancellation retains HTTP 499,
 and cleanup does not wait for a stuck upstream cancellation promise. The 32 MiB
 response ceiling and the original body bytes are preserved.

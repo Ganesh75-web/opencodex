@@ -26,7 +26,7 @@ import type { OcxConfig } from "../types";
 import { claudeConfigDir } from "./auth-detect";
 import { inspectDesktop3pConfigLibrary } from "./desktop-3p";
 import { claudeInterceptCaCertPath, ensureLocalInterceptCa } from "./intercept/local-ca";
-import { claudeInterceptEnabled, claudeInterceptProxyPort } from "./intercept/port-policy";
+import { claudeInterceptConfigured, claudeInterceptEnabled, claudeInterceptProxyPort } from "./intercept/port-policy";
 import { ensureClaudeInterceptProxyToken, readClaudeInterceptProxyToken } from "./intercept/proxy-auth";
 import {
   applyClaudeInterceptSettings,
@@ -55,6 +55,8 @@ export interface ClaudeDesktopModeObservation {
   ownedGatewaySelected?: boolean;
   /** Claude Code's settings carry first-party env that opencodex wrote (applied or stale). */
   ownedFirstPartySettings?: boolean;
+  /** Claude Code's settings could not be read, so first-party mode could not be ruled out. */
+  firstPartySettingsUnreadable?: boolean;
 }
 
 /**
@@ -107,7 +109,7 @@ export function recordClaudeDesktopMode(
  * names the fix, instead of silently replacing the operator's mode.
  */
 export function resolveClaudeDesktopApplyMode(
-  config: Pick<OcxConfig, "claudeCode" | "runtimeRole">,
+  config: Pick<OcxConfig, "claudeCode" | "runtimeRole" | "client">,
   observed: ClaudeDesktopModeObservation = {},
 ): ClaudeDesktopMode {
   return resolveClaudeDesktopMode(config, observed);
@@ -119,28 +121,22 @@ export interface DesktopFirstPartyTarget {
   env: ClaudeInterceptEnv;
 }
 
-function firstPartyTarget(
-  config: Pick<OcxConfig, "claudeCode" | "port">,
-  opencodexConfigDir: string,
-  authToken: string,
-): DesktopFirstPartyTarget {
-  const proxyPort = claudeInterceptProxyPort(config, config.port ?? 10100);
-  const caCertPath = claudeInterceptCaCertPath(opencodexConfigDir);
-  return { proxyPort, caCertPath, env: buildClaudeInterceptEnv(proxyPort, caCertPath, authToken) };
-}
-
 /** The settings env a first-party apply on this machine writes (CA and token are created on demand). */
 export function desktopFirstPartyTarget(
   config: Pick<OcxConfig, "claudeCode" | "port">,
   opencodexConfigDir = getConfigDir(),
 ): DesktopFirstPartyTarget {
-  return firstPartyTarget(config, opencodexConfigDir, ensureClaudeInterceptProxyToken(opencodexConfigDir));
+  const proxyPort = claudeInterceptProxyPort(config, config.port ?? 10100);
+  if (proxyPort === null) throw new RangeError("Set claudeCode.intercept.port to a valid TCP port.");
+  const caCertPath = claudeInterceptCaCertPath(opencodexConfigDir);
+  const authToken = ensureClaudeInterceptProxyToken(opencodexConfigDir);
+  return { proxyPort, caCertPath, env: buildClaudeInterceptEnv(proxyPort, caCertPath, authToken) };
 }
 
 export interface DesktopFirstPartyInspection {
-  /** False when the server will not run the intercept pair (client role, intercept disabled). */
+  /** False when the server cannot run the pair, including an unavailable default port. */
   interceptEnabled: boolean;
-  proxyPort: number;
+  proxyPort: number | null;
   caCertPath: string;
   settings: ClaudeInterceptSettingsState;
   /** settings.json carries exactly the env the current config would write. */
@@ -152,6 +148,8 @@ export interface DesktopFirstPartyInspection {
 export interface DesktopFirstPartyOptions {
   opencodexConfigDir?: string;
   claudeConfigDir?: string;
+  /** Read-only projections cap settings bytes and validate the opened descriptor. */
+  settingsReadLimit?: number;
 }
 
 /** Prepare rollback before replacing a gateway, without changing settings. */
@@ -168,19 +166,25 @@ export function captureDesktopFirstPartyRollback(
 }
 
 export function inspectDesktopFirstParty(
-  config: Pick<OcxConfig, "claudeCode" | "port" | "runtimeRole">,
+  config: Pick<OcxConfig, "claudeCode" | "port" | "runtimeRole" | "client">,
   options: DesktopFirstPartyOptions = {},
+  boundProxyPort: number | null = null,
 ): DesktopFirstPartyInspection {
   const opencodexConfigDir = options.opencodexConfigDir ?? getConfigDir();
-  // Inspection is read-only: a missing token means no apply or runtime start produced one,
-  // so an owned env can never match the empty credential — it classifies stale, and a real
-  // apply is what refreshes it.
-  const target = firstPartyTarget(config, opencodexConfigDir, readClaudeInterceptProxyToken(opencodexConfigDir) ?? "");
-  const settings = inspectClaudeInterceptSettings(target.env, options.claudeConfigDir);
+  // Only status readers can supply a live listener. Never infer a target from settings.json.
+  const proxyPort = claudeInterceptProxyPort(config, config.port ?? 10100) ?? boundProxyPort;
+  const caCertPath = claudeInterceptCaCertPath(opencodexConfigDir);
+  const token = proxyPort === null ? null : readClaudeInterceptProxyToken(opencodexConfigDir);
+  // Without a target, still recognize an owned env as stale so it can be removed.
+  const expected = proxyPort === null || token === null
+    ? { HTTPS_PROXY: null, NODE_EXTRA_CA_CERTS: caCertPath }
+    : buildClaudeInterceptEnv(proxyPort, caCertPath, token);
+  const settings = inspectClaudeInterceptSettings(expected, options.claudeConfigDir,
+    { maxBytes: options.settingsReadLimit });
   return {
-    interceptEnabled: claudeInterceptEnabled(config),
-    proxyPort: target.proxyPort,
-    caCertPath: target.caCertPath,
+    interceptEnabled: claudeInterceptConfigured(config) && proxyPort !== null,
+    proxyPort,
+    caCertPath,
     settings,
     applied: settings.kind === "applied",
     stale: settings.kind === "stale",
@@ -192,7 +196,7 @@ export function inspectDesktopFirstParty(
  * settings file is no evidence, and a foreign proxy env is never mistaken for ours.
  */
 export function observeClaudeDesktopMode(
-  config: Pick<OcxConfig, "claudeCode" | "port" | "runtimeRole">,
+  config: Pick<OcxConfig, "claudeCode" | "port" | "runtimeRole" | "client">,
   options: DesktopFirstPartyOptions = {},
 ): ClaudeDesktopModeObservation {
   const observed: ClaudeDesktopModeObservation = {};
@@ -206,8 +210,10 @@ export function observeClaudeDesktopMode(
     const kind = inspectDesktopFirstParty(config, options).settings.kind;
     observed.ownedFirstPartySettings = config.claudeCode?.cliFirstParty === true
       ? false : kind === "applied" || kind === "stale";
+    if (kind === "unreadable") observed.firstPartySettingsUnreadable = true;
   } catch { // no-excuse-ok: catch -- unreadable settings are no first-party evidence.
     observed.ownedFirstPartySettings = false;
+    observed.firstPartySettingsUnreadable = true;
   }
   return observed;
 }
@@ -260,7 +266,7 @@ export async function rollbackDesktopFirstPartySettled(configDir: string, rollba
  * path we point `NODE_EXTRA_CA_CERTS` at exists before Claude Code ever reads it.
  */
 export function applyDesktopFirstParty(
-  config: Pick<OcxConfig, "claudeCode" | "port" | "runtimeRole">,
+  config: Pick<OcxConfig, "claudeCode" | "port" | "runtimeRole" | "client">,
   options: DesktopFirstPartyOptions = {},
 ): DesktopFirstPartyApplyResult {
   const opencodexConfigDir = options.opencodexConfigDir ?? getConfigDir();
@@ -283,7 +289,7 @@ export function applyDesktopFirstParty(
 
 /** Remove Desktop's share of the env, retaining the shared pair for a desired CLI. */
 export function removeDesktopFirstParty(
-  config: Pick<OcxConfig, "claudeCode" | "runtimeRole">,
+  config: Pick<OcxConfig, "claudeCode" | "runtimeRole" | "client">,
   options: DesktopFirstPartyOptions = {},
 ): ClaudeInterceptSettingsWrite & { retainedFor?: "cli" } {
   if (config.claudeCode?.cliFirstParty === true) {
@@ -301,7 +307,7 @@ export function removeDesktopFirstParty(
  * exceptions return the existing unreadable refusal so a committed gateway remains explicit.
  */
 export async function removeDesktopFirstPartySettled(
-  readConfig: () => Pick<OcxConfig, "claudeCode" | "runtimeRole">,
+  readConfig: () => Pick<OcxConfig, "claudeCode" | "runtimeRole" | "client">,
   options: DesktopFirstPartyOptions = {},
   remove: typeof removeDesktopFirstParty = removeDesktopFirstParty,
 ): Promise<ReturnType<typeof removeDesktopFirstParty>> {

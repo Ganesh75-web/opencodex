@@ -42,6 +42,7 @@ export function parseCliHead(argv: string[]): CliHead {
   const command = argv[0];
   const args = argv;
   // Codex owns its forwarded grammar; wrapper documentation is `ocx help codex`.
+  if (command === "internal" && ["claude-shim-launch", "claude-shim-prepare", "claude-shim-exec"].includes(args[1] ?? "")) return { kind: "command", command, args };
   if (command === "codex") return { kind: "command", command, args };
   if (command === "update" && isOrchestratedUpdateArgv(args.slice(1))) return { kind: "command", command, args };
   if (command === "--version" || command === "-v" || command === "version") {
@@ -141,7 +142,7 @@ export async function runCli(argv: string[]): Promise<CliHead> {
         process.exit(1);
       }
       if (head.command === "stop" && !parseStopApproval(head.args.slice(1)).ok) {
-        console.error("Usage: ocx stop [--json [--expect-pid <pid> --expect-port <port> --expect-hostname <host> --expect-config-home <home> --expect-cli-version <version> --expect-compatibility-token <hex>]]");
+        console.error("Usage: ocx stop [--deadline-ms <ms>] [--json [--expect-pid <pid> --expect-port <port> --expect-hostname <host> --expect-config-home <home> --expect-cli-version <version> --expect-compatibility-token <hex>]]");
         process.exit(64);
       }
       const uninstallError = uninstallArgsError(head.command, head.args);

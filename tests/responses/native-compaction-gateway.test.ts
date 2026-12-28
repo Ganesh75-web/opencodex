@@ -15,6 +15,7 @@ import * as destinations from "../../src/providers/openai-tiers-destination";
 import type { OcxProviderConfig } from "../../src/types";
 import { compactionItemToText, encodeCompactionSummary } from "../../src/responses/compaction";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
+import { setReplayRefusalRetryable, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../src/lib/upstream-retry";
 
 const gateway: OcxProviderConfig = {
   adapter: "openai-responses", baseUrl: "https://gateway.example/v1", authMode: "key",
@@ -71,6 +72,28 @@ describe("native gateway transport", () => {
     if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousHome;
   });
+
+  for (const retryable of [false, true]) test.each(["none", "body", "header"])(
+    `native compact reset refusal honors %s veto (retryable=${retryable})`, async veto => {
+      setReplayRefusalRetryable(retryable);
+      try {
+        let sends = 0;
+        globalThis.fetch = (async () => {
+          sends++;
+          return Response.json({ error: { code: UPSTREAM_RESET_REPLAY_REFUSED_CODE,
+            ...(veto === "body" ? { retryable: false } : {}) } }, {
+            status: 503, headers: veto === "header" ? { "x-should-retry": "false" } : {},
+          });
+        }) as typeof fetch;
+        const config = { ...getDefaultConfig(), defaultProvider: "gw", providers: { gw: nativeProvider } };
+        const response = await handleResponsesCompact(compactionRequest(baseCompactionBody()), config, { model: "", provider: "" });
+        const allowRetry = retryable && veto === "none";
+        expect({ sends, status: response.status, retry: response.headers.get("x-should-retry") })
+          .toEqual({ sends: 1, status: allowRetry ? 502 : 429, retry: String(allowRetry) });
+        expect((await response.json()).error.code).toBe(UPSTREAM_RESET_REPLAY_REFUSED_CODE);
+      } finally { setReplayRefusalRetryable(false); }
+    },
+  );
 
   test("handler selects native passthrough instead of synthesizing ocx1 output", async () => {
     let sent: Record<string, unknown> = {};
@@ -330,6 +353,30 @@ describe("native gateway transport", () => {
     expect((await calls[0]!.json()).access_programs).toEqual({ cyber: "standard" });
   });
 
+  test.each([true, false])("native compact records Blue evidence only for a Codex send (canonical=%s)", async canonical => {
+    const calls: Request[] = [];
+    globalThis.fetch = (async (url, init) => {
+      if (String(url).includes("/models")) return Response.json({ models: ["gpt-daybreak-blue-latest", "gpt-6-sol"].map(slug => ({
+        slug, supported_in_api: true, visibility: "list", available_access_programs: { cyber: ["daybreak_blue"] },
+      })) });
+      calls.push(new Request(url, init));
+      return Response.json({ object: "response.compaction", output: [compactItem], access_programs: { cyber: "standard" } });
+    }) as typeof fetch;
+    const provider = canonical
+      ? { ...gateway, baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" as const }
+      : { ...gateway, supportsNativeCompactEndpoint: true };
+    const config = { ...getDefaultConfig(), defaultProvider: "gw", providers: { gw: provider } };
+    const log = { model: "", provider: "" };
+    const response = await handleResponsesCompact(compactionRequest(baseCompactionBody({
+      model: "gw/gpt-6-sol", access_programs: { cyber: "daybreak_blue" },
+    }), undefined, { authorization: "Bearer official-caller-fixture", "chatgpt-account-id": "fixture-blue-compact" }), config, log);
+    expect((await response.json()).output).toEqual([compactItem]);
+    expect(calls).toHaveLength(1);
+    expect((await calls[0]!.json()).access_programs).toEqual(canonical ? { cyber: "daybreak_blue" } : undefined);
+    if (canonical) expect(log).toHaveProperty("daybreakProgramOutcome", "reported_standard");
+    else expect(log).not.toHaveProperty("daybreakProgramOutcome");
+  });
+
   test.each([true, false])("custom Daybreak model uses endpoint capability, not canonical restrictions: %s", async native => {
     const calls: Request[] = [];
     globalThis.fetch = (async (url, init) => {
@@ -383,7 +430,8 @@ describe("native gateway transport", () => {
     { label: "custom configured total", policy: { enabled: true, attempts: 2 }, canonical: false, used: 1, expected: 1 },
     { label: "custom default", policy: undefined, canonical: false, used: 0, expected: 3 },
     { label: "custom disabled", policy: { enabled: false, attempts: 1 }, canonical: false, used: 0, expected: 3 },
-    { label: "canonical retains ladder", policy: { enabled: true, attempts: 1 }, canonical: true, used: 0, expected: 3 },
+    { label: "canonical default retains ladder", policy: undefined, canonical: true, used: 0, expected: 3 },
+    { label: "canonical configured one", policy: { enabled: true, attempts: 1 }, canonical: true, used: 0, expected: 1 },
   ])("v1 transient retry honors key-auth policy and shared budget: $label", async row => {
     let sends = 0;
     globalThis.fetch = (async (_url, _init) => {

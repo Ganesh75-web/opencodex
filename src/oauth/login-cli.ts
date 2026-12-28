@@ -3,20 +3,37 @@ import { modelSelectionGuidance } from "../cli/model-selection-guidance";
 import { initializeProviderModelSelection } from "../providers/initial-model-selection";
 import { openUrl } from "../lib/open-url";
 import { createBrowserLaunchReport } from "../lib/browser-launch-notice";
+import { isAgyAcpProvider } from "../config/schema/agy-acp-references";
+import { VIBE_ACP_SIGN_IN, isVibeAcpProvider } from "../config/schema/vibe-acp-references";
 import { loadConfig, saveConfig } from "../config";
 import { findLiveProxy } from "../server/proxy-liveness";
 import {
   requestBoundLocalProviderReload,
   type LocalProviderReloadResult,
 } from "../server/local-provider-reload-client";
-import { DEPRECATED_OAUTH_PROVIDER_ALIASES, isPublicOAuthProvider, listOAuthProviders, publicOAuthAuthenticationErrorMessage, runLogin, supportsCodeLoginMode } from "./index";
+import { DEPRECATED_OAUTH_PROVIDER_ALIASES, isPublicOAuthProvider, listOAuthProviders, publicOAuthAuthenticationErrorMessage, runLogin, supportsCodeLoginMode, supportsDeviceLoginMode } from "./index";
 import { classifyLoginCodeError } from "./login-flow-state";
 import { KEY_LOGIN_PROVIDERS, isKeyLoginProvider, validateApiKey, type KeyLoginProvider } from "./key-providers";
+import { carryUserReasoningLadders } from "../providers/user-reasoning-ladders";
 import type { OcxConfig, OcxProviderConfig } from "../types";
 import { configuredAdminToken } from "../lib/admin-secrets";
 import { codexAccountNamespaceProviderCollisionError } from "../codex/account-namespace-match";
+import {
+  getProviderRegistryEntry,
+  normalizedProviderEndpoint,
+  providerMatchesRegistryTransport,
+  type ProviderRegistryEntry,
+} from "../providers/registry";
 import { assertAnthropicInstanceLoginConfig } from "./store-anthropic-instance";
 import { reportOAuthLoginError } from "./login-cli-errors";
+import { terminalSafeText } from "../lib/terminal-safe-text";
+import {
+  ANTIGRAVITY_RISK_CLI_FLAG,
+  antigravityRiskDecisionMessage,
+  requiresAntigravityRiskAcknowledgement,
+  resolveAntigravityRiskAcknowledgement,
+} from "./antigravity-risk";
+import { isAgentDriven } from "../cli/agent-driven";
 
 /**
  * Seams a test drives in place of a browser, a terminal and a real provider. Production passes
@@ -33,6 +50,10 @@ export interface LoginCliDeps {
   warn?: (message: string) => void;
   /** Ask one question, read one line. Defaults to a readline prompt that owns its own lifetime. */
   ask?: (question: string) => Promise<string>;
+  /** Whether a person can answer a prompt. Defaults to stdin and stdout both being terminals. */
+  isInteractive?: () => boolean;
+  /** Whether a coding agent or CI runner drives this process. Defaults to isAgentDriven(). */
+  agentDriven?: () => boolean;
 }
 
 /**
@@ -115,9 +136,12 @@ export function warnIfLiveReloadSkipped(result: LocalProviderReloadResult | null
  * that used to be their only pointer to it.
  */
 export function loginUsageMessage(): string {
-  return `Usage: ocx login <provider> [--headless]\n`
-    + `  --headless:    no browser and no local port — approve in any browser, paste the code\n`
+  return `Usage: ocx login <provider> [--headless] [${ANTIGRAVITY_RISK_CLI_FLAG}]\n`
+    + `  --headless:    no browser and no local port — approve in any browser, then paste the code\n`
+    + `                 it shows or confirm the device code printed here\n`
     + `                 (${listCodeLoginProviders().join(", ")})\n`
+    + `  ${ANTIGRAVITY_RISK_CLI_FLAG}: google-antigravity only; accept the account-ban risk without\n`
+    + `                 the interactive prompt (the warning is still printed)\n`
     + `  Codex / ChatGPT: ocx login codex   (account pool, needs a running proxy; 'chatgpt' and\n`
     + `                   'openai' are the same route. An OpenAI platform key is 'openai-apikey'.)\n`
     + `  OAuth login:   ${listOAuthProviders().join(", ")}\n`
@@ -127,10 +151,18 @@ export function loginUsageMessage(): string {
 export interface LoginCliOptions {
   /** `--headless`: no callback server, no browser launch — print the URL and read back the code. */
   codeMode?: boolean;
+  /** `--accept-antigravity-risk`: accept the Antigravity warning without a prompt. */
+  acceptAntigravityRisk?: boolean;
 }
+
+const AGY_ACP_SIGN_IN = "Sign in on the proxy host with: agy acp --login";
 
 export async function handleLogin(provider?: string, deps: LoginCliDeps = {}, opts: LoginCliOptions = {}): Promise<void> {
   const name = (provider ?? "").trim().toLowerCase();
+  if (opts.acceptAntigravityRisk && !requiresAntigravityRiskAcknowledgement(DEPRECATED_OAUTH_PROVIDER_ALIASES[name] ?? name)) {
+    console.error(`${ANTIGRAVITY_RISK_CLI_FLAG} only applies to google-antigravity`);
+    process.exit(1);
+  }
   try {
     // Check raw ownership before tolerant loading can print diagnostics or fall back to defaults.
     if (name === "anthropic2") assertAnthropicInstanceLoginConfig({ providers: {} }, name);
@@ -145,9 +177,17 @@ export async function handleLogin(provider?: string, deps: LoginCliDeps = {}, op
     console.error(`${name} is deprecated; logging in as ${alias}`);
     return handleOAuthLogin(alias, deps, opts);
   }
+  if (isAgyAcpProvider(name, undefined)) {
+    console.log(AGY_ACP_SIGN_IN);
+    return;
+  }
+  if (isVibeAcpProvider(name, undefined)) {
+    console.log(VIBE_ACP_SIGN_IN);
+    return;
+  }
   if (isPublicOAuthProvider(name)) return handleOAuthLogin(name, deps, opts);
   if (opts.codeMode) {
-    console.error(`--headless needs a provider with a code-display login: ${listCodeLoginProviders().join(", ")}`);
+    console.error(`--headless needs a provider with a code-display or device login: ${listCodeLoginProviders().join(", ")}`);
     process.exit(1);
   }
   if (isKeyLoginProvider(name)) return handleKeyLogin(name, deps);
@@ -155,36 +195,49 @@ export async function handleLogin(provider?: string, deps: LoginCliDeps = {}, op
   process.exit(1);
 }
 
-/** OAuth providers that accept `ocx login <provider> --headless`. */
+/** OAuth providers that accept `ocx login <provider> --headless`: a code-display or a device login. */
 export function listCodeLoginProviders(): string[] {
-  return listOAuthProviders().filter(supportsCodeLoginMode);
+  return listOAuthProviders().filter(name => supportsCodeLoginMode(name) || supportsDeviceLoginMode(name));
 }
 
 /**
- * `--headless`: the provider displays the authorization code instead of redirecting anywhere, so
- * nothing is launched and nothing listens. Used where the browser is on another machine.
+ * `--headless`: nothing is launched and nothing listens, because the browser is on another machine.
+ * A code-display provider shows the authorization code to paste back here; a provider with only a
+ * device grant (xAI) shows a short code to confirm in that browser and settles on its own, so the
+ * same branch serves both and only the paste step differs (see `device` below).
  */
 async function handleCodeLogin(name: string, deps: LoginCliDeps): Promise<void> {
   const login = deps.runLogin ?? runLogin;
-  if (!supportsCodeLoginMode(name)) {
-    console.error(`${name} has no code-display login. Providers that do: ${listCodeLoginProviders().join(", ")}`);
+  // A provider without a code-display page but with a device grant (xAI) is headless the same
+  // way: the browser is elsewhere and nothing listens here. It shows a code instead of asking for one.
+  const device = !supportsCodeLoginMode(name) && supportsDeviceLoginMode(name);
+  if (!device && !supportsCodeLoginMode(name)) {
+    console.error(`${name} has no headless login (code-display or device). Providers that have one: ${listCodeLoginProviders().join(", ")}`);
     process.exit(1);
   }
   try {
     await withPrompt(deps.ask, async (ask) => {
       await login(name, {
         onAuth: ({ url, instructions }) => {
-          console.log(`\n🔐 Open this URL in any browser to approve ${name}:\n${url}\n`);
-          if (instructions) console.log(instructions);
+          // Both are provider-supplied. `--headless` for xAI is the device grant, whose instructions
+          // quote the provider's user code; a control sequence there would drive this tty.
+          console.log(`\n🔐 Open this URL in any browser to approve ${name}:\n${terminalSafeText(url)}\n`);
+          if (instructions) console.log(terminalSafeText(instructions));
         },
-        onProgress: (m) => console.log(`   ${m}`),
+        // The Meta Muse device flow's last line quotes an action URL from the provider payload, so
+        // this is not a fixed sentence: it is provider-derived text on its way to a tty.
+        onProgress: (m) => console.log(`   ${terminalSafeText(m)}`),
         onManualCodeInput: async () => await ask("Paste the code shown after approval: "),
-      }, { codeMode: true });
+      }, device ? { flow: "device" } : { codeMode: true });
     });
   } catch (error) {
     // Never let the raw error reach stderr: a token endpoint's error body can quote the pasted
     // code back. Only fixed, allowlisted text and the machine-readable reason are printed.
-    console.error(`\n❌ ${name} login failed (${classifyLoginCodeError(error)}): ${publicOAuthAuthenticationErrorMessage(error)}`);
+    // The reason comes from the same classifier the management API reports, so a definitive
+    // refusal (a redirect the client will not follow) reads as `oauth_authentication_failed`
+    // here and in `GET /api/oauth/status` rather than as a bad code or a network fault.
+    const reason = classifyLoginCodeError(error);
+    console.error(`\n❌ ${name} login failed (${reason}): ${publicOAuthAuthenticationErrorMessage(error)}`);
     process.exit(1);
   }
   const reload = await notifyRunningProxyAfterOAuthLogin(name);
@@ -195,6 +248,21 @@ async function handleCodeLogin(name: string, deps: LoginCliDeps): Promise<void> 
 
 export async function handleOAuthLogin(name: string, deps: LoginCliDeps = {}, opts: LoginCliOptions = {}): Promise<void> {
   if (name === "anthropic2") assertAnthropicInstanceLoginConfig(loadConfig(), name);
+  // Runs in-process, so there is no management API check behind it: this prompt is the gate.
+  if (requiresAntigravityRiskAcknowledgement(name)) {
+    const decision = await resolveAntigravityRiskAcknowledgement({
+      flag: opts.acceptAntigravityRisk === true,
+      // readline writes the question to stdout, so both ends must be a terminal.
+      interactive: (deps.isInteractive ?? (() => process.stdin.isTTY === true && process.stdout.isTTY === true))(),
+      agentDriven: (deps.agentDriven ?? isAgentDriven)(),
+      warn: text => console.error(text),
+      ask: question => withPrompt(deps.ask, ask => ask(question)),
+    });
+    if (decision !== "accepted") {
+      console.error(antigravityRiskDecisionMessage(decision));
+      process.exit(1);
+    }
+  }
   if (opts.codeMode) return handleCodeLogin(name, deps);
   const login = deps.runLogin ?? runLogin;
   const launch = deps.openUrl ?? openUrl;
@@ -203,17 +271,17 @@ export async function handleOAuthLogin(name: string, deps: LoginCliDeps = {}, op
     await login(name, {
       onAuth: ({ url, instructions }) => {
         if (!url) {
-          if (instructions) console.log(instructions);
+          if (instructions) console.log(terminalSafeText(instructions));
           return;
         }
-        console.log(`\n🔐 Opening browser for ${name} login...\n${url}\n`);
-        if (instructions) console.log(instructions);
+        console.log(`\n🔐 Opening browser for ${name} login...\n${terminalSafeText(url)}\n`);
+        if (instructions) console.log(terminalSafeText(instructions));
         // The controller does not await onAuth, so the launcher's answer cannot be reported from
         // here — this returns long before it arrives. It reports itself instead, and the one
         // thing that could collide with it waits below (#5261).
         browser.track(launch(url));
       },
-      onProgress: (m) => console.log(`   ${m}`),
+      onProgress: (m) => console.log(`   ${terminalSafeText(m)}`),
       onManualCodeInput: async () => {
         // "or wait for browser" is a lie if nothing opened, and a warning printed after readline
         // has drawn the prompt lands on the line the user is typing on.
@@ -263,10 +331,51 @@ export function providerConfigFromKeyLoginProvider(def: KeyLoginProvider, key: s
 }
 
 /**
+ * Whether a saved row points at the same fixed destination as a registry entry,
+ * including a declared destination alias. The saved adapter must be the one the
+ * registry declares for that exact URL (the entry's own adapter, or the matching
+ * alias's adapter). Key rotation is allowed for these rows while their saved
+ * destination and adapter are kept; anything else is still a conflict.
+ */
+function savedKeyLoginMatchesRegistryDestination(
+  entry: ProviderRegistryEntry,
+  existing: Pick<OcxProviderConfig, "baseUrl" | "adapter"> & Partial<Pick<OcxProviderConfig, "authMode">>,
+): boolean {
+  if (entry.allowBaseUrlOverride || /\{[^}]*\}/.test(entry.baseUrl)) return false;
+  if (typeof existing.baseUrl !== "string" || !existing.baseUrl) return false;
+  if (existing.authMode !== undefined && existing.authMode !== "key") return false;
+  const endpoint = normalizedProviderEndpoint(existing.baseUrl);
+  if (normalizedProviderEndpoint(entry.baseUrl) === endpoint && existing.adapter === entry.adapter) return true;
+  return (entry.destinationAliases ?? []).some(alias =>
+    normalizedProviderEndpoint(alias.baseUrl) === endpoint && alias.adapter === existing.adapter);
+}
+
+/**
+ * Refuse to replace a saved provider row that owns a different destination under a
+ * newly promoted key-login id. `preserveCustomDestination` keeps routing bound to
+ * that custom row, but key login would otherwise overwrite the row itself with the
+ * built-in preset destination. A saved alias row at the same fixed destination may
+ * rotate its key without having its adapter rewritten.
+ */
+export function keyLoginDestinationConflict(
+  name: string,
+  existing: OcxProviderConfig | undefined,
+): string | undefined {
+  if (!existing) return undefined;
+  const entry = getProviderRegistryEntry(name);
+  if (entry?.preserveCustomDestination !== true) return undefined;
+  if (providerMatchesRegistryTransport(name, existing)) return undefined;
+  if (savedKeyLoginMatchesRegistryDestination(entry, existing)) return undefined;
+  return `provider "${name}" is already configured with a different destination; refusing to replace it. Remove or rename the existing provider before logging in`;
+}
+
+/**
  * Merge a freshly built key-login provider row with a previously saved row,
- * carrying operator-owned fields the key-provider preset cannot know about.
- * Currently that is the user-configured modelCosts overlay: rotating the API
- * key must not silently revert Logs/Usage estimates to catalog prices.
+ * carrying operator-owned fields the key-provider preset cannot know about:
+ * the modelCosts overlay, explicit per-model wire choices, and an operator's
+ * disabled state. Rotating the API key must not silently revert Logs/Usage
+ * estimates to catalog prices, discard a model's chosen adapter, or re-enable a
+ * provider the operator disabled.
  */
 export function mergeKeyLoginProviderRow(
   provider: OcxProviderConfig,
@@ -275,7 +384,44 @@ export function mergeKeyLoginProviderRow(
   return {
     ...provider,
     ...(existing?.modelCosts !== undefined ? { modelCosts: existing.modelCosts } : {}),
+    ...(existing?.modelAdapters !== undefined ? { modelAdapters: existing.modelAdapters } : {}),
+    ...(existing?.disabled !== undefined ? { disabled: existing.disabled } : {}),
   };
+}
+
+/**
+ * The row a key login saves: the merged preset row, except that a saved row on a
+ * declared destination alias keeps that alias's URL and adapter. Rotating a key must
+ * not silently move the row to the preset's canonical host.
+ */
+export function keyLoginRowForCommit(
+  name: string,
+  provider: OcxProviderConfig,
+  existing: OcxProviderConfig | undefined,
+): OcxProviderConfig {
+  const merged = mergeKeyLoginProviderRow(provider, existing);
+  const entry = getProviderRegistryEntry(name);
+  if (
+    existing
+    && entry?.preserveCustomDestination === true
+    && !providerMatchesRegistryTransport(name, existing)
+    && savedKeyLoginMatchesRegistryDestination(entry, existing)
+  ) {
+    merged.baseUrl = existing.baseUrl;
+    merged.adapter = existing.adapter;
+  }
+  // A saved row's endpoint paths go with its destination: a retained per-model Responses
+  // override still needs the saved `responsesPath`. Only when the saved row and the new row point
+  // at the same endpoint, so a custom path never follows a key login onto a different host.
+  if (existing && typeof existing.baseUrl === "string" && typeof merged.baseUrl === "string"
+    && normalizedProviderEndpoint(existing.baseUrl) === normalizedProviderEndpoint(merged.baseUrl)) {
+    if (existing.responsesPath !== undefined) merged.responsesPath = existing.responsesPath;
+    if (existing.chatCompletionsPath !== undefined) merged.chatCompletionsPath = existing.chatCompletionsPath;
+    if (existing.adapter === merged.adapter && (existing.authMode === undefined || existing.authMode === "key")) {
+      carryUserReasoningLadders(merged, {}, existing);
+    }
+  }
+  return merged;
 }
 
 /**
@@ -291,8 +437,9 @@ export async function commitKeyLoginProvider(
   provider: OcxProviderConfig,
   onLiveReload?: (result: LocalProviderReloadResult | null) => void,
 ): Promise<OcxProviderConfig> {
-  const mergedProvider = mergeKeyLoginProviderRow(provider, config.providers[name]);
-  initializeProviderModelSelection(name, mergedProvider, config.providers[name], config);
+  const existing = config.providers[name];
+  const mergedProvider = keyLoginRowForCommit(name, provider, existing);
+  initializeProviderModelSelection(name, mergedProvider, existing, config);
   config.providers[name] = mergedProvider;
   saveConfig(config);
   // Evaluate the reload BEFORE the optional call: `onLiveReload?.(await ...)` short-circuits
@@ -307,9 +454,22 @@ export async function handleKeyLogin(name: string, deps: LoginCliDeps = {}): Pro
   const def = KEY_LOGIN_PROVIDERS[name];
   const launch = deps.openUrl ?? openUrl;
   const preflightConfig = loadConfig();
+  if (isAgyAcpProvider(name, preflightConfig.providers[name]) || isAgyAcpProvider(name, def)) {
+    console.log(AGY_ACP_SIGN_IN);
+    return;
+  }
+  if (isVibeAcpProvider(name, preflightConfig.providers[name]) || isVibeAcpProvider(name, def)) {
+    console.log(VIBE_ACP_SIGN_IN);
+    return;
+  }
   const namespaceCollision = codexAccountNamespaceProviderCollisionError(preflightConfig.codexAccountNamespaces, name);
   if (namespaceCollision) {
     console.error(`Error: ${namespaceCollision}.`);
+    process.exit(1);
+  }
+  const preflightDestinationConflict = keyLoginDestinationConflict(name, preflightConfig.providers[name]);
+  if (preflightDestinationConflict) {
+    console.error(`Error: ${preflightDestinationConflict}.`);
     process.exit(1);
   }
   console.log(`\n🔑 ${def.label} — opening ${def.dashboardUrl} so you can create/copy an API key...`);
@@ -348,6 +508,11 @@ export async function handleKeyLogin(name: string, deps: LoginCliDeps = {}): Pro
   const commitCollision = codexAccountNamespaceProviderCollisionError(config.codexAccountNamespaces, name);
   if (commitCollision) {
     console.error(`Error: ${commitCollision}.`);
+    process.exit(1);
+  }
+  const commitDestinationConflict = keyLoginDestinationConflict(name, config.providers[name]);
+  if (commitDestinationConflict) {
+    console.error(`Error: ${commitDestinationConflict}.`);
     process.exit(1);
   }
   let reload: LocalProviderReloadResult | null = null;

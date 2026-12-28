@@ -1,4 +1,6 @@
 import * as z from "zod/v4";
+import { isConcreteCodexDaybreakModelId } from "../../providers/model-discovery-limits";
+import { ROUTE_CLIENT_IDS } from "../../clients/client-ids";
 import { accountAutoPausePolicySchema, accountPauseDetailsSchema } from "./account-auto-pause";
 import { anthropicAccountPoolSchema } from "./anthropic-account-pool";
 import { join } from "node:path";
@@ -13,6 +15,8 @@ import {
   normalizeNonBlankStringArray,
   normalizeAutoReviewModelOverrides,
   modelCapabilitiesConfigError,
+  modelCapabilityProbesConfigError,
+  userReasoningEffortModelsConfigError,
   providerInputModalitiesConfigError,
   contextTierRecordConfigError,
   mergeModelCapabilities,
@@ -27,6 +31,7 @@ import { providerEgressConfigError } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
 import {
   MODEL_ADAPTER_OVERRIDE_ALLOWED,
+  OCX_VIDEO_APIS,
   pinnedWireAdapter,
   PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS,
   THINKING_DISPLAY_VALUES,
@@ -35,12 +40,15 @@ import {
   type OcxConfig,
   type FastWire,
   type ProviderCostOverlay,
+  type ProviderModelPriceReference,
 } from "../../types";
 import { fastWireDeclarationError } from "../../providers/fastwire";
 import { getProviderRegistryEntry, providerMatchesRegistryTransport, providerModelWireDefault } from "../../providers/registry";
+import { githubCopilotHostConfigError, normalizeGithubCopilotHost } from "../../oauth/github-copilot-host";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
-import { COST4_RATE_KEYS, isValidCost4Rate, isValidPromptLengthPricing, copyPromptLengthPricing } from "../../usage/user-cost-overlays";
+import { COST4_RATE_KEYS, isValidCost4Rate, isValidPriceMultiplier, isValidPromptLengthPricing, copyPromptLengthPricing } from "../../usage/user-cost-overlays";
 import { MAX_COST4_RATE } from "../../usage/expected-prices";
+import { isValidCreditPriceBound } from "../../usage/credit-billing";
 import {
   DECLARABLE_HOSTED_TOOL_TYPES,
   declaredUnsupportedHostedTools,
@@ -57,6 +65,9 @@ export { chatgptDesktopConfigIssue, chatgptDesktopSchema } from "./chatgpt-deskt
 export function isUsableApiKeySecret(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value === value.trim();
 }
+
+export const MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS = 8192;
+export const compactionAdditionalInstructionsSchema = z.string().transform(value => value.replace(/\r\n?/g, "\n")).pipe(z.string().max(MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS));
 
 export const compactionRoutingSchema = z.object({
   model: z.string().trim().min(1),
@@ -114,6 +125,8 @@ export const retryOn429PolicySchema = z.object({
 export const transientRetryOn5xxPolicySchema = z.object({
   enabled: z.boolean().optional(),
   attempts: z.number().int().min(1).max(10).optional(),
+  holdMaxMs: z.number().int().min(1_000).max(120_000).optional(),
+  overloadBackoff: z.literal("extended").optional(),
 }).strict();
 
 /**
@@ -154,6 +167,32 @@ const requestPacingSchema = z.object({
   || (value.models !== undefined && Object.keys(value.models).length > 0), {
   message: "enabled request pacing needs a provider, model, or key rule, or round-robin selection",
 });
+
+/** Upper bounds for provider-scoped upstream budgets: the largest setTimeout delay, in ms. */
+export const PROVIDER_CONNECT_TIMEOUT_MAX_MS = 2_147_483_647;
+export const PROVIDER_STALL_TIMEOUT_MAX_SEC = 2_147_483;
+export const PROVIDER_TURN_TIMEOUT_MAX_MS = 2_147_483_647;
+
+/**
+ * Validate provider-scoped `connectTimeoutMs` / `stallTimeoutSec` / `turnTimeoutMs` on a strict
+ * write. Absent is valid (inherit the global value or adapter default); otherwise each must be an
+ * integer from 0 (disabled for this provider) to its maximum. Returns null when valid, else a
+ * human-readable error.
+ */
+export function providerTimeoutOverrideConfigError(provider: Record<string, unknown>): string | null {
+  for (const [field, max] of [
+    ["connectTimeoutMs", PROVIDER_CONNECT_TIMEOUT_MAX_MS],
+    ["stallTimeoutSec", PROVIDER_STALL_TIMEOUT_MAX_SEC],
+    ["turnTimeoutMs", PROVIDER_TURN_TIMEOUT_MAX_MS],
+  ] as const) {
+    const value = provider[field];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) {
+      return `${field} must be an integer from 0 to ${max}`;
+    }
+  }
+  return null;
+}
 
 export function requestPacingConfigError(value: unknown): string | null {
   if (value === undefined) return null;
@@ -326,9 +365,15 @@ export const providerConfigSchema = z.object({
   accountAutoPause: accountAutoPausePolicySchema.optional(),
   apiKeyPool: z.array(z.object({ id: z.string(), key: z.string(), label: z.string().optional(), addedAt: z.number().optional(), disabled: z.boolean().optional(), pauseRevision: z.string().optional(), pauseDetails: accountPauseDetailsSchema.optional() }).passthrough()).optional(),
   anthropicAccountPool: anthropicAccountPoolSchema,
+  anthropicImageContextRecovery: z.boolean().optional(),
+  anthropicStableImageHistory: z.boolean().optional(),
   // Raw diagnostics/writes reject malformed provenance; tolerant loads preserve the custom row.
   anthropicOAuthInstance: z.literal("anthropic2").optional().catch(undefined),
   modelCapabilities: modelCapabilitiesSchema.optional(),
+  modelCapabilityProbes: z.unknown().superRefine((value, ctx) => {
+    const error = modelCapabilityProbesConfigError(value);
+    if (error) ctx.addIssue({ code: "custom", message: error });
+  }).optional().transform(value => value as OcxProviderConfig["modelCapabilityProbes"]),
   inputModalities: z.unknown().superRefine((value, ctx) => {
     const error = providerInputModalitiesConfigError(value);
     if (error) ctx.addIssue({ code: "custom", message: error });
@@ -337,12 +382,18 @@ export const providerConfigSchema = z.object({
     const error = contextTierRecordConfigError(value);
     if (error) ctx.addIssue({ code: "custom", message: error });
   }).optional().transform(value => value as OcxProviderConfig["modelContextTiers"]),
+  githubCopilotHost: z.unknown().superRefine((value, ctx) => {
+    const error = githubCopilotHostConfigError(value);
+    if (error) ctx.addIssue({ code: "custom", message: error });
+  }).optional().transform(value => value === undefined ? undefined : normalizeGithubCopilotHost(value)),
   pinnedReasoningEffort: pinnedReasoningEffortSchema.optional(),
   modelPinnedReasoningEfforts: modelPinnedEffortsSchema.optional(),
   // Validated rather than left to passthrough: an unrecognized strategy would otherwise
   // load silently and then be ignored at selection time, which reads as a broken feature
   // rather than a rejected setting.
   apiKeyPoolStrategy: z.enum(["round-robin", "fill-first", "quota"]).optional(),
+  // Strict writes reject invalid modes; load degradation removes invalid hand edits.
+  cacheAffinity: z.enum(["auto", "session", "turn", "off"]).optional(),
   autoReviewModel: autoReviewModelSchema.optional(),
   autoReviewModelOverrides: autoReviewModelOverridesSchema.optional(),
   adapter: z.string().min(1),
@@ -361,10 +412,15 @@ export const providerConfigSchema = z.object({
     modelCount: z.number().int().nonnegative().optional(),
   }).optional().catch(undefined),
   requestPacing: requestPacingSchema.optional().catch(undefined),
+  // Provider-scoped header/body budgets; a malformed hand edit degrades to "inherit the global".
+  connectTimeoutMs: z.number().int().min(0).max(PROVIDER_CONNECT_TIMEOUT_MAX_MS).optional().catch(undefined),
+  stallTimeoutSec: z.number().int().min(0).max(PROVIDER_STALL_TIMEOUT_MAX_SEC).optional().catch(undefined),
+  turnTimeoutMs: z.number().int().min(0).max(PROVIDER_TURN_TIMEOUT_MAX_MS).optional().catch(undefined),
   mcpMaxTools: z.number().int().positive().optional(),
   mcpMaxSchemaBytes: z.number().int().positive().optional(),
   mcpMaxResultBytes: z.number().int().positive().optional(),
   apiKeyTransport: z.enum(["x-api-key", "bearer"]).optional(),
+  anthropicOAuthUserInstructions: z.boolean().optional(),
   responsesPath: z.string().min(1).optional(),
   chatCompletionsPath: z.string().min(1).optional(),
   statelessResponses: z.boolean().optional(),
@@ -373,6 +429,7 @@ export const providerConfigSchema = z.object({
   annotateEmptyToolOutputs: z.boolean().optional(),
   foldDeveloperRoleToSystem: z.boolean().optional(),
   singleLeadingSystemMessage: z.boolean().optional(),
+  omitImageDetail: z.boolean().optional(),
   fastWire: fastWireSchema.nullable().optional(),
   responseTierAuthoritative: z.boolean().optional(),
   fastEnabled: z.boolean().optional(),
@@ -392,11 +449,16 @@ export const providerConfigSchema = z.object({
   dropResponsesReasoningItems: z.boolean().optional(),
   arkKimiResponsesModels: z.array(z.string().min(1)).optional(),
   modelReasoningEffortsAuthoritative: z.boolean().optional(),
+  userReasoningEffortModels: z.unknown().superRefine((value, ctx) => {
+    const error = userReasoningEffortModelsConfigError(value);
+    if (error) ctx.addIssue({ code: "custom", message: error });
+  }).optional().transform(value => value as OcxProviderConfig["userReasoningEffortModels"]),
   decodesNativeCompactionBlobs: z.boolean().optional(),
   supportsNativeCompactionTrigger: z.boolean().optional(),
   supportsNativeCompactEndpoint: z.boolean().optional(),
   allowEncryptedV2AgentTasks: z.boolean().optional(),
   allowPrivateNetwork: z.boolean().optional(),
+  videoApi: z.enum(OCX_VIDEO_APIS).optional(),
   // Per-provider egress (#2894): absent inherits the global proxy decision, "direct"/null
   // refuses it, and an http(s) or socks5 URL replaces it for this provider only.
   proxy: providerProxySchema.optional(),
@@ -413,6 +475,8 @@ export const providerConfigSchema = z.object({
   // the transport: omitted keeps the upstream WebSocket on eligible turns, explicit
   // `false` sends streaming turns over HTTP/SSE, and provider management rejects `true`.
   upstreamWebsocket: z.boolean().optional(),
+  // Opt-in default-off HTTP/SSE preference after repeated qualifying pooled Codex WS disconnects.
+  upstreamWebsocketCooldown: z.boolean().optional(),
   directGeminiWireRenames: z.boolean().optional(),
   googleToolSchemaPolicy: z.enum(["compatible", "reject-lossy"]).optional(),
   noStructuredOutputModels: z.array(z.string().min(1))
@@ -422,6 +486,9 @@ export const providerConfigSchema = z.object({
     .transform(normalizeNonBlankStringArray)
     .optional(),
   retainModels: z.array(z.string().min(1))
+    .transform(normalizeNonBlankStringArray)
+    .optional(),
+  embeddingModels: z.array(z.string().min(1))
     .transform(normalizeNonBlankStringArray)
     .optional(),
   // Provider-level discovery compatibility (#7910), unrelated to the top-level persisted
@@ -441,6 +508,7 @@ export const providerConfigSchema = z.object({
   // management write boundary still rejects it loudly (`retryOnResetPolicyConfigError`).
   retryOnReset: retryOnResetPolicySchema.optional().catch(undefined),
   codexAccountMode: z.enum(["pool", "direct"]).optional(),
+  codexDaybreakModel: z.string().refine(isConcreteCodexDaybreakModelId, "Expected a concrete GPT model ID").optional(),
   // Validated rather than passed through: this schema ends in `.passthrough()`, so an
   // undeclared key survives verbatim. A misspelled `codexToolMode` therefore used to be
   // accepted, persisted, and then silently resolved to the `code_mode_only` default — the
@@ -455,8 +523,11 @@ export const providerConfigSchema = z.object({
   }).strict().optional(),
   responsesSnapshotRepair: z.boolean().optional(),
   messagePhaseInference: z.boolean().optional(),
+  estimateMissingUsage: z.boolean().optional(),
   hideRawReasoning: z.boolean().optional(),
+  rawReasoningAsSummary: z.boolean().optional(),
   forwardAdvisorTool: z.boolean().optional(),
+  perMessageEffort: z.boolean().optional(),
   // Invalid blocks degrade to "absent" rather than failing the whole config load: an unusable
   // bridge block must never send an operator through invalid-config recovery for an opt-in
   // feature that is off by default. The management write boundary still rejects it loudly.
@@ -472,6 +543,16 @@ export const providerConfigSchema = z.object({
 
 
 export { providerRelativeSendPathConfigError } from "../provider-relative-send-path";
+
+/**
+ * A credit price is a finite number of USD per provider credit, zero or more, and small enough
+ * that `credits x price` stays representable for any admissible credit count. Bounding the price
+ * alone is not enough — see `src/usage/credit-billing.ts` — so the bound is chosen to keep the
+ * product inside the safe range rather than merely finite.
+ */
+export function isValidCreditPriceUsd(value: unknown): value is number {
+  return isValidCreditPriceBound(value);
+}
 
 /**
  * Validate `providers.<name>.modelCosts`: a plain object keyed by exact model
@@ -512,6 +593,60 @@ export function providerModelCostsConfigError(value: unknown, field = "modelCost
     }
   }
   return null;
+}
+
+/** Validate `providers.<name>.modelPriceReferences`: exact model id -> `{ provider, modelId }`. */
+export function providerModelPriceReferencesConfigError(value: unknown, field = "modelPriceReferences"): string | null {
+  if (value === undefined) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return `${field} must be a plain object keyed by model id`;
+  }
+  for (const [modelId, entry] of Object.entries(value)) {
+    if (!modelId.trim()) return `${field} keys must be nonblank model ids`;
+    const safeModelId = JSON.stringify(redactSecretString(modelId));
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return `${field}.${safeModelId} must be an object with nonblank provider and modelId strings`;
+    }
+    const ref = entry as Record<string, unknown>;
+    if (typeof ref.provider !== "string" || !ref.provider.trim()) {
+      return `${field}.${safeModelId}.provider must be a nonblank string`;
+    }
+    if (typeof ref.modelId !== "string" || !ref.modelId.trim()) {
+      return `${field}.${safeModelId}.modelId must be a nonblank string`;
+    }
+    const extraKeys = Object.keys(ref).filter(key => key !== "provider" && key !== "modelId");
+    if (extraKeys.length > 0) {
+      return `${field}.${safeModelId} has unexpected fields ${JSON.stringify(extraKeys.map(redactSecretString).join(", "))} — only provider and modelId are allowed`;
+    }
+  }
+  return null;
+}
+
+/** Serialize `providers.<name>.modelPriceReferences` for display, dropping invalid or secret-shaped entries. */
+export function sanitizeModelPriceReferencesForDisplay(
+  refs: unknown,
+): Record<string, ProviderModelPriceReference> | undefined {
+  if (!refs || typeof refs !== "object" || Array.isArray(refs)) return undefined;
+  const out = Object.create(null) as Record<string, ProviderModelPriceReference>;
+  for (const [modelId, entry] of Object.entries(refs)) {
+    if (!modelId.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const ref = entry as Record<string, unknown>;
+    if (typeof ref.provider !== "string" || !ref.provider.trim() || typeof ref.modelId !== "string" || !ref.modelId.trim()) continue;
+    if (Object.keys(ref).some(key => key !== "provider" && key !== "modelId")) continue;
+    if (
+      redactSecretString(modelId) !== modelId
+      || redactSecretString(ref.provider) !== ref.provider
+      || redactSecretString(ref.modelId) !== ref.modelId
+    ) continue;
+    out[modelId] = { provider: ref.provider.trim(), modelId: ref.modelId.trim() };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Validate `providers.<name>.priceMultiplier`: absent, or a finite number in (0, 1000]. */
+export function priceMultiplierConfigError(value: unknown, field = "priceMultiplier"): string | null {
+  if (value === undefined) return null;
+  return isValidPriceMultiplier(value) ? null : `${field} must be a finite number greater than 0 and at most 1000`;
 }
 
 /**
@@ -847,6 +982,29 @@ const pendingApiKeyRotationSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }),
 }).strict();
 
+/** Ceiling on budgets per key, so a hand-edited list cannot make every admission scan grow without bound. */
+export const MAX_API_KEY_BUDGETS = 32;
+
+/**
+ * One API-key budget. Strict and never `.catch`ed: a budget that silently degraded to absent
+ * would lift a spending ceiling the operator set.
+ */
+export const apiKeyBudgetSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  metric: z.enum(["usd", "tokens", "requests"]),
+  limit: z.number().positive().max(1e12),
+  period: z.enum(["day", "week", "month", "total"]),
+  provider: z.string().trim().min(1).max(256).optional(),
+  model: z.string().trim().min(1).max(256).optional(),
+}).strict().refine(budget => budget.metric === "usd" || Number.isInteger(budget.limit), {
+  message: "token and request limits must be whole numbers",
+});
+
+export const apiKeyBudgetsSchema = z.array(apiKeyBudgetSchema).max(MAX_API_KEY_BUDGETS)
+  .refine(budgets => new Set(budgets.map(budget => budget.id)).size === budgets.length, {
+    message: "budget ids must be unique",
+  });
+
 export const apiKeyEntrySchema = z.object({
   key: z.string().refine(isUsableApiKeySecret),
   // Degrades to "" here; every schema consumer then runs `normalizeApiKeyIds`,
@@ -865,6 +1023,11 @@ export const apiKeyEntrySchema = z.object({
   allowedModels: z.array(z.string().trim().min(1).max(256)).optional(),
   // Not `.catch`ed for the same reason: a damaged value must not grant metered spend.
   allowMeteredComboTargets: z.boolean().optional(),
+  // Lifecycle and budgets are permission fields too: a damaged value drops the key instead of
+  // re-enabling it, extending its life or lifting its ceilings.
+  disabled: z.boolean().optional(),
+  expiresAt: z.string().datetime({ offset: true }).optional(),
+  budgets: apiKeyBudgetsSchema.optional(),
 }).passthrough();
 
 /**
@@ -988,7 +1151,7 @@ export const remoteGuiConfigSchema = z.object({
   allowInsecureHttp: z.boolean().optional(),
 }).strict();
 
-const connectedClientIdSchema = z.enum(["codex", "claude"]);
+const connectedClientIdSchema = z.enum(ROUTE_CLIENT_IDS);
 const clientTimestampSchema = z.string().datetime({ offset: true });
 const clientTransportSchema = z.enum(["hub", "link"]);
 const linkTransportSchema = z.object({
@@ -1011,7 +1174,7 @@ export const clientConnectionSchema = z.object({
   managementTransport: z.enum(["direct", "relay"]),
   transport: clientTransportSchema.optional(),
   link: linkTransportSchema.optional(),
-  selectedClients: z.array(connectedClientIdSchema).min(1).max(2).superRefine((clients, ctx) => {
+  selectedClients: z.array(connectedClientIdSchema).superRefine((clients, ctx) => {
     if (new Set(clients).size !== clients.length) {
       ctx.addIssue({ code: "custom", message: "must contain unique client ids" });
     }
@@ -1073,7 +1236,10 @@ export const clientConnectionSchema = z.object({
  * rejected write rather than a silently ignored key that leaves the operator believing they
  * excluded something.
  */
+export const codexAuthMethodSchema = z.enum(["auto", "device-only"]).optional();
+
 export const codexPoolSchema = z.object({
+  creditsLast: z.boolean().optional(),
   excludedPlans: z.array(z.string().trim().min(1)).optional(),
   startIdleWindows: z.boolean().optional(),
   requestOwnedAffinity: z.boolean().optional(),

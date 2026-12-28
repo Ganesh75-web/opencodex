@@ -1,3 +1,5 @@
+import { handleClaudeMessages } from "../../src/server/claude-messages";
+import { handleChatCompletions } from "../../src/server/chat-completions";
 import { expect, spyOn, test } from "bun:test";
 import { createSpendReservationLedger, DEFAULT_SPEND_RESERVATION_POLICY } from "../../src/lib/spend-reservation-ledger";
 import { createRequestExecutionBudget, deriveRequestExecutionBudget, CODEX_TEXT_GUARDED_BUDGET_POLICY, createPhysicalSendReporter } from "../../src/lib/request-execution-budget";
@@ -22,6 +24,7 @@ import { resetProviderRequestPacingForTest } from "../../src/providers/request-p
 import { acquireSpendLedgerServerLifecycle } from "../../src/server/index/spend-ledger-lifecycle";
 import { createResponsesSendBudget } from "../../src/server/responses/request-send-budget";
 import { SpendLedgerOwnerError } from "../../src/lib/spend-ledger-owner";
+import { apiKeyAccountLogLabel } from "../../src/codex/account-label";
 
 function fixture(enforced = true, capacity = 8) {
   const lines: string[] = [];
@@ -677,12 +680,114 @@ for (const adapter of ["azure", "azure-openai"] as const) {
 }
 
 
+describe("a Claude Messages max_tokens below the OpenAI minimum (#10161)", () => {
+  const OPENAI = "https://api.openai.com/v1";
+  const send = async (inbound: "messages" | "chat" | "translated" | "translated-chat" | "responses", cap: number | undefined, options: { baseUrl?: string; combo?: boolean; ceiling?: number; chatField?: "max_tokens" | "max_completion_tokens" } = {}) => {
+    let result: { status: number; caps: unknown[]; outputReserved: number | undefined } | undefined;
+    await withExecutorHome(async ledger => {
+      ledger.reconfigure({ ...DEFAULT_SPEND_RESERVATION_POLICY, pool: { maxTokens: options.ceiling ?? 1_000 } });
+      const caps: unknown[] = [];
+      const wire = (async (_url: unknown, init?: RequestInit) => {
+        caps.push(JSON.parse(String(init?.body)).max_output_tokens);
+        return executorSuccess("passthrough");
+      }) as typeof fetch;
+      const config = executorConfig("passthrough", wire);
+      config.providers.P!.baseUrl = options.baseUrl ?? OPENAI;
+      if (options.combo) config.combos = { auto: { strategy: "failover", targets: [{ provider: "P", model: "model" }] } };
+      const model = options.combo ? "combo/auto" : "P/model";
+      const ctx: RequestLogContext = { model: "", provider: "", spendInputEstimateTokens: 0 };
+      const tracker = createRequestSpendTracker(ctx, undefined, ledger);
+      const sendBudget = createRequestExecutionBudget(undefined, undefined, tracker);
+      const translatorBudget = createTranslatorBudget();
+      const request = (path: string, body: object) => new Request("http://localhost" + path, {
+        method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" }, body: JSON.stringify(body),
+      });
+      try {
+        const response = inbound === "chat"
+          ? await handleChatCompletions(request("/v1/chat/completions", { model, messages: [{ role: "user", content: "." }], ...(cap === undefined ? {} : { [options.chatField ?? "max_tokens"]: cap }) }), config, ctx)
+          : inbound === "messages"
+          ? await handleClaudeMessages(request("/v1/messages", { model, messages: [{ role: "user", content: "." }], ...(cap === undefined ? {} : { max_tokens: cap }) }), config, ctx)
+          : await handleResponses(request("/v1/responses", { model, input: ".", stream: false, ...(cap === undefined ? {} : { max_output_tokens: cap }) }), config, ctx, {
+            sendBudget, translatorBudget,
+            ...(inbound === "translated" ? { inboundWire: "anthropic" as const } : inbound === "translated-chat" ? { inboundWire: "chat" as const } : {}),
+          });
+        await response.text();
+        tracker.settle(undefined);
+        await ledger.waitForReporterDrain();
+        result = { status: response.status, caps, outputReserved: ctx.spendOutputCeilingTokens };
+      } finally { translatorBudget.dispose(); }
+    });
+    return result!;
+  };
+
+  for (const combo of [false, true]) {
+    test.each([[1, 16], [15, 16], [16, 16], [64, 64]])("max_tokens %d is sent and reserved as %d (combo=" + combo + ")", async (cap, expected) => {
+      expect(await send("messages", cap, { combo })).toMatchObject({ status: 200, caps: [expected], outputReserved: expected });
+    });
+  }
+
+  for (const combo of [false, true]) {
+    test.each([[1, 16], [15, 16], [16, 16], [64, 64]])("Chat Completions max_tokens %d is sent and reserved as %d (combo=" + combo + ") (#10174)", async (cap, expected) => {
+      expect(await send("chat", cap, { combo })).toMatchObject({ status: 200, caps: [expected], outputReserved: expected });
+    });
+  }
+
+  test("Chat Completions max_completion_tokens gets the same minimum (#10174)", async () => {
+    expect(await send("chat", 1, { chatField: "max_completion_tokens" })).toMatchObject({ status: 200, caps: [16], outputReserved: 16 });
+  });
+
+  test.each([false, true])("a spend ceiling below the raised Chat Completions value refuses before the request is sent (combo=%p) (#10174)", async combo => {
+    expect(await send("translated-chat", 1, { ceiling: 32, combo })).toMatchObject({ status: 200, caps: [16] });
+    expect(await send("translated-chat", 1, { ceiling: 8, combo })).toMatchObject({ status: 429, caps: [] });
+  });
+
+  test("another Responses provider keeps a small Chat Completions value (#10174)", async () => {
+    expect(await send("chat", 1, { baseUrl: "https://executor.example.test/v1" })).toMatchObject({ caps: [1], outputReserved: 1 });
+  });
+
+  test("a Responses client keeps the value that it names itself", async () => {
+    expect((await send("responses", 1)).caps).toEqual([1]);
+  });
+
+  test("an omitted limit stays omitted", async () => {
+    expect((await send("translated", undefined)).caps).toEqual([undefined]);
+  });
+
+  test("another Responses provider keeps the small value", async () => {
+    expect(await send("messages", 1, { baseUrl: "https://executor.example.test/v1" })).toMatchObject({ caps: [1], outputReserved: 1 });
+  });
+
+  test.each([false, true])("a spend ceiling below the raised value refuses before the request is sent (combo=%p)", async combo => {
+    expect(await send("translated", 1, { ceiling: 32, combo })).toMatchObject({ status: 200, caps: [16] });
+    expect(await send("translated", 1, { ceiling: 8, combo })).toMatchObject({ status: 429, caps: [] });
+  });
+});
+
 test("Combo fallback recomputes spend from the next target's original cap", async () => withExecutorHome(async ledger => {
-  ledger.reconfigure({ ...DEFAULT_SPEND_RESERVATION_POLICY, pool: { maxTokens: 128 } });
+  ledger.reconfigure({ ...DEFAULT_SPEND_RESERVATION_POLICY, canonicalProviderIds: ["P", "Q"], pool: { maxTokens: 128 } });
   const observations: Array<{ pool: string; cap: number }> = [];
-  const bookings = spyOn(ledger, "reserveSeed");
+  const qBookings: Array<{ request: Parameters<typeof ledger.reserveSeed>[0]; decision: ReturnType<typeof ledger.reserveSeed> }> = [];
+  const reserveSeed = ledger.reserveSeed.bind(ledger);
+  const bookings = spyOn(ledger, "reserveSeed").mockImplementation((request, owner) => {
+    const decision = reserveSeed(request, owner);
+    if (request.scopes.poolId === "Q") qBookings.push({ request, decision });
+    return decision;
+  });
+  const abandons = spyOn(ledger, "abandon");
+  const qIdentity = apiKeyAccountLogLabel("Q", { reference: "fixture-only" })!;
   const wireFor = (pool: string, fail: boolean) => (async (_url: unknown, init?: RequestInit) => {
     observations.push({ pool, cap: JSON.parse(String(init?.body)).max_output_tokens });
+    if (pool === "Q") {
+      expect(qBookings).toHaveLength(1);
+      const [provisional] = qBookings;
+      expect(provisional!.request.scopes.identityId).toBeUndefined();
+      expect(provisional!.decision.reserved).toBe(true);
+      if (!provisional!.decision.reserved) throw new Error("Q provisional reservation was refused");
+      // Optional hosted-tool identity lookup must not rebind ordinary main-model accounting.
+      expect(abandons).not.toHaveBeenCalledWith(provisional!.decision.seed.sendId);
+      expect(ledger.snapshot("pool", "Q")).toMatchObject({ reserved: 1, settled: 0, unresolved: 0 });
+      expect(ledger.snapshot("identity", qIdentity)).toBeUndefined();
+    }
     return fail ? Response.json({ error: { message: "fixture overload" } }, { status: 503 }) : executorSuccess("passthrough");
   }) as typeof fetch;
   const config = executorConfig("passthrough", wireFor("P", true));
@@ -708,10 +813,13 @@ test("Combo fallback recomputes spend from the next target's original cap", asyn
       { pool: "P", cap: 16 },
       { pool: "Q", cap: 1 },
     ]);
-    expect(bookings.mock.calls.filter(([request]) => request.scopes.poolId === "Q")
-      .map(([request]) => request.outputCeilingTokens)).toEqual([1]);
+    expect(qBookings.map(({ request }) => request.outputCeilingTokens)).toEqual([1]);
     expect(budget.physicalStarted).toBe(4);
-    tracker.settle(undefined);
+    expect(budget.used).toBe(4);
+    tracker.settle({ inputTokens: 2, outputTokens: 1 });
     await ledger.waitForReporterDrain();
-  } finally { bookings.mockRestore(); translatorBudget.dispose(); }
+    expect(ledger.snapshot("pool", "P")).toMatchObject({ reserved: 0, settled: 0, unresolved: 48 });
+    expect(ledger.snapshot("pool", "Q")).toMatchObject({ reserved: 0, settled: 3, unresolved: 0 });
+    expect(ledger.snapshot("identity", qIdentity)).toBeUndefined();
+  } finally { bookings.mockRestore(); abandons.mockRestore(); translatorBudget.dispose(); }
 }), 10_000);

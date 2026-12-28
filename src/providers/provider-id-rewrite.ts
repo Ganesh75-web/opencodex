@@ -1,5 +1,6 @@
 import type { OcxConfig } from "../types";
 import { deleteConfigTopLevelKey } from "../config/rebase-provenance";
+import { sameBudgetProvider } from "../server/api-key-budgets/policy";
 
 export interface ProviderRewriteResult {
   /** Number of references re-pointed. */
@@ -103,6 +104,18 @@ export function rewriteProviderReferences(config: OcxConfig, from: string, to: s
   }
   // First-party picker bindings hold routes too; their keys are Anthropic picker ids.
   routeRecordValues(config.claudeCode?.intercept?.modelMap);
+  // Shadow-call follow targets (#9096) are KEYED by provider id and hold routes as values.
+  const follow = config.shadowCallIntercept?.followConversation;
+  routeRecordValues(follow);
+  if (follow && Object.hasOwn(follow, from)) {
+    if (Object.hasOwn(follow, to)) {
+      collisions.push(`shadowCallIntercept.followConversation.${to}`);
+    } else {
+      follow[to] = follow[from]!;
+      delete follow[from];
+      changed += 1;
+    }
+  }
 
   // Bare provider ids.
   for (const model of config.customModels ?? []) {
@@ -135,6 +148,23 @@ export function rewriteProviderReferences(config: OcxConfig, from: string, to: s
     for (const candidate of profile.candidates ?? []) {
       if (candidate.provider === from) {
         candidate.provider = to;
+        changed += 1;
+      }
+    }
+  }
+
+  // API-key budgets name a bare provider and a `provider/model`, compared the way the runtime
+  // compares them (`budgetCoversDestination`). A budget left on the old id would cover nothing,
+  // silently lifting its ceiling.
+  for (const keyEntry of config.apiKeys ?? []) {
+    for (const budget of keyEntry.budgets ?? []) {
+      if (budget.provider !== undefined && sameBudgetProvider(budget.provider, from)) {
+        budget.provider = to;
+        changed += 1;
+      }
+      const slash = budget.model?.indexOf("/") ?? -1;
+      if (budget.model !== undefined && slash > 0 && sameBudgetProvider(budget.model.slice(0, slash), from)) {
+        budget.model = `${to}${budget.model.slice(slash)}`;
         changed += 1;
       }
     }
@@ -209,4 +239,18 @@ export function dropProviderCustomModels(config: OcxConfig, provider: string): n
   if (kept.length > 0) config.customModels = kept;
   else deleteConfigTopLevelKey(config, "customModels");
   return existing.length - kept.length;
+}
+
+/**
+ * Drop the shadow-call follow entries (#9096) that key on or route to a provider being removed.
+ * A dangling entry would only ever fall back to the fixed target at runtime, but the settings API
+ * validates the whole map on save, so leaving it would make the next dashboard save fail.
+ */
+export function dropProviderShadowFollowTargets(config: OcxConfig, provider: string): void {
+  const follow = config.shadowCallIntercept?.followConversation;
+  if (!follow) return;
+  for (const [key, model] of Object.entries(follow)) {
+    if (key === provider || model.startsWith(`${provider}/`)) delete follow[key];
+  }
+  if (Object.keys(follow).length === 0) delete config.shadowCallIntercept!.followConversation;
 }

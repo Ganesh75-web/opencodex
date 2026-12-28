@@ -7,7 +7,7 @@ import type {
   OcxToolCall,
   OcxToolResultMessage,
 } from "../../types";
-import { isAllowedToolChoice, namespacedToolName, toolChoiceAliases, type OcxTool, type OcxToolChoice } from "../../types";
+import { isAllowedToolChoice, isQualifiedToolChoiceName, namespacedToolName, toolChoiceAliases, type OcxTool, type OcxToolChoice } from "../../types";
 import type { CursorRequestMessage, CursorRequestedModelParameter, CursorRunRequest } from "./types";
 import { cursorCheckpointModelAffinityId, cursorWireModelSelection, type CursorRoutingLevel } from "./discovery";
 import { cursorUltraBaseModelId } from "./discovery";
@@ -34,6 +34,10 @@ import {
   type CursorCheckpointSnapshot,
 } from "./checkpoint-store";
 import { extractCursorImageUrls } from "./images";
+import {
+  isCursorClientToolTraceArmed,
+  snapshotCursorClientToolIngress,
+} from "./client-tool-trace";
 
 /** Probe-verified Cursor Connect boundaries, with byte headroom for the enclosing field. */
 export const CURSOR_TOOL_COUNT_LIMIT = 330;
@@ -514,9 +518,9 @@ export function createCursorRequest(
   // Resolve accepted bare wire aliases before filtering can remove their shell-bridge context.
   // Keep the original selection so a semantic name cannot widen to a namespaced sibling.
   const selectedTools = catalog.filter(tool => cursorToolAllowedByChoice(tool, originalChoice, catalog));
-  const semanticChoiceName = (name: string): string => selectedTools.find(tool =>
-    !tool.namespace && cursorToolWireName(tool, catalog) === name
-    && cursorToolAllowedByChoice(tool, { name }, catalog))?.name ?? name;
+  const semanticChoiceName = (name: string): string => isQualifiedToolChoiceName(originalChoice, name) ? name
+    : selectedTools.find(tool => !tool.namespace && cursorToolWireName(tool, catalog) === name
+      && cursorToolAllowedByChoice(tool, { name }, catalog))?.name ?? name;
   const toolChoice = originalChoice && typeof originalChoice === "object"
     ? "name" in originalChoice
       ? { ...originalChoice, name: semanticChoiceName(originalChoice.name) }
@@ -552,6 +556,11 @@ export function createCursorRequest(
     ...(toolChoice ? { toolChoice } : {}),
     ...(parsed.options.parallelToolCalls !== undefined ? { parallelToolCalls: parsed.options.parallelToolCalls } : {}),
   };
+  if (isCursorClientToolTraceArmed()) {
+    // Snapshot only: the logical turn owner claims the single-turn trace, so building a request
+    // that will not run (for example a post-turn remint) cannot consume a capture.
+    request._clientToolTraceIngress = snapshotCursorClientToolIngress(catalog, originalChoice);
+  }
   const resolved = resolveCursorCheckpoint(parsed, request, options);
   if ("reason" in resolved) {
     request.continuationMode = "full-replay";

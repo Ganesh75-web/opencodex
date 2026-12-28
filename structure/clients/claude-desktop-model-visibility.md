@@ -16,8 +16,7 @@ The selection is kept apart from three other settings:
   profile.
 - **Provider-wide visibility.** `disabledModels` and provider model lists still decide what is
   available at all. The selection can only narrow what Desktop lists from that set.
-- **Other clients.** Only the static and hybrid Desktop writers read the selection. Claude Code,
-  Codex and `/v1/models` discovery are unchanged. Discovery-only mode emits no static list, so the
+- **Other clients.** The static and hybrid Desktop writers and the first-party picker catalog loader (`loadPickerRoutesFromCatalog` in `src/server/index/claude-intercept-lifecycle.ts`) read the selection. Codex and `/v1/models` discovery are unchanged. Discovery-only mode emits no static list, so the
   selection does not apply to it.
 
 ## Where it applies
@@ -28,6 +27,16 @@ the local gateway writer (`writeDesktop3pConfig`, which reads the latest config 
 catalog-driven refreshes, and the hub's `wantsDesktopConfig` export, which connected clients
 write verbatim. The decode registry keeps hidden routes, so a running Desktop session that still
 sends a just-hidden alias keeps routing.
+
+`src/server/index/serve-options.ts` checks whether the shared discovery inputs are still current.
+`src/server/index/anthropic-model-listing.ts` renders the Desktop snapshot and Anthropic listings,
+and installs Desktop aliases only while those inputs are current.
+When discovery is superseded or uses a detached policy projection, the Desktop config endpoint
+returns HTTP 503 with `desktop_snapshot_busy` and `Retry-After: 1`. Connected apply leaves the
+current profile byte-identical.
+Anthropic discovery with Desktop IDs still returns the visible rows whose IDs resolve to the same
+routes through the installed registry. `tests/server/server-new-model-policy-arrival.test.ts`
+covers cold and warm retries, alias registry isolation, and entitlement withdrawal.
 
 When a hidden row was a family default, the first remaining member of that family takes the role.
 Defaults are moved back to the front, which keeps the order `renderDesktopProfile` writes. A
@@ -92,6 +101,31 @@ route that is hidden or is a family default does not move. With following off, `
 ignored. A malformed hand-edited state fails validation at `claudeCode.desktopLineFollow`; salvage
 drops that field, and the next pass records a fresh baseline.
 
+## Codex and Claude Code CLI visibility (#9848)
+
+`src/config/client-model-visibility.ts` shares the `{ mode: "include" | "exclude", routes: string[] }`
+contract across three client-scoped listing selectors, all evaluated strictly after global
+`providers.<name>.disabled`, `disabledModels`, and `providers.<name>.selectedModels`:
+
+- **`codexModelVisibility`** (top-level): narrows routed models projected into the Codex catalog
+  and most-used picker snapshot via `filterCodexCatalogVisibleModels` (`src/codex/convergence.ts`,
+  `src/codex/catalog/retained-sync.ts`). Global `filterCatalogVisibleModels`, native Codex OpenAI
+  rows, and Claude Code/Desktop discovery stay unchanged. Malformed candidate writes are rejected
+  by `codexModelVisibilityConfigError` (`src/config/diagnostics.ts`); malformed disk values degrade
+  to unset with a warning (`src/config/load-degrade.ts`).
+- **`claudeCode.cliModelVisibility`**: narrows Claude Code CLI model discovery
+  (`GET /v1/models?ids=cli` or `claude-code/*` User-Agent in
+  `src/server/index/anthropic-model-listing.ts`) and `GET /api/claude-code` (`forceAvailable`,
+  `available`, `aliases` in `src/server/management/agent-settings-routes.ts`, editable through
+  `PUT /api/claude-code` via `src/server/management/claude-code-settings-patch.ts`). Native OpenAI
+  entries match as `native/<slug>` and routed/combo entries match raw or Codex-encoded
+  `provider/model` slugs. `buildDesktop3pRegistry` still installs every globally visible route so
+  active sessions and `modelMap` targets continue routing, and Desktop 3P (`wantsDesktopConfig` /
+  `?ids=desktop`) stays governed exclusively by `claudeCode.desktopModelVisibility`. A malformed
+  hand-edited `claudeCode.cliModelVisibility` fails candidate validation and is salvaged alone on
+  load (`src/config/salvage.ts`).
+
 Tests: `tests/claude-integration/claude-desktop-model-visibility.test.ts`,
 `tests/claude-integration/claude-desktop-line-follow.test.ts`,
+`tests/claude-integration/client-model-visibility.test.ts`,
 `gui/tests/claude-desktop-visibility.test.ts`, and `gui/tests/claude-desktop-visibility-card.test.tsx`.

@@ -252,7 +252,7 @@ Here is a real example payload produced by `buildTelemetryPayloadV1` (`src/telem
 | `env.installChannel` | `"npm-global"`, `"pnpm-global"`, `"bun-global"`, `"mise"`, `"standalone"`, `"desktop"`, `"docker"`, `"source"`, or `"unknown"`. |
 | `activeMinutes` | Distinct UTC minutes (`0`–`1440`) during `day` in which at least one request was logged in `usage.jsonl`. |
 | `requests` | Request counts by closed outcome class: `completed`, `failed`, `incomplete`, and `aborted`. |
-| `models` | Up to 64 rows per day, grouped by unique `(providerKind, modelFamily)` pairs from the closed rosters below (if more than 64 pairs occur in a day, the top 63 rows by requests and total tokens are kept and the remaining rows are merged into `"other"` / `"other"`). Multi-attempt `combo` requests attribute each attempt to the underlying provider and model, so `models[].requests` can sum to more than top-level `requests`. Each row reports `requests` and five disjoint token counters — `inputTokens` (uncached input), `cacheReadTokens`, `cacheWriteTokens`, `outputTokens` (non-reasoning output), and `reasoningTokens` — whose sum equals the request's displayed total tokens (`usageDisplayTotalTokens`). |
+| `models` | Up to 64 rows per day, grouped by unique `(providerKind, modelFamily)` pairs from the closed rosters below (if more than 64 pairs occur in a day, the top 63 rows by requests and total tokens are kept and the remaining rows are merged into `"other"` / `"other"`). Combo attempts and token-bearing attempts routed to a different provider or model contribute under the provider and model that handled the send. As a result, `models[].requests` can sum to more than top-level `requests`. Each row reports `requests` and five disjoint token counters — `inputTokens` (uncached input), `cacheReadTokens`, `cacheWriteTokens`, `outputTokens` (non-reasoning output), and `reasoningTokens` — whose sum equals the displayed total for the attributed usage (`usageDisplayTotalTokens`). |
 | `errors` | Counts of non-completed requests keyed by the closed failure-cause roster (`transport-unsent`, `transport-ambiguous`, `upstream-declined`, `rate-limit`, `quota-exhausted`, `credential-rejected`, `policy-refusal`, `parameter-rejected`, `ciphertext-refusal`, `payload-too-large`, `payload-rejected`, `upstream-fault`, `empty-output`, `client-cancelled`, `local-refusal`). |
 
 Closed `providerKind` values (26): `openai`, `chatgpt`, `anthropic`, `claude-subscription`, `google`, `vertex`, `xai`, `deepseek`, `moonshot`, `qwen`, `zai`, `minimax`, `mistral`, `openrouter`, `groq`, `cerebras`, `together`, `fireworks`, `cursor`, `kiro`, `copilot`, `devin`, `ollama`, `lmstudio`, `local-other`, `other`.
@@ -387,9 +387,9 @@ needs anonymous telemetry to be on, because the profile's totals come from the s
   pruned after 400 days; `daily_totals`, `daily_models`, and `daily_errors` hold only project-wide
   daily counters with no per-install rows and are retained indefinitely.
 - **Collector-first contract rollout and auditable source code** — the client implementation lives in
-  [`src/telemetry/`](https://github.com/lidge-jun/opencodex/tree/main/src/telemetry) and the
+  [`src/telemetry/`](https://github.com/lidge-jun/opencodex/tree/dev/src/telemetry) and the
   Cloudflare Worker + D1 collector lives in
-  [`services/telemetry-collector/`](https://github.com/lidge-jun/opencodex/tree/main/services/telemetry-collector).
+  [`services/telemetry-collector/`](https://github.com/lidge-jun/opencodex/tree/dev/services/telemetry-collector).
   Both import the closed rosters in `src/telemetry/contract.ts`, so any roster or wire-contract
   addition follows a **collector-first** rollout (deployed to the collector before a client release
   emits it).

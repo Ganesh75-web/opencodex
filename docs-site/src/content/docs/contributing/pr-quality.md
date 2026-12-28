@@ -32,7 +32,7 @@ on your behalf.
 
 ## Automated gates
 
-Three deterministic checks run before human review, and each failure message
+Deterministic checks run before human review, and each failure message
 tells you exactly what to change:
 
 - **PR quality (`enforce-target`).** Pull requests must target `dev` and carry
@@ -90,9 +90,9 @@ tells you exactly what to change:
   lockfile changed without its manifest each need an explicit approval label.
   A comment-only change to a source file is not a behavior change and owes no
   test.
-- **Cross-platform CI.** Pull requests run scoped Linux checks. Full Linux, macOS and Windows
-  coverage is a manual `lane=all` dispatch on `dev` after a batch of merges; a green PR is not
-  full-platform release evidence. Docs changes receive a scoped build gate.
+- **Cross-platform CI.** Pull requests run static checks and the Linux tests closest to the change.
+  Maintainers can add `ci:full`, `ci:windows` or `ci:macos` for more. Release evidence is a manual
+  `lane=all` dispatch on `dev` after a batch of merges; a green PR is not. Docs changes receive a scoped build gate.
 
 - **Type label.** The `label` check derives `bug` / `enhancement` /
   `documentation` / `chore` from your PR title. A title without a recognisable

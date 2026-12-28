@@ -7,6 +7,7 @@ import { createOpenAIChatAdapter } from "./openai-chat";
 import { createResponsesPassthroughAdapter } from "./openai-responses";
 import { liftZedAdditionalTools, translateZedOpenAiStream } from "./zed-openai-stream";
 import { zedDiagnosticUsage } from "./zed-diagnostic-usage";
+import { adapterSupportExecutor } from "../lib/executor-physical-send-receipt";
 import { createAdapterPhysicalSend } from "./physical-send";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig } from "../types";
 import { createTranslatorBudget, releaseTranslatedEvent, retainTranslatedEvent, type TranslatorBudget } from "../lib/translator-budget";
@@ -135,12 +136,16 @@ function normalizedStatus(value: unknown): { type: string; message?: string } | 
 /** One Zed frame larger than this without a newline is treated as a broken stream, not buffered forever. */
 const MAX_ZED_FRAME_CHARS = 1024 * 1024;
 
-/** Whether a delegated native event is itself that protocol's terminal event. */
-function isNativeTerminalEvent(event: Record<string, unknown>): boolean {
-  if (event.type === "message_stop") return true;
-  if (event.type === "response.completed" || event.type === "response.incomplete" || event.type === "response.failed") return true;
-  if (Array.isArray(event.choices) && event.choices.some(choice => isRecord(choice) && choice.finish_reason != null)) return true;
-  return Array.isArray(event.candidates) && event.candidates.some(candidate => isRecord(candidate) && candidate.finishReason != null);
+/** Whether a delegated native event is itself that provider protocol's terminal event. */
+function isNativeTerminalEvent(provider: ZedProvider, event: Record<string, unknown>): boolean {
+  if (provider === "anthropic") return event.type === "message_stop";
+  if (provider === "open_ai") {
+    return event.type === "response.completed" || event.type === "response.incomplete" || event.type === "response.failed";
+  }
+  if (provider === "google") {
+    return Array.isArray(event.candidates) && event.candidates.some(candidate => isRecord(candidate) && typeof candidate.finishReason === "string" && candidate.finishReason.length > 0);
+  }
+  return Array.isArray(event.choices) && event.choices.some(choice => isRecord(choice) && typeof choice.finish_reason === "string" && choice.finish_reason.length > 0);
 }
 
 /**
@@ -168,9 +173,11 @@ export function zedEventStream(
   const output = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       if (finished) return;
-      buffer += decoder.decode(chunk, { stream: true });
+      const decoded = decoder.decode(chunk, { stream: true });
+      buffer += decoded;
       let start = 0;
-      let newline = buffer.indexOf("\n", start);
+      // A drained suffix has no newline; only new text can complete a frame.
+      let newline = decoded.includes("\n") ? buffer.indexOf("\n", start) : -1;
       while (newline >= 0 && !finished) {
         processLine(buffer.slice(start, newline), controller);
         start = newline + 1;
@@ -190,13 +197,22 @@ export function zedEventStream(
         fail(controller, "Zed stream ended inside a partial frame");
         return;
       }
-      if (sawNativeTerminal) emit(controller, nativeTerminalPayload(provider));
-      else fail(controller, "Zed stream ended before completion");
+      // The provider's own terminal event already carries the real finish reason.
+      if (!sawNativeTerminal) fail(controller, "Zed stream ended before completion");
     },
   });
 
   function emit(controller: TransformStreamDefaultController<Uint8Array>, payload: Record<string, unknown>): void {
     controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+  }
+
+  /**
+   * Close a stream whose provider never sent its own terminal event. Once it has, a synthetic
+   * one would follow it, and last-wins delegate parsers would replace a real `length`,
+   * `content_filter` or `MAX_TOKENS` finish reason with a plain stop.
+   */
+  function emitTerminal(controller: TransformStreamDefaultController<Uint8Array>): void {
+    if (!sawNativeTerminal) emit(controller, nativeTerminalPayload(provider));
   }
 
   function fail(controller: TransformStreamDefaultController<Uint8Array>, message: string): void {
@@ -210,7 +226,7 @@ export function zedEventStream(
     if (text.startsWith("data:")) text = text.slice(5).trimStart();
     if (!text || text.startsWith(":") || text.startsWith("event:")) return;
     if (text === "[DONE]") {
-      emit(controller, nativeTerminalPayload(provider));
+      emitTerminal(controller);
       finished = true;
       return;
     }
@@ -228,7 +244,7 @@ export function zedEventStream(
       if (status?.type === "failed" || status?.type === "error") {
         fail(controller, status.message ? scrub(status.message) : "Zed request failed");
       } else if (status?.type === "stream_ended" || status?.type === "completed") {
-        emit(controller, nativeTerminalPayload(provider));
+        emitTerminal(controller);
         finished = true;
       }
       return;
@@ -238,7 +254,7 @@ export function zedEventStream(
       fail(controller, "Zed stream sent a malformed frame");
       return;
     }
-    if (isNativeTerminalEvent(event)) sawNativeTerminal = true;
+    if (isNativeTerminalEvent(provider, event)) sawNativeTerminal = true;
     // Native diagnostics can echo the same account credential as status failures.
     const diagnostic = Object.hasOwn(event, "error") || event.type === "response.failed" || event.type === "response.incomplete"
       || event.type === "error" || (isRecord(event.response) && Object.hasOwn(event.response, "error"));
@@ -413,7 +429,7 @@ export function createZedAdapter(provider: OcxProviderConfig, cacheRetention?: A
     buildRequest,
     async fetchResponse(request, ctx) {
       if (!credentials) throw new Error("Zed request credentials were not initialized");
-      const fetchFn = ctx?.executor ?? globalThis.fetch;
+      const fetchFn = adapterSupportExecutor(ctx?.executor ?? globalThis.fetch);
       const send = createAdapterPhysicalSend(ctx);
       let completionAttempts = 0;
       return zedLlmFetch(credentials, "/completions", {

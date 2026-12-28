@@ -24,6 +24,17 @@ export function stampCodexQuotaUsageObservation(
   return next;
 }
 
+/** Carry process-local observation metadata onto a read projection of a stored snapshot. */
+export function carryCodexQuotaUsageObservation(next: StoredAccountQuota, source: StoredAccountQuota): StoredAccountQuota {
+  const timestamps = observed.get(source);
+  if (timestamps) observed.set(next, { ...timestamps });
+  return next;
+}
+
+export function codexQuotaUsageObservedAt(quota: StoredAccountQuota, window: Window): number | undefined {
+  return observed.get(quota)?.[window];
+}
+
 export function codexQuotaHasFreshUsage(quota: StoredAccountQuota, plan: unknown, now: number, maxAgeMs: number): boolean {
   const long: Window[] = isThirtyDayOnlyCodexPlan(plan) ? ["monthlyPercent"] : ["weeklyPercent", "monthlyPercent"];
   const relevant = long.filter(window => finite(quota[window]));

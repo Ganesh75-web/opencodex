@@ -1,3 +1,5 @@
+import { createHash, randomUUID } from "node:crypto";
+import { INIT_PID_NAMESPACE_SCOPE, provableOwnerScope } from "../lib/process-holder.mjs";
 import {
   type BigIntStats,
   chmodSync,
@@ -101,6 +103,8 @@ export interface AtomicWriteIO {
 }
 
 export interface AtomicWriteHooks {
+  /** Flush the private file before a locked replacement and attempt directory sync afterwards. */
+  syncBeforeRename?: boolean;
   afterTempWrite?: (tempPath: string, targetPath: string) => void;
   beforeRename?: (tempPath: string, targetPath: string) => void;
   validateBeforeRename?: (targetPath: string) => void;
@@ -222,7 +226,7 @@ function carryHardenAcrossContentWrite(path: string): void {
  * worse than reporting it. The throw that matters is the temp's own `fsync`, which runs before
  * the rename and stops it.
  */
-function syncParentDirectory(target: string): void {
+export function syncParentDirectory(target: string): void {
   if (process.platform === "win32") return;
   let descriptor: number | undefined;
   try {
@@ -302,7 +306,7 @@ function writePrivateTempFileWith(
 
 async function writePrivateTempFileAsync(
   path: string,
-  content: string,
+  content: string | Uint8Array,
   timeoutMemoKey: string,
   onCreated: (descriptor: number) => void,
 ): Promise<void> {
@@ -333,6 +337,10 @@ function atomicWriteFileToTarget(
   recordOwnership = true,
   exclusive = false,
 ): void {
+  if (hooks.syncBeforeRename && io) throw new Error("Durable writes require the private descriptor writer");
+  const payload = hooks.syncBeforeRename && typeof content === "string"
+    ? (fd: number) => writeFileSync(fd, content, "utf8")
+    : content;
   if (recordOwnership) recordOwnedConfigPath(getConfigDir(), path);
   assertResolvedTargetAllowed(path, target);
   const tmp = `${target}.ocx.${process.pid}.${nextAtomicTempSequence()}.tmp`;
@@ -377,8 +385,8 @@ function atomicWriteFileToTarget(
     // A streaming writer bypasses the string form of `write` and nothing else. Every later
     // step -- harden, the pre-rename hooks, the rename and the whole residual-cleanup path,
     // which still scrubs through `effective.write(tmp, "")` -- is shared with the string form.
-    if (typeof content === "function") writePrivateTempFileWith(tmp, content, path, created, exclusive);
-    else effective.write(tmp, content);
+    if (typeof payload === "function") writePrivateTempFileWith(tmp, payload, path, created, exclusive);
+    else effective.write(tmp, payload);
     hooks.afterTempWrite?.(tmp, target);
     if (exclusive) assertIdentity(tmp);
     effective.harden(tmp);
@@ -399,17 +407,13 @@ function atomicWriteFileToTarget(
       if (repair) publishWithReadOnlyRepair(() => effective.rename(tmp, target), target, repair);
       else effective.rename(tmp, target);
     }
-    hooks.afterRename?.(target);
-    if (exclusive) { assertIdentity(tmp); effective.unlink(tmp); }
-    // The rename is only as durable as the directory entry recording it. Fsyncing the temp's
-    // CONTENT and then losing the entry in a power cut leaves the old file in place, or the
-    // directory in an indeterminate state, while the caller was told the replacement landed.
-    //
-    // Only the streaming form does this. It is the one that makes a durability claim -- a
-    // replacement is not an append, and losing it can lose the rows it was meant to keep -- and
-    // adding a directory sync to the string form would charge every config write for a promise
-    // its callers have never been given.
-    if (typeof content === "function") syncParentDirectory(target);
+    try {
+      hooks.afterRename?.(target);
+      if (exclusive) { assertIdentity(tmp); effective.unlink(tmp); }
+    } finally {
+      // The directory entry already changed even when a post-publication receipt throws.
+      if (typeof payload === "function") syncParentDirectory(target);
+    }
     forgetEphemeralSecretPath(tmp);
   } catch (cause) {
     if (!ownsTemp) throw cause;
@@ -516,12 +520,13 @@ export function atomicWriteFileNoFollowStreamed(
  * backup, which a pre-registration install may have left deliberately unclaimed; claiming it
  * here would let a later uninstall delete recovery data it never owned.
  */
-export function atomicWriteFileNoFollowUnclaimed(path: string, content: string): void {
-  atomicWriteFileToTarget(path, content, join(resolveWriteTarget(dirname(path)), basename(path)), undefined, {}, false);
+export function atomicWriteFileNoFollowUnclaimed(path: string, content: string, hooks: AtomicWriteHooks = {}): void {
+  atomicWriteFileToTarget(path, content, join(resolveWriteTarget(dirname(path)), basename(path)), undefined, hooks, false);
 }
 
-export interface AtomicWriteAsyncIO {
-  write: (path: string, content: string) => void | Promise<void>;
+export interface AtomicWriteAsyncIO<T extends string | Uint8Array = string> {
+  // Cleanup may scrub a failed temporary file with an empty string even for binary writes.
+  write: (path: string, content: T | "") => void | Promise<void>;
   harden: (path: string) => void | Promise<void>;
   rename: (source: string, destination: string) => void | Promise<void>;
   truncate: (path: string) => void | Promise<void>;
@@ -532,15 +537,23 @@ export interface AtomicWriteAsyncTestSeam {
   afterTempWrite?: (tempPath: string) => void | Promise<void>;
 }
 
-export async function atomicWriteFileAsync(
+/** A shared home can span machines or containers whose PIDs mean different things. */
+export function atomicTempScope(): string | undefined {
+  const scope = provableOwnerScope();
+  if (!scope) return undefined;
+  const boot = scope.pidNamespace === INIT_PID_NAMESPACE_SCOPE ? undefined : scope.boot;
+  return createHash("sha256").update(JSON.stringify([scope.host, scope.pidNamespace, boot])).digest("hex").slice(0, 32);
+}
+
+export async function atomicWriteFileAsync<T extends string | Uint8Array = string>(
   path: string,
-  content: string,
-  io?: AtomicWriteAsyncIO,
-  testSeam?: AtomicWriteAsyncTestSeam,
+  content: T,
+  io?: AtomicWriteAsyncIO<T>,
+  options?: AtomicWriteAsyncTestSeam & { scopedTemp?: boolean },
 ): Promise<void> {
   let ownsTemp = false;
   let cleanupHarden = false;
-  const effective: AtomicWriteAsyncIO = io ?? {
+  const effective: AtomicWriteAsyncIO<T> = io ?? {
     write: (tempPath, value) => writePrivateTempFileAsync(tempPath, value, path, () => { ownsTemp = true; }),
     harden: async tempPath => {
       // Same reasoning as the synchronous writer above.
@@ -558,7 +571,9 @@ export async function atomicWriteFileAsync(
   };
   const target = resolveWriteTarget(path);
   assertResolvedTargetAllowed(path, target);
-  const tmp = `${target}.ocx.${process.pid}.${nextAtomicTempSequence()}.tmp`;
+  // Reclaimable names must never be reused, even by another process with the same PID and sequence.
+  const tag = options?.scopedTemp ? `.${atomicTempScope() ?? "unknown"}.${randomUUID()}` : "";
+  const tmp = `${target}.ocx.${process.pid}.${nextAtomicTempSequence()}${tag}.tmp`;
   const releaseAcl = admitAtomicAclWork(target, tmp, io === undefined);
   let hardened = false;
   let tempWasHardenedBeforeContent = false;
@@ -566,7 +581,7 @@ export async function atomicWriteFileAsync(
     if (io) ownsTemp = true;
     await effective.write(tmp, content);
     tempWasHardenedBeforeContent = io === undefined && windowsHardeningApplies();
-    await testSeam?.afterTempWrite?.(tmp);
+    await options?.afterTempWrite?.(tmp);
     await effective.harden(tmp);
     hardened = true;
     await effective.rename(tmp, target);

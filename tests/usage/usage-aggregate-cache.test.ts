@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,13 +15,18 @@ import {
   getFilteredUsageAggregate,
   getJevStatsAggregate,
   getUsageAggregate,
+  MAX_RETAINED_FILTERED_AGGREGATES,
   resetUsageAggregateCacheForTests,
   usageAggregateRetainedStats,
   type UsageAggregateResult,
 } from "../../src/server/management/usage-aggregate-cache";
 import type { OcxConfig } from "../../src/types/config";
-import { resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
+import { resetUsageReadCacheForTests, usageLogRevisionKey, type PersistedUsageEntry, type UsageLogRevision } from "../../src/usage/log";
 import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
+import * as usageFilterIndex from "../../src/usage/filter-index";
+import { runPassiveRead } from "../../src/lib/passive-read";
+import { trackHomeUsageFilterIndexWork } from "../../src/usage/filter-index-home-work";
+import * as usageSummaryModule from "../../src/usage/summary";
 import { getUsageSourceFacets, SourceFacetsBusyError } from "../../src/server/management/usage-source-facets";
 import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
 import { buildRouteDecisionTrace } from "../../src/routing/trace";
@@ -81,6 +86,68 @@ afterEach(() => {
 });
 
 describe("retained usage aggregate cache", () => {
+  test("stage flights and retained appends stay isolated with indexed and streaming candidates", async () => {
+    const path = join(testDir, "usage.jsonl");
+    const marked = (id: string, classifierStage?: "stage1" | "stage2") => ({ ...entry(id), classifierStage });
+    writeFileSync(path, [marked("ordinary"), marked("one", "stage1"), marked("two", "stage2")]
+      .map(value => JSON.stringify(value)).join("\n") + "\n");
+    const filters = [{}, { classifierStage: "all" as const }, { classifierStage: "stage1" as const }, { classifierStage: "stage2" as const }];
+    const first = await Promise.all(filters.map(filter => getFilteredUsageAggregate(filter)));
+    expect(first.map(requests)).toEqual([3, 2, 1, 1]);
+    expect(first.map(result => result.accumulator.summarize("7d", NOW).summary.breakdownRequests)).toEqual([3, 2, 1, 1]);
+    expect((await getFilteredUsageAggregate({ classifierStage: "stage1" })).update).toBe("unchanged");
+    appendFileSync(path, [marked("next-ordinary"), marked("next-two", "stage2")]
+      .map(value => JSON.stringify(value)).join("\n") + "\n");
+    const appended = await Promise.all(filters.map(filter => getFilteredUsageAggregate(filter)));
+    expect(appended.map(requests)).toEqual([5, 3, 1, 2]);
+    expect(appended.every(result => result.update === "append")).toBe(true);
+    const summaries = appended.map(result => result.accumulator.summarize("7d", NOW));
+    expect(summaries.map(report => report.summary.breakdownRequests)).toEqual([5, 3, 1, 2]);
+    resetUsageAggregateCacheForTests();
+    const fallback = spyOn(usageFilterIndex, "readUsageFilterCandidates").mockResolvedValue(null);
+    try {
+      const rebuilt = await Promise.all(filters.map(filter => getFilteredUsageAggregate(filter)));
+      expect(rebuilt.map(result => result.accumulator.summarize("7d", NOW))).toEqual(summaries);
+    } finally { fallback.mockRestore(); }
+  });
+
+  test("costly accumulator work yields within one indexed candidate page", async () => {
+    const count = 40;
+    writeFileSync(join(testDir, "usage.jsonl"), Array.from({ length: count }, (_, index) => line(`costly-${index}`)).join(""));
+    // Build the shared index with another filter so ingestion cannot supply the observed yield.
+    const warm = await getFilteredUsageAggregate({ provider: "anthropic" });
+    expect(warm.filterIndex).toMatchObject({ totalRows: count, candidateRows: 0 });
+    let elapsed = 0;
+    let visited = 0;
+    let visitedAtTimer = -1;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const original = usageSummaryModule.createUsageSummaryAccumulator;
+    const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+    const create = spyOn(usageSummaryModule, "createUsageSummaryAccumulator").mockImplementation(options => {
+      const accumulator = original(options);
+      const add = accumulator.add.bind(accumulator);
+      accumulator.add = value => {
+        add(value);
+        visited += 1;
+        elapsed += 10;
+        if (timer === undefined) timer = setTimeout(() => { visitedAtTimer = visited; }, 0);
+      };
+      return accumulator;
+    });
+    try {
+      const result = await getFilteredUsageAggregate({ provider: "openai" });
+      expect(result.filterIndex).toMatchObject({ totalRows: count, candidateRows: count });
+      expect(visited).toBe(count);
+      expect(visitedAtTimer).toBeGreaterThan(0);
+      expect(visitedAtTimer).toBeLessThan(count);
+      expect(result.accumulator.summarize("all", NOW).summary).toMatchObject({ requests: count, totalTokens: count * 2 });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      create.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
   test("app breakdowns survive filtered cache appends and match fresh scans", async () => {
     const path = join(testDir, "usage.jsonl");
     const row = (id: string, client: "codex_cli" | "claude_code", apiKeyId: string) => ({ ...entry(id), client, apiKeyId });
@@ -123,12 +190,14 @@ describe("retained usage aggregate cache", () => {
       return original(options);
     });
     const source = (client: "all" | "codex" | "claude_code" | "grok" | "aside") => ({ client, device: { kind: "all" as const } });
+    writeFileSync(join(testDir, "usage.jsonl"), line("facet"));
     try {
       const flights = [getUsageSourceFacets(source("all"), []), getUsageSourceFacets(source("all"), []),
         getUsageSourceFacets(source("codex"), []), getUsageSourceFacets(source("claude_code"), []),
         getUsageSourceFacets(source("grok"), [])];
       await expect(getUsageSourceFacets(source("aside"), [])).rejects.toBeInstanceOf(SourceFacetsBusyError);
-      expect(scans).toBe(4);
+      // Distinct facet flights still count against the bound, but they share one index ingest.
+      expect(scans).toBe(1);
       release();
       await Promise.all(flights);
     } finally {
@@ -442,7 +511,7 @@ describe("retained usage aggregate cache", () => {
     for (let index = 1; index <= 7; index++) {
       await getFilteredUsageAggregate({}, { since: NOW, until: NOW + index });
     }
-    expect(usageAggregateRetainedStats().count).toBe(5); // base plus four filtered windows
+    expect(usageAggregateRetainedStats().count).toBe(1 + Math.min(10, MAX_RETAINED_FILTERED_AGGREGATES));
   });
 
   test("custom incremental clones filter appended rows and rebuild with changed prices", async () => {
@@ -558,6 +627,105 @@ describe("retained usage aggregate cache", () => {
     }
   });
 
+  const passive = (provider: string, signal?: AbortSignal) =>
+    runPassiveRead(() => getFilteredUsageAggregate({ provider }, undefined, signal));
+  const busy = "too many concurrent filtered usage aggregates";
+
+  async function withOccupiedFilteredSlots(check: (release: () => void) => Promise<void>) {
+    writeFileSync(join(testDir, "usage.jsonl"), [0, 1, 2, 3]
+      .map(index => JSON.stringify({ ...entry(`row-${index}`), provider: `active-${index}` }) + "\n")
+      .join(""));
+    let release!: () => void;
+    let ready!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const occupied = new Promise<void>(resolve => { ready = resolve; });
+    const originalRead = usageLedgerScannerModule.readUsageLedgerRowsAtOffsets;
+    let started = 0;
+    const scans = spyOn(usageLedgerScannerModule, "readUsageLedgerRowsAtOffsets")
+      .mockImplementation(async options => {
+        if (++started === 4) ready();
+        await blocked;
+        return originalRead(options);
+      });
+    const active = Array.from({ length: 4 }, (_, i) => getFilteredUsageAggregate({ provider: `active-${i}` }));
+    try {
+      await occupied;
+      await check(release);
+    } finally {
+      release();
+      await Promise.allSettled(active);
+      scans.mockRestore();
+    }
+  }
+
+  test("passive readers released by Home share bounded slots and reclaim expired waits", async () => {
+    await withOccupiedFilteredSlots(async release => {
+      const timers = spyOn(globalThis, "setTimeout");
+      const reads = spyOn(usageFilterIndex, "readUsageFilterCandidatesPassive");
+      try {
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const queued = Array.from({ length: 29 }, (_, i) => passive(`queued-${i}`));
+        const shared = passive("queued-1");
+        const controller = new AbortController();
+        const duplicate = passive("queued-1", controller.signal);
+        const sole = passive("withdrawn", controller.signal);
+        await expect(passive("queued-1")).rejects.toThrow(busy);
+        const waits = timers.mock.calls.filter(([, delay]) => delay === 2_000);
+        expect(waits).toHaveLength(32);
+        const cancelled = Promise.allSettled([duplicate, sole]);
+        controller.abort(new Error("disconnected"));
+        expect((await cancelled).map(result => result.status === "rejected" && result.reason))
+          .toEqual([controller.signal.reason, controller.signal.reason]);
+        const expired = expect(queued[0]).rejects.toThrow(busy);
+        const expire: unknown = waits[0]![0];
+        if (typeof expire !== "function") throw new Error("missing slot expiry");
+        expire();
+        await expired;
+
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const preCancelled = passive("already-gone", controller.signal);
+        const replacements = Array.from({ length: 3 }, (_, i) => passive(`replacement-${i}`));
+        await Promise.all([
+          expect(preCancelled).rejects.toThrow("disconnected"),
+          expect(passive("overflow")).rejects.toThrow(busy),
+        ]);
+        release();
+        const results = await Promise.all([...queued.slice(1), ...replacements, shared]);
+        expect(results.at(-1)).toBe(results[0]);
+        expect(reads).toHaveBeenCalledTimes(31);
+      } finally {
+        reads.mockRestore();
+        timers.mockRestore();
+      }
+    });
+  });
+
+  test("a slot handoff skips expired readers before their timers fire", async () => {
+    await withOccupiedFilteredSlots(async release => {
+      const clock = spyOn(performance, "now").mockReturnValue(1);
+      const reads = spyOn(usageFilterIndex, "readUsageFilterCandidatesPassive");
+      try {
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const late = Promise.allSettled([passive("expired"), passive("shared")]);
+        await Bun.sleep(0);
+        clock.mockReturnValue(2_000);
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const fresh = Promise.all([passive("shared"), passive("shared")]);
+        await Bun.sleep(0);
+        clock.mockReturnValue(2_001);
+        release();
+        const [first, second] = await fresh;
+        expect(first).toBe(second);
+        expect((await late).map(result => result.status === "rejected" && result.reason.message))
+          .toEqual([busy, busy]);
+        expect(reads).toHaveBeenCalledTimes(1);
+      } finally {
+        reads.mockRestore();
+        clock.mockRestore();
+      }
+    });
+  });
+
   test("filtered retention invalidates when pricing inputs change", async () => {
     writeFileSync(join(testDir, "usage.jsonl"), line("one"));
     const originalScan = usageLedgerScannerModule.scanUsageLedgerCooperatively;
@@ -634,6 +802,62 @@ describe("retained usage aggregate cache", () => {
     } finally {
       scanSpy.mockRestore();
     }
+  });
+
+  test("a ChangeTime-only move of the ledger is a content change on POSIX and not on win32", async () => {
+    const base: UsageLogRevision = { path: "usage.jsonl", dev: "1", ino: "2", birthtimeMs: 3, size: 4, mtimeMs: 5, ctimeMs: 6 };
+    const moved = { ...base, ctimeMs: 7 };
+    expect(usageLogRevisionKey(moved, "linux")).not.toBe(usageLogRevisionKey(base, "linux"));
+    expect(usageLogRevisionKey(moved, "darwin")).not.toBe(usageLogRevisionKey(base, "darwin"));
+    expect(usageLogRevisionKey(moved, "win32")).toBe(usageLogRevisionKey(base, "win32"));
+    for (const field of ["path", "dev", "ino", "birthtimeMs", "size", "mtimeMs"] as const) {
+      const changed = { ...base, [field]: typeof base[field] === "number" ? 99 : "99" };
+      expect(usageLogRevisionKey(changed, "win32"), field).not.toBe(usageLogRevisionKey(base, "win32"));
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("win32 reuses every retained aggregate after a ChangeTime-only move", async () => {
+    const ledgerPath = join(testDir, "usage.jsonl");
+    writeFileSync(ledgerPath, `${line("one")}${line("two")}`);
+    const mode = statSync(ledgerPath).mode & 0o777;
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const moveChangeTimeOnly = async () => {
+      const before = statSync(ledgerPath);
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        chmodSync(ledgerPath, (statSync(ledgerPath).mode & 0o777) === mode ? 0o640 : mode);
+        if (statSync(ledgerPath).ctimeMs !== before.ctimeMs) break;
+        await Bun.sleep(5);
+      }
+      const after = statSync(ledgerPath);
+      expect(after.ctimeMs).not.toBe(before.ctimeMs);
+      expect(after.mtimeMs).toBe(before.mtimeMs);
+      expect(after.size).toBe(before.size);
+    };
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      const base = await getUsageAggregate({ now: NOW });
+      const filtered = await getFilteredUsageAggregate({ provider: "openai" });
+      await moveChangeTimeOnly();
+      const baseAgain = await getUsageAggregate({ now: NOW });
+      const filteredAgain = await getFilteredUsageAggregate({ provider: "openai" });
+      expect(baseAgain.update).toBe("unchanged");
+      expect(baseAgain.accumulator).toBe(base.accumulator);
+      expect(filteredAgain.update).toBe("unchanged");
+      expect(filteredAgain.accumulator).toBe(filtered.accumulator);
+      // The moved ChangeTime must not hide a real append on the same retained state.
+      appendFileSync(ledgerPath, line("three"));
+      expect(requests(await getUsageAggregate({ now: NOW }))).toBe(3);
+      expect((await getFilteredUsageAggregate({ provider: "openai" })).update).toBe("append");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+
+    // The same move on this platform's own rules is still a rewrite signal.
+    resetUsageAggregateCacheForTests();
+    resetUsageReadCacheForTests();
+    await getFilteredUsageAggregate({ provider: "openai" });
+    await moveChangeTimeOnly();
+    expect((await getFilteredUsageAggregate({ provider: "openai" })).update).toBe("rebuild");
   });
 
   test("concurrent cold callers share one full base scan", async () => {

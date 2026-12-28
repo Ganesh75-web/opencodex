@@ -1,4 +1,26 @@
+import {
+  refreshAndPersistAccessToken,
+  refreshAnthropicAccountWithLock,
+  refreshGenericAccountWithLock,
+  refreshXaiAccountWithLock,
+  sweepExpiredXaiPermanentFailureVerdicts,
+} from "./refresh-lock";
+export {
+  refreshAnthropicAccountWithLock,
+  refreshGenericAccountWithLock,
+  refreshXaiAccountWithLock,
+  sweepExpiredXaiPermanentFailureVerdicts,
+};
+import {
+  OAuthDiscoveryRefreshCancelledError,
+  OAuthTokenRefreshStaleError,
+} from "./refresh-flight-errors";
+export { OAuthTokenRefreshStaleError };
 import { MuseLoginError, museLoginErrorMessage } from "./meta-muse-errors";
+import { oauthConfig, OAUTH_PROVIDERS, type OAuthProviderDef } from "./provider-table";
+export { OAUTH_PROVIDERS, type OAuthProviderDef };
+import { DEPRECATED_OAUTH_PROVIDER_ALIASES } from "./deprecated-provider-aliases";
+export { DEPRECATED_OAUTH_PROVIDER_ALIASES };
 import type { KiroOAuthMetadata, OAuthController, OAuthCredentials } from "./types";
 import { mapFill } from "../providers/resolved-model-policy-merge";
 import { initializeProviderModelSelection } from "../providers/initial-model-selection";
@@ -6,15 +28,15 @@ import type { OcxConfig, OcxProviderConfig, RefreshPolicy } from "../types";
 import { getDefaultConfig, initializePersistedConfigIfMissing, loadConfig, mutatePersistedConfig, observeInitialConfigState, saveConfig } from "../config";
 import { resolveProviderApiKey } from "../providers/key-store";
 import { projectEmail } from "../lib/privacy";
-import { KiroTokenRefreshError, environmentKiroRoutingMetadata, loginKiro, refreshKiroToken, settleKiroLoginTransaction } from "./kiro";
-import { KiroUserIdentityUnavailableError, kiroReauthIdentityMatches } from "./kiro-account-identity";
+import { KiroTokenRefreshError, environmentKiroRoutingMetadata, settleKiroLoginTransaction } from "./kiro";
+import { KiroUserIdentityUnavailableError } from "./kiro-account-identity";
+import { precheckOAuthReauthIdentity } from "./reauth-precheck";
 import {
   OAuthMutationBusyError,
   OAuthRefreshIntentIOError,
   clearOAuthRefreshIntent,
   createOAuthRefreshIntentLock,
   credentialGeneration,
-  getAccountCredential,
   getAccountCredentialWithStatus,
   getAccountSet,
   getCredential,
@@ -32,37 +54,32 @@ import {
   type OAuthRefreshIntent,
   type AuthStore,
 } from "./store";
-import { loginXai, refreshXaiToken, XAI_LOCAL_CLI_DETACH_WARNING, XaiTokenRequestError } from "./xai";
+import { XAI_LOCAL_CLI_DETACH_WARNING, XaiTokenRequestError } from "./xai";
 import { ANTHROPIC_OAUTH_BETA, AnthropicTokenError } from "./anthropic";
 import { isAnthropicOAuthInstance, anthropicInstanceRowShapeMatches } from "../providers/anthropic-instance";
 import { captureModelsOAuthTarget, guardModelsOAuthRequest, mayResolveModelsOAuth } from "./model-discovery-auth";
-import { anthropicOAuthDefinition, assertAnthropicInstanceLoginConfig, AnthropicInstanceCollisionError,
+import { assertAnthropicInstanceLoginConfig, AnthropicInstanceCollisionError,
   clearAnthropicRefreshIntentBestEffort, clearAnthropicRefreshIntentForKnownFailure,
   resumeAnthropicRefreshIntentCleanup, clearObservedAnthropicRefreshIntent } from "./anthropic-oauth-definitions";
-import { loginKimi, refreshKimiToken } from "./kimi";
-import { loginNous, NousTokenError, refreshNousToken, clearNousRefreshIntent, RefreshIntentIOError } from "./nous";
-import { ChatGptTokenRequestError, ChatGptTokenError, loginChatGPT, refreshChatGPTToken, type ChatGPTLoginFlow } from "./chatgpt";
-import { loginAntigravity, refreshAntigravityToken } from "./google-antigravity";
+import { NousTokenError, clearNousRefreshIntent, RefreshIntentIOError } from "./nous";
+import { ChatGptTokenRequestError, ChatGptTokenError, type ChatGPTLoginFlow } from "./chatgpt";
 import { AntigravityProjectDiscoveryError } from "./antigravity-discovery-diagnostics";
-import { loginCursor, refreshCursorToken } from "./cursor";
-import { loginZed, refreshZedToken } from "./zed";
-import { assertDevinCliAdoptionOwnership, loginDevin, refreshDevinToken } from "./devin";
+import { assertDevinCliAdoptionOwnership } from "./devin";
 import { validateDevinApiBaseUrl } from "./devin/api-base";
-import { loginGithubCopilot, refreshGithubCopilotToken, validateCopilotApiBaseUrl } from "./github-copilot";
-import { loginCommandCode, refreshCommandCodeToken } from "./command-code";
-import { loginMetaMuse, refreshMetaMuseToken } from "./meta-muse";
-import { loginWorkBuddy, refreshWorkBuddyToken } from "./workbuddy";
+import { resolveCopilotCredentialApiBaseUrl } from "./github-copilot";
+import { M365BrowserUnavailableError } from "./m365-copilot-browser";
 import { WORKBUDDY_CONFIG_URL, workBuddyHeaders } from "../providers/workbuddy";
-import { DSH_ACCOUNT_AUTH } from "./dsh";
-import { loginOrcaRouter, orcaRouterInferenceBaseUrl, refreshOrcaRouterKey } from "./orcarouter";
+import { DshProfileUnavailableError, publicDshLoginErrorMessage } from "./dsh";
 import { ANTIGRAVITY_DISCOVERY_UA } from "../adapters/google-antigravity-wire";
-import { deriveOAuthDefaultModel, deriveOAuthProviderConfig } from "../providers/derive";
+import { isOAuthCredentialSiblingOf, oauthCredentialSlot } from "./credential-siblings";
+import { observeOAuthRefresh } from "./refresh-outcomes";
 import { apiKeyPoolEntryId, sanitizeApiKeyValue } from "../providers/api-keys";
 import { preservableApiKeyPool } from "./api-key-pool-preserve";
-import { effectiveGoogleMode, getProviderRegistryEntry, mergeRegistryStaticHeaders, providerMatchesRegistryTransport } from "../providers/registry";
+import { effectiveGoogleMode, getProviderRegistryEntry, mergeRegistryStaticHeaders, providerMatchesRegistryTransport, withoutRegistryStaticHeaderCopies } from "../providers/registry";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import { providerModelsUrl, resolveProviderModelDiscoveryUrl } from "../providers/model-discovery";
 import { resolveProviderTransport } from "../providers/xai-transport";
-import { detectGrokCliToken, hasComparableGrokIdentity, isSameGrokIdentity, shouldAdoptGrokGeneration } from "./local-token-detect";
+import { detectGrokCliToken, mayAdoptGrokDiskCredential, shouldAdoptGrokGeneration } from "./local-token-detect";
 import { logOAuthEvent } from "./log";
 import { MAX_OAUTH_TOKEN_REFRESH_WAITERS, retireSettledOAuthRefreshFlight, tokenRefreshWaiters, type OAuthRefreshFlightEvidence } from "./refresh-flight-retirement";
 export { MAX_OAUTH_TOKEN_REFRESH_WAITERS };
@@ -94,14 +111,16 @@ export {
 } from "./health";
 export { OAUTH_REFRESH_LOCK_WAIT_MS, peekAuthStore, peekOAuthRefreshIntent } from "./store";
 import { codexAccountNamespaceProviderCollisionError } from "../codex/account-namespace-match";
-
 import { REFRESH_SKEW_MS } from "./refresh-policy";
-import { newerClaudeCredentialForInstance, captureAnthropicCredentialOwnerForInstance, claudeCredentialGenerationCurrent } from "./anthropic-continuity";
+import { newerClaudeCredentialForInstance, captureAnthropicCredentialOwnerForInstance, claudeAdoptionSlotCurrent, claudeCredentialGenerationCurrent } from "./anthropic-continuity";
 import { anthropicSubscriptionLabel } from "../providers/anthropic-subscription";
-import { normalizeOAuthPlan, mergeOAuthPlan } from "./plan";
+import { mergeOAuthOrganizationName, normalizeOAuthPlan, mergeOAuthPlan, oauthOrganizationNameSummary, withMergedOAuthLabels } from "./plan";
 import { mergeAnthropicIdentity, type AnthropicIdentityResolver } from "./anthropic-identity";
+import { anthropicReauthSlotGuard, observeAnthropicSlotOrganizations } from "./anthropic-login-slot";
 import { AnthropicCrossInstanceDuplicateError, AnthropicLocalCliImportError, assertAnthropicCredentialSource } from "./store-anthropic-instance";
 export interface OAuthAccessSnapshot {
+  /** Private M365 discovery session; never projected into account summaries. */
+  m365?: import("./types").M365CopilotWebSession;
   workbuddy?: import("./types").WorkBuddyOAuthMetadata;
   provider: string;
   accountId: string;
@@ -112,12 +131,9 @@ export interface OAuthAccessSnapshot {
   /** Safe request-routing subset; refresh-only Kiro client secrets never leave the credential store. */
   kiro?: Pick<KiroOAuthMetadata, "profileArn" | "apiRegion" | "ssoRegion" | "authType">;
   /**
-   * Allowlisted API origin belonging to THIS account.
-   *
-   * Copilot and Devin pin credentials to account-scoped regional or tenant hosts. Initial routing,
-   * discovery, refresh, and account failover must resolve transport from this same snapshot;
-   * rereading the active account can pair account A's token with account B's origin during a
-   * concurrent switch (#2568d).
+   * Allowlisted origin for this account. Copilot and Devin pin credentials to regional or tenant
+   * hosts. Routing, discovery, refresh and failover use the same snapshot so a concurrent switch
+   * cannot pair one account's token with another account's origin (#2568d).
    */
   apiBaseUrl?: string;
   /**
@@ -151,14 +167,6 @@ export class OAuthTokenRefreshBusyError extends Error {
   readonly retryable = true;
   constructor() { super("OAuth token refresh capacity reached"); this.name = "OAuthTokenRefreshBusyError"; }
 }
-export class OAuthTokenRefreshStaleError extends Error {
-  readonly code = "OAUTH_TOKEN_REFRESH_STALE";
-  readonly retryable = true;
-  constructor() { super("OAuth token refresh owner became stale"); this.name = "OAuthTokenRefreshStaleError"; }
-}
-/** Known pre-dispatch cancellation; independent waiters may acquire a new owner. */
-class OAuthDiscoveryRefreshCancelledError extends OAuthTokenRefreshStaleError {}
-
 /** Focused owner-identity tests only. Synthetic owners retain no account data. */
 export function seedOAuthTokenRefreshFlightsForTests(rows: Array<{ key: string; startedAt?: number; flightId?: string; dispatched?: boolean }>): {
   promises: Promise<OAuthAccessSnapshot>[];
@@ -187,221 +195,32 @@ export function seedOAuthTokenRefreshFlightsForTests(rows: Array<{ key: string; 
     },
   };
 }
-const XAI_PERMANENT_FAILURE_TTL_MS=30_000;
-const permanentRefreshFailures=new Map<string,number>();
-interface XaiRefreshDeps { intentLock?:ReturnType<typeof createOAuthRefreshIntentLock>; now?:()=>number; afterPrePersistRead?:()=>void|Promise<void>; signal?: AbortSignal; requireUsableAccount?: boolean }
-interface AnthropicRefreshDeps { resolveIdentity?: AnthropicIdentityResolver; intentLock?:ReturnType<typeof createOAuthRefreshIntentLock>; now?:()=>number; afterPrePersistRead?:()=>void|Promise<void>; signal?: AbortSignal; flight?: OAuthRefreshFlightEvidence; replacedStaleFlight?: OAuthRefreshFlightEvidence }
-interface GenericRefreshDeps { intentLock?:ReturnType<typeof createOAuthRefreshIntentLock>; afterPrePersistRead?:()=>void|Promise<void>; signal?: AbortSignal; authorityCurrent?: () => boolean; requireUsableAccount?: boolean }
-function verdictKey(p:string,a:string,c:OAuthCredentials){return `${p}\0${a}\0${credentialGeneration(c)}`;}
-function cached(p:string,a:string,c:OAuthCredentials,now:()=>number){const k=verdictKey(p,a,c),u=permanentRefreshFailures.get(k);if(u===undefined)return false;if(u<=now()){permanentRefreshFailures.delete(k);return false;}return true;}
-export function sweepExpiredXaiPermanentFailureVerdicts(now=Date.now()):number{let removed=0;for(const[key,until]of permanentRefreshFailures){if(until>now)continue;permanentRefreshFailures.delete(key);removed+=1;}return removed;}
 
 export interface LoginOpts {
   forceLogin?: boolean;
   /** When set, persist into this account slot and require matching identity. */
   reauthAccountId?: string;
   /**
-   * ChatGPT only: `device` selects the deviceauth grant instead of the
-   * localhost:1455 callback flow, for hosts with no browser or no loopback
+   * ChatGPT and xAI: `device` selects the device grant instead of the
+   * localhost callback flow, for hosts with no browser or no loopback
    * listener (#3366). Ignored by every other provider.
    */
   flow?: ChatGPTLoginFlow;
   /** Code-display login: no callback server; completes from a pasted code (needs `codeRedirectUri`). */
   codeMode?: boolean;
+  /** Publish this sibling row (see credential-siblings.ts) instead of the login's own row. */
+  publishRow?: string;
 }
 
 export interface LoginFlowLifecycle {
   flowId?: string;
+  /** Protect this flow's outcome from automatic cleanup while its outer login owns it. */
+  retainOutcome?: () => boolean;
+  /** Internal handoff of this flow's credential after its store write is confirmed. */
+  onCredentialPersisted?: (credential: OAuthCredentials) => void;
   /** Runs after background credential/config persistence settles, before status becomes done. */
   onSettled?: () => void | Promise<void>;
 }
-
-export interface OAuthProviderDef {
-  login(ctrl: OAuthController, opts?: LoginOpts, providerConfig?: OcxProviderConfig): Promise<OAuthCredentials>;
-  refresh(
-    refreshToken: string,
-    signal?: AbortSignal,
-    credential?: OAuthCredentials,
-    /** Store row being refreshed; passed by the generic lock only. */
-    accountId?: string,
-  ): Promise<OAuthCredentials>;
-  /** provider entry written into config.json on first login. */
-  providerConfig: OcxProviderConfig;
-  /** Resolve login-owned config from the latest disk state (for configurable OAuth origins). */
-  resolveProviderConfig?: (config: OcxConfig) => OcxProviderConfig;
-  defaultModel: string;
-  /**
-   * Built-in proactive-refresh policy, risk-tiered by the provider's ToS exposure (devlog
-   * 260703_oauth-multi-account-refresh-and-tos). A user's per-provider `config.providers[x].refreshPolicy`
-   * overrides this. Default when unset here: "lazy-only".
-   */
-  defaultRefreshPolicy?: RefreshPolicy;
-  /** Provider-hosted page that DISPLAYS the code; its presence enables `codeMode`. */
-  codeRedirectUri?: string;
-}
-
-function oauthConfig(id: string): OcxProviderConfig {
-  const config = deriveOAuthProviderConfig(id);
-  if (!config) throw new Error(`OAuth provider missing from registry: ${id}`);
-  return config;
-}
-
-function oauthDefaultModel(id: string): string {
-  const model = deriveOAuthDefaultModel(id);
-  if (!model) throw new Error(`OAuth provider missing default model in registry: ${id}`);
-  return model;
-}
-
-export const OAUTH_PROVIDERS: Record<string, OAuthProviderDef> = {
-  "workbuddy-ai": {
-    login: loginWorkBuddy, refresh: refreshWorkBuddyToken,
-    providerConfig: oauthConfig("workbuddy-ai"), defaultModel: oauthDefaultModel("workbuddy-ai"),
-    defaultRefreshPolicy: "lazy-only",
-  },
-  "dsh-account": {
-    ...DSH_ACCOUNT_AUTH,
-    providerConfig: oauthConfig("dsh-account"),
-    defaultModel: oauthDefaultModel("dsh-account"),
-  },
-  "command-code": {
-    // Add-account/reauth must not reimport the current local CLI credential.
-    login: (ctrl, opts) => loginCommandCode(ctrl, { importLocal: opts?.forceLogin ? "off" : "fallback" }),
-    refresh: refreshCommandCodeToken,
-    providerConfig: oauthConfig("command-code"),
-    defaultModel: oauthDefaultModel("command-code"),
-    defaultRefreshPolicy: "disabled",
-  },
-  "orcarouter-oauth": {
-    login: (ctrl, _opts, providerConfig) => loginOrcaRouter(ctrl, {
-      baseUrl: process.env.ORCAROUTER_API_BASE_URL
-        ?? process.env.ORCAROUTER_BASE_URL
-        ?? providerConfig?.baseUrl,
-      authBaseUrl: process.env.ORCAROUTER_AUTH_BASE_URL,
-    }),
-    refresh: refreshOrcaRouterKey,
-    providerConfig: oauthConfig("orcarouter-oauth"),
-    resolveProviderConfig: config => ({
-      ...oauthConfig("orcarouter-oauth"),
-      baseUrl: orcaRouterInferenceBaseUrl(
-        process.env.ORCAROUTER_API_BASE_URL
-          ?? process.env.ORCAROUTER_BASE_URL
-          ?? config.providers["orcarouter-oauth"]?.baseUrl,
-      ),
-    }),
-    defaultModel: oauthDefaultModel("orcarouter-oauth"),
-    // The credential is a durable API key. There is no refresh endpoint.
-    defaultRefreshPolicy: "disabled",
-  },
-  xai: {
-    // forceLogin skips the local grok-cli import so a SECOND account can be chosen in the browser.
-    login: (ctrl, opts) => loginXai(ctrl, { importLocal: opts?.forceLogin ? "off" : "fallback" }),
-    refresh: refreshXaiToken,
-    providerConfig: oauthConfig("xai"),
-    defaultModel: oauthDefaultModel("xai"),
-  },
-  anthropic: anthropicOAuthDefinition("anthropic"),
-  anthropic2: anthropicOAuthDefinition("anthropic2"),
-  kimi: {
-    login: (ctrl) => loginKimi(ctrl),
-    refresh: refreshKimiToken,
-    providerConfig: oauthConfig("kimi"),
-    defaultModel: oauthDefaultModel("kimi"),
-  },
-  "meta-muse": {
-    // Add-account/reauth must not reimport the credential already on disk; it starts the
-    // device grant instead, the same mapping command-code uses above.
-    login: (ctrl, opts) => loginMetaMuse(ctrl, {}, { importLocal: opts?.forceLogin ? "off" : "fallback" }),
-    refresh: refreshMetaMuseToken,
-    providerConfig: oauthConfig("meta-muse"),
-    defaultModel: oauthDefaultModel("meta-muse"),
-    // Static API key that Meta scopes to its own CLI. Never generate unattended traffic
-    // on it — same posture as anthropic, for the same reason: the vendor restricts use
-    // outside its own client, so every exchange stays attributable to a user action.
-    defaultRefreshPolicy: "disabled",
-  },
-  nous: {
-    // Nous Portal device-grant login (RFC 8628) against portal.nousresearch.com.
-    // The access token is the per-request inference JWT (scope inference:invoke).
-    // Refresh tokens are single-use and rotated server-side on every refresh:
-    // keep background refresh lazy-only (the default) so concurrent refreshes
-    // cannot trip the Portal's token-reuse revocation.
-    login: (ctrl) => loginNous(ctrl),
-    refresh: (rt, signal) => refreshNousToken(rt, signal),
-    providerConfig: oauthConfig("nous"),
-    defaultModel: oauthDefaultModel("nous"),
-    // Single-use rotating refresh tokens must never be background-refreshed
-    // proactively: concurrent refreshes would trip the Portal's reuse
-    // revocation. Anchor the lazy-only default explicitly so it cannot be
-    // silently overridden to proactive.
-    defaultRefreshPolicy: "lazy-only",
-  },
-  kiro: {
-    login: (ctrl, opts) => loginKiro(ctrl, { forceLogin: opts?.forceLogin }),
-    refresh: (rt, signal, credential) => refreshKiroToken(rt, signal, credential),
-    providerConfig: oauthConfig("kiro"),
-    defaultModel: oauthDefaultModel("kiro"),
-  },
-  "google-antigravity": {
-    login: (ctrl, opts) => loginAntigravity(ctrl, { forceAccountSelect: opts?.forceLogin === true }),
-    refresh: refreshAntigravityToken,
-    providerConfig: oauthConfig("google-antigravity"),
-    defaultModel: oauthDefaultModel("google-antigravity"),
-  },
-  cursor: {
-    login: (ctrl, opts) => loginCursor(ctrl, undefined, { forceLogin: opts?.forceLogin }),
-    refresh: refreshCursorToken,
-    providerConfig: oauthConfig("cursor"),
-    defaultModel: oauthDefaultModel("cursor"),
-  },
-  zed: {
-    login: ctrl => loginZed(ctrl),
-    refresh: refreshZedToken,
-    providerConfig: oauthConfig("zed"),
-    defaultModel: oauthDefaultModel("zed"),
-    defaultRefreshPolicy: "disabled",
-  },
-  devin: {
-    // Import-first: adopts a signed-in Devin CLI credential when one exists and
-    // only then falls back to the Auth0 browser flow. forceLogin skips the
-    // import so reauth/add-account can reach a different account than the CLI's.
-    login: (ctrl, opts) => loginDevin(ctrl, opts),
-    refresh: refreshDevinToken,
-    providerConfig: oauthConfig("devin"),
-    defaultModel: oauthDefaultModel("devin"),
-    defaultRefreshPolicy: "disabled",
-  },
-  "github-copilot": {
-    login: (ctrl) => loginGithubCopilot(ctrl),
-    refresh: (rt, signal) => refreshGithubCopilotToken(rt, signal),
-    providerConfig: oauthConfig("github-copilot"),
-    defaultModel: oauthDefaultModel("github-copilot"),
-    // Unofficial Copilot bridge — keep proactive traffic lazy-only (no background guardian spam).
-    defaultRefreshPolicy: "lazy-only",
-  },
-  chatgpt: {
-    login: (ctrl, opts) => loginChatGPT(ctrl, { forceLogin: opts?.forceLogin, flow: opts?.flow }),
-    refresh: (rt, signal) => refreshChatGPTToken(rt, { signal }),
-    providerConfig: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" as const },
-    defaultModel: "gpt-5.6-luna",
-  },
-};
-
-/**
- * Removed provider ids that still name a live successor.
- *
- * `devin-cli` was merged into `devin` (import-first login absorbed the CLI
- * credential import; devlog/_fin/260913_devin_provider_merge). The id can
- * still arrive here from a saved config row or a stored credential slot that
- * the startup migration has not rekeyed yet, and from a user typing the old
- * name at `ocx login`. It is deliberately NOT an OAUTH_PROVIDERS entry:
- * keeping one would re-expose it as a separate dashboard/login row, and its
- * `oauthConfig("devin-cli")` would throw at module load once the registry row
- * is gone. The alias map covers the paths that must keep working — refresh
- * policy resolution below, and the login-cli dispatch that warns and reroutes.
- */
-export const DEPRECATED_OAUTH_PROVIDER_ALIASES: Record<string, string> = {
-  "devin-cli": "devin",
-};
 
 export function isOAuthProvider(name: string): boolean {
   return name in OAUTH_PROVIDERS;
@@ -414,6 +233,11 @@ export function isPublicOAuthProvider(name: string): boolean {
 /** Providers that can log in from a displayed code, with no inbound port and no browser here. */
 export function supportsCodeLoginMode(name: string): boolean {
   return OAUTH_PROVIDERS[name]?.codeRedirectUri !== undefined;
+}
+
+/** Providers that can log in with a device grant: a URL and a short code, approved in any browser. */
+export function supportsDeviceLoginMode(name: string): boolean {
+  return OAUTH_PROVIDERS[name]?.deviceLogin === true;
 }
 
 function isRefreshPolicy(value: unknown): value is RefreshPolicy {
@@ -441,9 +265,10 @@ export function getOAuthCredentialProjectId(provider: string): string | undefine
   return getCredential(provider)?.projectId;
 }
 
-/** Allowlisted Copilot API origin from the active credential, if still valid. */
+/** Allowlisted Copilot API origin resolved from the active credential's host. */
 export function getOAuthCredentialApiBaseUrl(provider: string): string | undefined {
-  return validateCopilotApiBaseUrl(getCredential(provider)?.apiBaseUrl);
+  const credential = getCredential(provider);
+  return credential ? resolveCopilotCredentialApiBaseUrl(credential) : undefined;
 }
 
 /** Provider ids that support real OAuth login (drives the GUI's "Log in with …" buttons). */
@@ -462,7 +287,9 @@ export function publicOAuthErrorPresentation(error: unknown): import("../lib/cli
 
 export function publicOAuthAuthenticationErrorMessage(error: unknown): string {
   if (error instanceof AntigravityProjectDiscoveryError) return error.publicMessage;
+  if (error instanceof M365BrowserUnavailableError) return error.message;
   if (error instanceof MuseLoginError) return museLoginErrorMessage(error.kind, error.status);
+  if (error instanceof DshProfileUnavailableError) return publicDshLoginErrorMessage(error)!;
   if (error instanceof OAuthMutationBusyError) {
     return error.message === "OAuth mutation queue wait timed out"
       ? "OAuth mutation queue wait timed out"
@@ -510,7 +337,7 @@ function accessSnapshot(provider: string, accountId: string, cred: OAuthCredenti
   // The host rides on the OAuth definition the snapshot was resolved through, not the routed
   // slot name: a custom provider reusing the Devin definition keeps its stored tenant URL.
   const accountApiBaseUrl = oauthProvider === "github-copilot"
-    ? validateCopilotApiBaseUrl(cred.apiBaseUrl)
+    ? resolveCopilotCredentialApiBaseUrl(cred)
     : oauthProvider === "devin" || oauthProvider === "devin-cli"
       ? validateDevinApiBaseUrl(cred.apiBaseUrl)
       : undefined;
@@ -520,6 +347,7 @@ function accessSnapshot(provider: string, accountId: string, cred: OAuthCredenti
     generation: credentialGeneration(cred),
     accessToken: cred.access,
     ...(oauthProvider === "workbuddy-ai" && cred.workbuddy ? { workbuddy: { ...cred.workbuddy } } : {}),
+    ...(oauthProvider === "m365-copilot" && cred.m365 ? { m365: { ...cred.m365 } } : {}),
     ...(cred.projectId ? { projectId: cred.projectId } : {}),
     ...(accountApiBaseUrl ? { apiBaseUrl: accountApiBaseUrl } : {}),
     ...(oauthProvider === "zed" && cred.accountId ? { providerUserId: cred.accountId } : {}),
@@ -551,9 +379,9 @@ export function observeActiveOAuthAccessToken(
   const authStore = normalizeAuthStoreBuffer(authStoreBuffer);
   if (authStore.kind === "absent") return { kind: "missing" };
   if (authStore.kind === "malformed") return { kind: "malformed" };
-  if (!isOAuthProvider(provider)) return { kind: "unsupported" };
+  if (!isOAuthProvider(oauthCredentialSlot(provider))) return { kind: "unsupported" };
 
-  const accountSet = authStore.store[provider];
+  const accountSet = authStore.store[oauthCredentialSlot(provider)];
   const account = accountSet?.accounts.find(candidate => candidate.id === accountSet.activeAccountId);
   if (!account) return { kind: "missing" };
   if (account.paused === true) return { kind: "paused" };
@@ -562,7 +390,7 @@ export function observeActiveOAuthAccessToken(
   if (account.credential.expires <= now + REFRESH_SKEW_MS) return { kind: "near-expiry" };
 
   const apiBaseUrl = provider === "github-copilot"
-    ? validateCopilotApiBaseUrl(account.credential.apiBaseUrl)
+    ? resolveCopilotCredentialApiBaseUrl(account.credential)
     : undefined;
   return {
     kind: "available",
@@ -582,6 +410,9 @@ async function resolveAccessSnapshotForAccount(
   authorityCurrent?: () => boolean,
   retryCancelledDiscovery = true,
 ): Promise<OAuthAccessSnapshot> {
+  // A sibling row resolves, refreshes and single-flights under its owner's login, then keeps its own label.
+  const slot = oauthCredentialSlot(provider);
+  if (slot !== provider) return { ...await resolveAccessSnapshotForAccount(slot, accountId, rejectedGeneration, requireUsableAccount, oauthProvider === provider ? slot : oauthProvider, authorityCurrent, retryCancelledDiscovery), provider };
   const def = OAUTH_PROVIDERS[oauthProvider];
   if (!def) throw new UnsupportedOAuthProviderError(oauthProvider);
   // One store read answers both questions. A caller that opts in gets the account REJECTED
@@ -739,390 +570,6 @@ export async function getValidAccessSnapshotForAccount(
   return resolveAccessSnapshotForAccount(provider, accountId, undefined, opts.requireUsableAccount === true, provider, opts.authorityCurrent);
 }
 
-/** Terminal refresh failures (revoked/rotated-away grants) — retrying cannot succeed. */
-function isTerminalRefreshError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return msg.includes("invalid_grant")
-    || msg.includes("refresh_token_reused")
-    || msg.includes("revoked")
-    // GitHub Copilot refresh surfaces allowlisted OAuth codes (github-copilot.ts):
-    || msg.includes("access_denied")
-    || msg.includes("expired_token");
-}
-function terminal(error:unknown):boolean{
-  if (error instanceof ChatGptTokenRequestError) return false;
-  if(error instanceof XaiTokenRequestError)return ["invalid_grant","refresh_token_reused","revoked_token"].includes(error.oauthError??"");
-  if(error instanceof AnthropicTokenError)return (error.httpStatus===400||error.httpStatus===401)&&["invalid_grant","refresh_token_reused","revoked","revoked_token","refresh_token_revoked"].includes(error.oauthError??"");
-  if(error instanceof KiroTokenRefreshError)return (error.httpStatus===400||error.httpStatus===401)&&error.oauthError!==undefined;
-  if(error instanceof NousTokenError)return error.terminal===true||["invalid_grant","refresh_token_reused","revoked","revoked_token","expired_token"].includes(error.oauthError??"");
-  // ChatGPT carries the pool classifier's verdict on the error itself: revoked and
-  // expired grants are terminal; unknown/transient failures stay retryable.
-  if(error instanceof ChatGptTokenError)return error.terminal;
-  // Local durable-write/read/cleanup failures are operational, not credential
-  // death: the provider credential was never rejected or consumed. Never mark
-  // the account needsReauth for broken local persistence infrastructure.
-  if (error instanceof RefreshIntentIOError || error instanceof OAuthRefreshIntentIOError) return false;
-  return isTerminalRefreshError(error);
-}
-
-/**
- * True when the token endpoint definitively answered and rejected the request.
- *
- * The Anthropic adapter attaches an HTTP status only to an explicit non-success response,
- * which is the retryable rejection this PR handles. Everything else (timeout, dropped
- * connection, a body that could not be read or parsed, or a local persistence fault) leaves
- * the outcome unknown: the server may already have rotated the token, and a blind replay
- * could trip refresh-token-reuse revocation. Those cases must keep the refresh intent.
- *
- * Deliberately narrower than `terminal()`, which asks whether the CREDENTIAL is dead.
- * This asks the different question of whether the ATTEMPT is known to have failed.
- */
-function definitivelyAnswered(error: unknown): boolean {
-  if (error instanceof AnthropicTokenError) return error.httpStatus !== undefined;
-  return false;
-}
-
-function authoritative(stored:OAuthCredentials,active:boolean,now:()=>number):OAuthCredentials{if(stored.source!=="local-cli")return stored;const disk=detectGrokCliToken();if(!disk)return stored;const allowed=isSameGrokIdentity(stored,disk)||(active&&!hasComparableGrokIdentity(stored,disk));return allowed&&shouldAdoptGrokGeneration(stored,disk,now(),REFRESH_SKEW_MS)?disk:stored;}
-function merged(fresh: OAuthCredentials, previous: OAuthCredentials): OAuthCredentials {
-  return {
-    ...fresh,
-    ...mergeAnthropicIdentity(fresh, previous),
-    plan: mergeOAuthPlan(fresh, previous),
-    // Shared: a refresh function returns "local-cli" only when the credential it hands back
-    // still is the local CLI's (Devin re-reading the CLI file, Meta Muse echoing its durable
-    // CLI key). Relabelling that "oauth" would stop the next forced refresh from re-reading it.
-    source: fresh.source === "local-cli" ? "local-cli"
-      : previous.source === "local-cli" ? "oauth" : fresh.source ?? previous.source ?? "oauth",
-    ...(fresh.projectId === undefined && previous.projectId ? { projectId: previous.projectId } : {}),
-    ...(fresh.apiBaseUrl === undefined && previous.apiBaseUrl ? { apiBaseUrl: previous.apiBaseUrl } : {}),
-    ...(fresh.email === undefined && previous.email ? { email: previous.email } : {}),
-    ...(fresh.accountId === undefined && previous.accountId ? { accountId: previous.accountId } : {}),
-    ...(fresh.kiro === undefined && previous.kiro ? { kiro: previous.kiro } : {}),
-  };
-}
-export async function refreshXaiAccountWithLock(provider:string,accountId:string,def:OAuthProviderDef,callerCredential:OAuthCredentials,deps:XaiRefreshDeps={}):Promise<string>{const writerGeneration=captureConfigGeneration();const now=deps.now??Date.now;const guard=await(deps.intentLock??createOAuthRefreshIntentLock(provider,accountId)).acquire();try{const row=getAccountCredentialWithStatus(provider,accountId);if(!row)throw new OAuthLoginRequiredError(provider);if(row.paused)throw new OAuthAccountPausedError();if(deps.requireUsableAccount&&row.needsReauth)throw new OAuthAccountUnusableError(provider);const stored=row.credential;const active=getAccountSet(provider)?.activeAccountId===accountId,candidate=authoritative(stored,active,now);if(credentialGeneration(candidate)!==credentialGeneration(callerCredential)&&candidate.expires>now()+REFRESH_SKEW_MS){if(credentialGeneration(candidate)!==credentialGeneration(stored)){const o=await mergeAccountCredential(provider,accountId,candidate,{expectedGeneration:credentialGeneration(stored),afterPrePersistRead:deps.afterPrePersistRead});if(o.superseded){if(o.stored.expires>now()+REFRESH_SKEW_MS)return o.stored.access;throw new OAuthLoginRequiredError(provider);}}return candidate.access;}if(cached(provider,accountId,candidate,now))throw new OAuthLoginRequiredError(provider);const generation=credentialGeneration(candidate);try{const fresh=merged(await def.refresh(candidate.refresh,deps.signal),candidate);const o=await mergeAccountCredential(provider,accountId,fresh,{expectedGeneration:generation,afterPrePersistRead:deps.afterPrePersistRead,keepReauthMarkedAfterDispatch:!row.needsReauth});if(o.superseded){if(o.stored.expires>now()+REFRESH_SKEW_MS)return o.stored.access;throw new OAuthLoginRequiredError(provider);}permanentRefreshFailures.delete(verdictKey(provider,accountId,candidate));if(candidate.source==="local-cli")console.warn(XAI_LOCAL_CLI_DETACH_WARNING);return fresh.access;}catch(error){if(error instanceof OAuthMutationBusyError){permanentRefreshFailures.delete(verdictKey(provider,accountId,candidate));throw error;}if(!terminal(error))throw error;const failedAt=now();permanentRefreshFailures.set(verdictKey(provider,accountId,candidate),failedAt+XAI_PERMANENT_FAILURE_TTL_MS);sweepExpiredOnWrite(failedAt);await markAccountNeedsReauthIfGeneration(provider,accountId,generation,writerGeneration);throw new OAuthLoginRequiredError(provider);}}finally{guard.release();}}
-
-
-/**
- * Preserve an already-rotated Nous refresh token (RT-B) after a terminal refresh
- * error (e.g. the returned access JWT lacked `inference:invoke`). The unusable
- * access token is NOT persisted as valid: the recovery credential carries an
- * empty access placeholder with a past expiry so it can never be routed, and the
- * account is marked needsReauth by the caller. Generation-safe: a concurrent
- * newer write wins and is never overwritten.
- */
-async function preserveNousRotatedRefresh(
-  provider: string,
-  accountId: string,
-  rotatedRefresh: string,
-  expectedGeneration: string,
-  previous: OAuthCredentials,
-): Promise<{ kind: "persisted"; generation: string } | { kind: "superseded" } | { kind: "failed" }> {
-  try {
-    const recovery: OAuthCredentials = {
-      refresh: rotatedRefresh,
-      // Never persist the unusable access token: an empty placeholder with a
-      // past expiry can never be observed as a valid credential.
-      access: "",
-      expires: 0,
-      ...(previous.accountId ? { accountId: previous.accountId } : {}),
-      ...(previous.email ? { email: previous.email } : {}),
-      ...(previous.source ? { source: previous.source } : {}),
-    };
-    const outcome = await mergeAccountCredential(provider, accountId, recovery, { expectedGeneration });
-    if (outcome.superseded) return { kind: "superseded" };
-    // Return the exact generation this write produced, so the caller never
-    // re-reads the store (a concurrent writer could otherwise supply a different
-    // credential generation and be marked needsReauth by mistake).
-    return { kind: "persisted", generation: credentialGeneration(recovery) };
-  } catch (error) {
-    // A store-mutation busy outcome is transient and retryable; surface it
-    // unchanged so the caller can retry rather than treating it as a permanent
-    // RT-B persistence failure.
-    if (error instanceof OAuthMutationBusyError) throw error;
-    return { kind: "failed" };
-  }
-}
-
-export async function refreshAnthropicAccountWithLock(
-  provider: string,
-  accountId: string,
-  def: OAuthProviderDef,
-  callerCredential: OAuthCredentials,
-  deps: AnthropicRefreshDeps = {},
-): Promise<string> {
-  if (!isAnthropicOAuthInstance(provider)) throw new UnsupportedOAuthProviderError(provider);
-  const writerGeneration = captureConfigGeneration();
-  const now = deps.now ?? Date.now;
-  const guard = await (deps.intentLock ?? createOAuthRefreshIntentLock(provider, accountId)).acquire();
-  try {
-    const accountSet = getAccountSet(provider);
-    const account = accountSet?.accounts.find(candidate => candidate.id === accountId);
-    if (!accountSet || !account) throw new OAuthLoginRequiredError(provider);
-    if (account.paused) throw new OAuthAccountPausedError();
-    const stored = account.credential;
-    const owns = captureAnthropicCredentialOwnerForInstance(provider, accountSet, accountId);
-    const generation = credentialGeneration(stored);
-    let pendingIntent = readOAuthRefreshIntent(provider, accountId);
-    const observed = await newerClaudeCredentialForInstance(provider, stored, now(), deps.signal, deps.resolveIdentity);
-    // A write that depends on the CLI credential re-reads it: the non-adopting checks below run
-    // now, and adoption re-reads again inside the serialized writer (afterPrePersistRead), so a CLI
-    // rotation while the writer was queued is still caught. The read is async and never kills the
-    // Keychain child (#8161); the writer's predicate only consumes its result.
-    let diskVerified = observed.kind === "absent" || observed.kind === "adopt"
-      ? undefined : await claudeCredentialGenerationCurrent(observed.diskGeneration, now);
-    const assertOwner = (store: AuthStore, checkDisk = true) => {
-      if (observed.kind !== "absent" && deps.signal?.aborted) throw new OAuthTokenRefreshStaleError();
-      if (!owns(store, checkDisk ? diskVerified : undefined)) {
-        if (store[provider]?.accounts.find(a => a.id === accountId)?.paused) throw new OAuthAccountPausedError();
-        throw new OAuthTokenRefreshStaleError();
-      }
-    };
-    assertOwner({ [provider]: getAccountSet(provider)! }, observed.kind !== "adopt");
-    if (observed.kind === "adopt") {
-      const diskGeneration = observed.diskGeneration;
-      const outcome = await mergeAccountCredential(provider, accountId, observed.credential, {
-        expectedGeneration: generation,
-        afterPrePersistRead: async () => {
-          await deps.afterPrePersistRead?.();
-          diskVerified = await claudeCredentialGenerationCurrent(diskGeneration, now);
-        },
-        assertOwnership: assertOwner,
-      });
-      // A superseding write did not adopt our candidate. Its pending intent remains owned by it.
-      if (outcome.superseded) throw new OAuthTokenRefreshStaleError();
-      if (pendingIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, pendingIntent);
-      return observed.credential.access;
-    }
-    // Unknown rotation may have consumed this refresh token. Refuse without replay or changing health.
-    if (observed.kind === "unresolved") throw new OAuthLoginRequiredError(provider);
-    if (pendingIntent?.cleanupPending && pendingIntent.generation === generation) {
-      resumeAnthropicRefreshIntentCleanup(provider, accountId, pendingIntent);
-      pendingIntent = undefined;
-    }
-    if (observed.kind === "different"
-      && (pendingIntent?.uncertain || pendingIntent?.generation === generation)) throw new OAuthLoginRequiredError(provider);
-    if (!pendingIntent?.uncertain && pendingIntent?.generation === generation) {
-      if (pendingIntent.staleOwner) throw new OAuthTokenRefreshStaleError();
-      if (deps.replacedStaleFlight && pendingIntent.flightId === deps.replacedStaleFlight.flightId) {
-        if (deps.replacedStaleFlight.dispatched) {
-          markOAuthRefreshIntentStaleOwner(provider, accountId, generation, deps.replacedStaleFlight.flightId);
-          throw new OAuthTokenRefreshStaleError();
-        }
-        if (!clearObservedAnthropicRefreshIntent(provider, accountId, pendingIntent)) {
-          throw new OAuthTokenRefreshStaleError();
-        }
-        pendingIntent = undefined;
-      }
-    }
-    if (pendingIntent?.uncertain || pendingIntent?.generation === generation) {
-      await markAccountNeedsReauthIfGeneration(provider, accountId, generation, writerGeneration);
-      throw new OAuthLoginRequiredError(provider);
-    }
-    if (pendingIntent && !clearObservedAnthropicRefreshIntent(provider, accountId, pendingIntent)) {
-      throw new OAuthTokenRefreshStaleError();
-    }
-    if (account?.needsReauth) {
-      throw new OAuthLoginRequiredError(provider);
-    }
-    if (credentialGeneration(stored) !== credentialGeneration(callerCredential) && stored.expires > now() + REFRESH_SKEW_MS) {
-      return stored.access;
-    }
-
-    let refreshMayHaveReachedProvider = false;
-    let attemptIntent: OAuthRefreshIntent | undefined;
-    try {
-      attemptIntent = writeOAuthRefreshIntent(provider, accountId, generation, now(), deps.flight?.flightId);
-      if (deps.signal?.aborted) throw deps.signal.reason;
-      // From this point on, even a synchronous client error is conservatively post-dispatch:
-      // the provider may have received and rotated the refresh token before the caller learned
-      // the outcome.
-      refreshMayHaveReachedProvider = true;
-      if (deps.flight) deps.flight.dispatched = true;
-      const fresh = merged(await def.refresh(stored.refresh, deps.signal), stored);
-      const outcome = await mergeAccountCredential(provider, accountId, fresh, {
-        expectedGeneration: generation,
-        afterPrePersistRead: deps.afterPrePersistRead,
-        assertOwnership: store => { if (!owns(store, undefined, true)) throw new OAuthTokenRefreshStaleError(); },
-      });
-      if (outcome.superseded) {
-        if (attemptIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
-        if (outcome.stored.expires > now() + REFRESH_SKEW_MS) return outcome.stored.access;
-        throw new OAuthLoginRequiredError(provider);
-      }
-      // The rotated credential is durable now. A cleanup failure must not turn that committed
-      // success into a refresh failure; the old-generation intent remains a conservative guard.
-      if (attemptIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
-      return fresh.access;
-    } catch (error) {
-      if (error instanceof OAuthMutationBusyError || error instanceof OAuthTokenRefreshStaleError) throw error;
-      if (!terminal(error)) {
-        // A non-terminal failure tells the caller to retry, but the intent outlived it, so
-        // the next attempt hit the pending-intent branch above and raised
-        // OAuthLoginRequiredError. One 503 locked the account out of refresh until manual
-        // re-auth even after upstream recovered.
-        //
-        // Clear only for proven pre-dispatch failure or an explicit HTTP rejection.
-        // Other transport/body failures may follow rotation and keep the replay guard.
-        const requestNotSent = !refreshMayHaveReachedProvider
-          || (error instanceof AnthropicTokenError && error.requestNotSent);
-        if ((requestNotSent || definitivelyAnswered(error)) && attemptIntent) {
-          await clearAnthropicRefreshIntentForKnownFailure(
-            provider,
-            accountId,
-            attemptIntent,
-            requestNotSent ? "pre-dispatch" : "definitive-rejection",
-            error,
-          );
-        }
-        throw error;
-      }
-      await markAccountNeedsReauthIfGeneration(provider, accountId, generation, writerGeneration);
-      if (attemptIntent) clearAnthropicRefreshIntentBestEffort(provider, accountId, attemptIntent);
-      throw new OAuthLoginRequiredError(provider);
-    }
-  } finally {
-    guard.release();
-  }
-}
-
-export async function refreshGenericAccountWithLock(
-  provider: string,
-  accountId: string,
-  def: OAuthProviderDef,
-  callerCredential: OAuthCredentials,
-  deps: GenericRefreshDeps = {},
-): Promise<string> {
-  const writerGeneration = captureConfigGeneration();
-  logOAuthEvent("OAuth refresh started", { provider, accountId });
-  const guard = await (deps.intentLock ?? createOAuthRefreshIntentLock(provider, accountId)).acquire();
-  try {
-    // Re-read under the lock: a pause committed while this caller waited must stop the refresh.
-    const row = getAccountCredentialWithStatus(provider, accountId);
-    if (!row) throw new OAuthLoginRequiredError(provider);
-    if (row.paused) throw new OAuthAccountPausedError();
-    // A usable-account caller rechecks needsReauth here: a mark committed while it waited must
-    // stop the refresh before the stored refresh token is sent.
-    if (deps.requireUsableAccount && row.needsReauth) throw new OAuthAccountUnusableError(provider);
-    const stored = row.credential;
-    if (
-      credentialGeneration(stored) !== credentialGeneration(callerCredential)
-      && stored.expires > Date.now() + REFRESH_SKEW_MS
-    ) {
-      logOAuthEvent("OAuth refresh joined existing operation", { provider, accountId });
-      return stored.access;
-    }
-    const generation = credentialGeneration(stored);
-    try {
-      if (deps.authorityCurrent && !deps.authorityCurrent()) throw new OAuthDiscoveryRefreshCancelledError();
-      const refreshed = await def.refresh(stored.refresh, deps.signal, stored, accountId);
-      const fresh = merged(refreshed, stored);
-      const outcome = await mergeAccountCredential(provider, accountId, fresh, {
-        expectedGeneration: generation,
-        afterPrePersistRead: deps.afterPrePersistRead,
-        // A mark that landed after this flight read the row is newer than the refresh: keep it.
-        keepReauthMarkedAfterDispatch: !row.needsReauth,
-        ...(provider === "devin" ? { assertOwnership: (store: AuthStore) => {
-          if (store[provider]?.accounts.find(row => row.id === accountId)?.paused) throw new OAuthAccountPausedError();
-          assertDevinCliAdoptionOwnership(store, provider, accountId, refreshed);
-        } } : {}),
-      });
-      if (outcome.superseded) {
-        if (outcome.stored.expires > Date.now() + REFRESH_SKEW_MS) return outcome.stored.access;
-        throw new OAuthLoginRequiredError(provider);
-      }
-      logOAuthEvent("OAuth credentials rotated and persisted", { provider, accountId });
-      // Best-effort bookkeeping cleanup: the rotated credential is already
-      // durably persisted. A failure to unlink the old-token intent file
-      // (EACCES/EPERM/EBUSY/EROFS) must not turn a committed rotation into a
-      // failed refresh. The stale intent keys the OLD token, which is no longer
-      // stored, so leaving it behind blocks nothing and is safe. It must also
-      // never route through the generic refresh error path (no needsReauth).
-      if (provider === "nous") {
-        try {
-          clearNousRefreshIntent(stored.refresh);
-        } catch (cleanupErr) {
-          logOAuthEvent("OAuth refresh intent cleanup failed (non-fatal)", {
-            provider,
-            accountId,
-            cause: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-          });
-        }
-      }
-      return fresh.access;
-    } catch (error) {
-      if (error instanceof OAuthMutationBusyError) throw error;
-      if (provider === "kiro" && error instanceof KiroTokenRefreshError && error.refreshAttention) {
-        await markAccountRefreshAttentionIfGeneration(provider, accountId, generation, writerGeneration);
-        throw error;
-      }
-      if (!terminal(error)) throw error;
-      // Nous-specific failure-atomicity: a terminal refresh error that carries
-      // an already-issued rotated refresh token (e.g. the access JWT lacked the
-      // required `inference:invoke` scope) means the server consumed RT-A and
-      // issued RT-B. RT-B must be preserved generation-safely BEFORE forcing
-      // reauthentication; discarding it would lose the only usable refresh
-      // material and force a full re-auth for no reason.
-      if (provider === "nous" && error instanceof NousTokenError) {
-        const rotated = error.getRotatedRefresh();
-        if (rotated !== undefined && rotated !== stored.refresh) {
-          const outcome = await preserveNousRotatedRefresh(
-            provider,
-            accountId,
-            rotated,
-            generation,
-            stored,
-          );
-          if (outcome.kind === "persisted") {
-            // RT-A's intent is cleared only after RT-B is durably persisted;
-            // cleanup itself stays best-effort (a stale RT-A intent keys a token
-            // that is no longer stored).
-            try {
-              clearNousRefreshIntent(stored.refresh);
-            } catch (cleanupErr) {
-              logOAuthEvent("OAuth refresh intent cleanup failed (non-fatal)", {
-                provider,
-                accountId,
-                cause: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-              });
-            }
-            // Mark exactly the generation this write produced — never a
-            // credential written by a concurrent login between the merge and
-            // this step.
-            await markAccountNeedsReauthIfGeneration(provider, accountId, outcome.generation, writerGeneration);
-          } else {
-            // RT-B persistence failed or a newer generation superseded it:
-            // never clear RT-A's intent (RT-A was consumed), and mark the old
-            // generation needsReauth (a no-op if a newer generation won).
-            await markAccountNeedsReauthIfGeneration(provider, accountId, generation, writerGeneration);
-          }
-          throw new OAuthLoginRequiredError(provider);
-        }
-      }
-      await markAccountNeedsReauthIfGeneration(provider, accountId, generation, writerGeneration);
-      throw new OAuthLoginRequiredError(provider);
-    }
-  } finally {
-    guard.release();
-  }
-}
-
-async function refreshAndPersistAccessToken(
-  provider: string,
-  accountId: string,
-  def: OAuthProviderDef,
-  cred: OAuthCredentials,
-  signal?: AbortSignal,
-  flight?: OAuthRefreshFlightEvidence,
-  replacedStaleFlight?: OAuthRefreshFlightEvidence,
-  authorityCurrent?: () => boolean,
-  requireUsableAccount = false,
-): Promise<string> {
-  if (provider === "xai") return refreshXaiAccountWithLock(provider, accountId, def, cred, { signal, requireUsableAccount });
-  if (isAnthropicOAuthInstance(provider)) return refreshAnthropicAccountWithLock(provider, accountId, def, cred, { signal, flight, replacedStaleFlight });
-  return refreshGenericAccountWithLock(provider, accountId, def, cred, { signal, authorityCurrent, requireUsableAccount });
-}
-
 /** Resolve discovery credentials only for the caller-owned configured OAuth row. */
 export async function getModelsOAuthAccessSnapshot(name: string, prov: OcxProviderConfig | undefined): Promise<OAuthAccessSnapshot> {
   if (!mayResolveModelsOAuth(name, prov)) throw new OAuthLoginRequiredError(name);
@@ -1199,12 +646,13 @@ export function buildModelsRequest(
   // Model discovery is an upstream request like any other, so it carries the same registry
   // static headers the inference path does. Without this a provider is identified correctly
   // when it answers a completion but anonymously when it lists its own models, which is the
-  // kind of split fingerprint an upstream rate limiter reads as two different clients.
-  const registryStaticHeaders = providerMatchesRegistryTransport(providerName, effectiveProvider)
-    ? getProviderRegistryEntry(providerName)?.staticHeaders
-    : undefined;
+  // kind of split fingerprint an upstream rate limiter reads as two different clients. A row
+  // retargeted to another host keeps its own headers, not the preset's ones.
+  const registryEntry = getProviderRegistryEntry(providerName);
   const headers: Record<string, string> = {
-    ...(mergeRegistryStaticHeaders(registryStaticHeaders, effectiveProvider.headers) ?? {}),
+    ...(resolveProviderHeaders((providerMatchesRegistryTransport(providerName, effectiveProvider)
+      ? mergeRegistryStaticHeaders(registryEntry?.staticHeaders, effectiveProvider.headers)
+      : withoutRegistryStaticHeaderCopies(registryEntry, effectiveProvider)) ?? {})),
   };
   const discoveryUrl = (defaultUrl: string): string => resolveProviderModelDiscoveryUrl(
     providerName,
@@ -1524,16 +972,16 @@ const OAUTH_LOGIN_OWNED_PROVIDER_FIELDS = [
 ] as const satisfies readonly (keyof OcxProviderConfig)[];
 
 /** Add/refresh only an OAuth provider's login-owned config fields (does not persist). */
-export function upsertOAuthProvider(config: OcxConfig, provider: string): void {
+export function upsertOAuthProvider(config: OcxConfig, provider: string, row = provider): void {
   assertAnthropicInstanceLoginConfig(config, provider);
   if (provider === "chatgpt") return;
   const def = OAUTH_PROVIDERS[provider];
-  if (!def) return;
+  if (!def || (row !== provider && !isOAuthCredentialSiblingOf(row, provider))) { if (def) throw new UnsupportedOAuthProviderError(row); return; }
   if (provider === GOOGLE_ANTIGRAVITY_PROVIDER) migrateLegacyAntigravityStaticCatalog(config);
-  const namespaceCollision = codexAccountNamespaceProviderCollisionError(config.codexAccountNamespaces, provider);
+  const namespaceCollision = codexAccountNamespaceProviderCollisionError(config.codexAccountNamespaces, row);
   if (namespaceCollision) throw new OAuthProviderNamespaceCollisionError(namespaceCollision);
-  const existing = config.providers[provider];
-  const providerConfig = def.resolveProviderConfig?.(config) ?? def.providerConfig;
+  const existing = config.providers[row];
+  const providerConfig = row !== provider ? oauthConfig(row) : def.resolveProviderConfig?.(config) ?? def.providerConfig;
   // Clone operator state, including xAI wire choices and their migration version.
   const next: OcxProviderConfig = structuredClone(existing ?? providerConfig);
   for (const field of OAUTH_LOGIN_OWNED_PROVIDER_FIELDS) {
@@ -1560,7 +1008,7 @@ export function upsertOAuthProvider(config: OcxConfig, provider: string): void {
   delete next.apiKey;
   delete next.apiKeyPool;
   delete (next as unknown as Record<string, unknown>).azureCredential;
-  if (existing && getProviderRegistryEntry(provider)?.allowKeyAuthOverride === true) {
+  if (existing && getProviderRegistryEntry(row)?.allowKeyAuthOverride === true) {
     // Retain stored key billing intent without resolving env references in the login process.
     // An explicit OAuth choice stays OAuth even when usable key material is retained.
     // Shared sanitizeApiKeyValue trim / no-CRLF checks from api-key pool writes.
@@ -1583,8 +1031,8 @@ export function upsertOAuthProvider(config: OcxConfig, provider: string): void {
       if (previousModeAllowsKey) next.authMode = "key";
     }
   }
-  initializeProviderModelSelection(provider, next, existing, config);
-  config.providers[provider] = next;
+  initializeProviderModelSelection(row, next, existing, config);
+  config.providers[row] = next;
 }
 
 interface RunLoginDeps {
@@ -1610,6 +1058,8 @@ export async function runLogin(
 ): Promise<OAuthCredentials> {
   const def = OAUTH_PROVIDERS[provider];
   if (!def) throw new UnsupportedOAuthProviderError(provider);
+  const row = opts?.publishRow ?? provider;
+  if (row !== provider && !isOAuthCredentialSiblingOf(row, provider)) throw new UnsupportedOAuthProviderError(row);
   const loadLatestConfig = deps.loadConfig ?? loadConfig;
   const saveLatestConfig = deps.saveConfig ?? saveConfig;
   const initialBConfigState = provider === "anthropic2" ? observeInitialConfigState() : undefined;
@@ -1627,7 +1077,7 @@ export async function runLogin(
     assertAnthropicInstanceLoginConfig(preflightConfig, provider);
     const namespaceCollision = codexAccountNamespaceProviderCollisionError(
       preflightConfig.codexAccountNamespaces,
-      provider,
+      row,
     );
     if (namespaceCollision) throw new OAuthProviderNamespaceCollisionError(namespaceCollision);
   }
@@ -1655,31 +1105,16 @@ export async function runLogin(
     // credential write is handled again below before the latest row is re-upserted.
     if (provider !== "chatgpt") {
       const preCommitConfig = loadLatestConfig();
-      upsertOAuthProvider(preCommitConfig, provider);
+      upsertOAuthProvider(preCommitConfig, provider, row);
     }
     if (opts?.reauthAccountId) {
-      const existing = getAccountCredential(provider, opts.reauthAccountId);
-      if (!existing) throw new Error(`Unknown account for reauth: ${opts.reauthAccountId}`);
-      if (!existing.accountId && !existing.email) {
-        throw new OAuthReauthIdentityUnverifiedError();
-      }
-      // A Kiro organization profile ARN is shared by its users, so it alone is not the account.
-      const identityMatches = provider === "kiro"
-        ? kiroReauthIdentityMatches(existing, cred, getAccountSet("kiro")?.accounts
-          .filter(account => account.id !== opts.reauthAccountId).map(account => account.credential))
-        : existing.accountId && cred.accountId
-          ? existing.accountId === cred.accountId
-          : existing.email && cred.email
-            ? existing.email.trim().toLowerCase() === cred.email.trim().toLowerCase()
-            : false;
-      if (!identityMatches) {
-        throw new OAuthReauthIdentityMismatchError();
-      }
-      // Proven same account: a reauth whose tier read failed keeps the stored label.
-      const reauthPlan = mergeOAuthPlan(cred, existing);
-      const reauthCred = reauthPlan === undefined ? cred : { ...cred, plan: reauthPlan };
+      const existing = precheckOAuthReauthIdentity(provider, opts.reauthAccountId, cred);
+      const assertAccounts = isAnthropicOAuthInstance(provider) ? anthropicReauthSlotGuard(opts.reauthAccountId, cred,
+        await observeAnthropicSlotOrganizations(getAccountSet(provider)?.accounts ?? [], cred, opts.reauthAccountId)) : undefined;
+      const reauthCred = withMergedOAuthLabels(cred, existing);
       const written = await (deps.saveAccountCredential ?? saveAccountCredential)(provider, opts.reauthAccountId, reauthCred, {
         assertBeforePersist: deps.assertCurrentOwner,
+        assertAccounts,
         rotateLoginId: true,
         clearAutomaticPause: true,
       });
@@ -1720,12 +1155,12 @@ export async function runLogin(
         const latestConfig = loadLatestConfig();
         const lateCollision = codexAccountNamespaceProviderCollisionError(
           latestConfig.codexAccountNamespaces,
-          provider,
+          row,
         );
         if (lateCollision) {
           throw new OAuthProviderPublicationError();
         }
-        upsertOAuthProvider(latestConfig, provider);
+        upsertOAuthProvider(latestConfig, provider, row);
         saveLatestConfig(latestConfig);
       }
     }
@@ -1784,7 +1219,7 @@ export interface OAuthAccountSummary {
   email?: string;
   active: boolean;
   needsReauth?: boolean;
-  needsReauthReason?: "verify_account";
+  needsReauthReason?: "verify_account"; needsReauthCause?: "tos_violation";
   expiresAt?: number;
   /**
    * Subscription tier, mirroring the field the OpenAI/Codex provider reports, so a consumer
@@ -1802,6 +1237,8 @@ export interface OAuthAccountSummary {
   plan: string | null;
   /** Anthropic display-only subscription name; absent when no tier was observed. */
   planLabel?: string;
+  /** Anthropic display-only organization name of the grant; absent when none was observed. */
+  organizationName?: string;
 }
 
 /**
@@ -1825,19 +1262,17 @@ export function getLoginStatus(provider: string, maskEmails = true, flowId?: str
     email: projectEmail(a.credential.email, maskEmails) ?? undefined,
     active: a.id === set.activeAccountId,
     ...(accountNeedsReauthForStatus(provider, a) ? { needsReauth: true } : {}),
-    ...(a.needsReauth && a.needsReauthReason === "verify_account" ? { needsReauthReason: a.needsReauthReason } : {}),
+    ...(a.needsReauth && a.needsReauthReason === "verify_account" ? { needsReauthReason: a.needsReauthReason, ...(a.needsReauthCause === "tos_violation" ? { needsReauthCause: a.needsReauthCause } : {}) } : {}),
     expiresAt: a.credential.expires,
     // Explicitly null rather than omitted when upstream tier metadata is unknown.
     plan: normalizeOAuthPlan(a.credential.plan) ?? null,
     ...((provider === "anthropic" || provider === "anthropic2") && anthropicSubscriptionLabel(a.credential.plan)
       ? { planLabel: anthropicSubscriptionLabel(a.credential.plan) } : {}),
+    ...((provider === "anthropic" || provider === "anthropic2") ? oauthOrganizationNameSummary(a.credential) : {}),
   }));
 
-  // A stored credential counts as "logged in" when it exists and is not marked for
-  // re-authentication. An expired access token with a valid refresh token is still
-  // logged in unless refresh-attention evidence applies; refresh eligibility stays internal.
-  // Invalid/unknown local-import expiries are handled at parse/adoption time
-  // (local-token-detect.ts), never by over-reporting login state here.
+  // Expired access tokens can still count as logged in with a usable refresh token.
+  // Refresh-attention and local-import expiry checks stay in accountNeedsReauthForStatus.
   const activeAccount = set?.accounts.find(a => a.id === set.activeAccountId);
   const activeNeedsReauth = activeAccount && accountNeedsReauthForStatus(provider, activeAccount);
   return {
@@ -1883,7 +1318,7 @@ export async function startLoginFlow(
   // The flow id is the key of every map below. Callers that own one (the management route, the
   // codex auth API) supply it so a later paste can be pinned to this exact attempt.
   const flowId = lifecycle?.flowId ?? randomUUID();
-  const expiresAt = recordStartedLoginFlow(provider, flowId, opts?.codeMode === true);
+  const expiresAt = recordStartedLoginFlow(provider, flowId, opts?.codeMode === true, lifecycle?.retainOutcome);
   const abort = new AbortController();
   loginAbort.set(flowId, { controller: abort, provider });
   if (provider === "kiro") kiroLoginSettling.add(provider);
@@ -1916,13 +1351,14 @@ export async function startLoginFlow(
     // The row this flow's own credential write landed in, from the store's receipt. A token match
     // after the fact would miss it once a concurrent login for the same account rotates the token.
     let persistedAccountId: string | undefined;
-    const settle = async (error?: unknown): Promise<void> => {
+    const settle = async (error?: unknown, credential?: OAuthCredentials): Promise<void> => {
       // Cancellation deletes this controller and records its own terminal result. A late provider
       // rejection (or an older flow settling after a replacement starts) must not overwrite that
       // state or delete the replacement flow's controller/manual-code slot.
       if (abandonIfNotOwner(error)) return;
       let finalError = error;
       try {
+        if (credential && persistedAccountId) lifecycle?.onCredentialPersisted?.(credential);
         await lifecycle?.onSettled?.();
       } catch (settleError) {
         // A successful credential/config commit is not fully live until its owner reconciles the
@@ -1955,7 +1391,7 @@ export async function startLoginFlow(
     };
     const onAccountPersisted = (accountId: string): void => { persistedAccountId = accountId; };
     void runLogin(provider, ctrl, opts, { assertCurrentOwner, onAccountPersisted }).then(
-      () => settle(),
+      credential => settle(undefined, credential),
       (e: unknown) => settle(e),
     ).catch((e: unknown) => {
       // settle catches lifecycle failures, so this is only a defensive promise-boundary guard.

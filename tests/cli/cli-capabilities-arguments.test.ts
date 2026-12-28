@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { runCapabilities } from "../../src/cli/capabilities-command";
 import { findCommand } from "../../src/cli/registry";
 import { CAPABILITY_CONTRACTS } from "../../src/cli/capability-contracts";
+import { HEADLESS_USAGE } from "../../src/desktop-update/cli";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +18,11 @@ describe("capabilities argument validation", () => {
       });
       expect(launcher.status).toBe(0);
       const entry = findCommand("update")!;
+      const desktopSyntax = HEADLESS_USAGE.replace("Usage: ocx update ", "");
+      expect(entry.usage).toContain(desktopSyntax);
+      expect(launcher.stdout).toContain(`ocx update ${desktopSyntax}`);
+      expect(launcher.stdout).toContain("macOS");
+      expect(launcher.stdout).toContain("Debian");
       for (const flag of ["--plan", "--yes", "--json", "--expect-plan", "--not-after"]) {
         expect([entry.usage, ...entry.details ?? []].join(" ")).toContain(flag);
         expect(launcher.stdout).toContain(flag);
@@ -43,6 +49,12 @@ describe("capabilities argument validation", () => {
       expect(out.mock.calls.map(call => call[0])).toEqual([...CAPABILITY_CONTRACTS]);
       expect(CAPABILITY_CONTRACTS).toContain("update.orchestrated/1");
       expect(CAPABILITY_CONTRACTS).toContain("sync.home-fanout/1");
+      // The explicit, exclusive route of a Remote Link (structure/remote-link.md, "Explicit route").
+      expect(CAPABILITY_CONTRACTS).toContain("link.route/1");
+      // ... and its identity file (--ssh-identity-file), declared beside it: link.route/1 still holds for the flags it named.
+      expect(CAPABILITY_CONTRACTS).toContain("link.route/2");
+      // ocx link add|revoke --operation-id, --require-ephemeral and the journal (structure/remote-link.md, "Operation journal").
+      expect(CAPABILITY_CONTRACTS).toContain("link.operation/1");
       for (const args of [["--contracts", "--mutating-only"], ["--contracts", "--route", "/api/logs"]]) expect(await runCapabilities(args)).toBe(64);
     } finally { out.mockRestore(); err.mockRestore(); }
   });

@@ -53,12 +53,14 @@ describe("protocol settings resolution", () => {
   test("defaults are legacy policy with every rollout switch off except the Antigravity direct lane", () => {
     expect(resolveProtocolSettings(cfg({}))).toEqual({
       unrepresentable: "legacy",
+      forcedToolChoice: "default",
       rollout: {
         nativeChatCombos: false,
         managedMessagesNative: false,
         managedMessagesNativeOAuth: false,
         directEncoders: false,
         antigravityDirect: true,
+        geminiNativeAntigravity: false,
         shadowPlan: false,
       },
     });
@@ -84,11 +86,20 @@ describe("protocol settings resolution", () => {
     expect(settings.rollout.managedMessagesNativeOAuth).toBe(false);
   });
 
+  test("forced tool choice accepts only its two values and anything else is the default", () => {
+    const policy = (forcedToolChoice: unknown) => resolveProtocolSettings(cfg({ protocols: { forcedToolChoice } } as never)).forcedToolChoice;
+    expect(policy("refuse")).toBe("refuse");
+    expect(policy("auto")).toBe("auto");
+    for (const value of [undefined, null, true, "on", "default"]) expect(policy(value)).toBe("default");
+    expect(protocolPolicyRevision(cfg({ protocols: { forcedToolChoice: "auto" } }))).not.toBe(protocolPolicyRevision(cfg({})));
+  });
+
   test("policy revision changes with a relevant setting and ignores unrelated config", () => {
     const base = protocolPolicyRevision(cfg({}));
     expect(protocolPolicyRevision(cfg({ port: 1234 }))).toBe(base);
     expect(protocolPolicyRevision(cfg({ protocols: { unrepresentable: "reject" } }))).not.toBe(base);
     expect(protocolPolicyRevision(cfg({ claudeCode: { enabled: false } }))).not.toBe(base);
+    expect(protocolPolicyRevision(cfg({ protocols: { rollout: { geminiNativeAntigravity: true } } }))).not.toBe(base);
     expect(base).toMatch(/^p1-[0-9a-f]{8}$/);
   });
 });
@@ -175,4 +186,27 @@ test("raw pool DTOs resolve absent to true, malformed to false and unsupported t
     expect(unifiedPoolSettingsDto(config, "compatible", "generic").nativeMessages).toBeNull();
   }
   expect(unifiedPoolSettingsDto(cfg({ providers: {} }), "anthropic", "anthropic").nativeMessages).toBe(true);
+});
+
+test("Gemini Antigravity native passthrough accepts only a boolean rollout opt-in", () => {
+  for (const value of [true, false]) {
+    const protocols = { rollout: { geminiNativeAntigravity: value } };
+    const candidate = validateConfigCandidate({
+      defaultProvider: "fixture",
+      providers: { fixture: { adapter: "openai-chat", baseUrl: "https://provider.invalid/v1", apiKey: "fixture-key" } },
+      protocols,
+    });
+    if (!candidate.ok) throw new Error(candidate.error);
+    expect(candidate.config.protocols?.rollout?.geminiNativeAntigravity).toBe(value);
+    expect(configSchema.shape.protocols.parse(protocols)).toEqual(protocols);
+  }
+  for (const value of ["true", null, 1, {}]) {
+    const protocols = { rollout: { geminiNativeAntigravity: value } };
+    const candidate = validateConfigCandidate({ protocols });
+    expect(candidate).toMatchObject({ ok: false, error: expect.stringContaining("schema_invalid: protocols") });
+    expect(configSchema.shape.protocols.parse(protocols)?.rollout?.geminiNativeAntigravity).toBe(false);
+  }
+  expect(configSchema.shape.protocols.parse(undefined)).toBeUndefined();
+  expect(configSchema.shape.protocols.parse({ rollout: { geminiNativeAntigravity: true, shadowPlan: "invalid" } })
+    ?.rollout?.geminiNativeAntigravity).toBe(false);
 });

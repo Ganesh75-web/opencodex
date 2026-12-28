@@ -76,6 +76,23 @@ OpenClaw에는 역할이 서로 다른 여러 설정이 있습니다. `OPENCLAW_
 
 opencodex는 자체 환경에서 이 값을 읽습니다. 게이트웨이가 프로필이나 옮겨진 홈에서 실행된다면 opencodex도 같은 변수를 설정해 시작하세요. 그렇지 않으면 다른 설치를 올바르게 따라가게 됩니다.
 
+CLI의 `ocx integration client enable|disable --client <id>`는 대시보드 토글처럼 이 컴퓨터만 바꿉니다. route 의도를 쓰는 Remote Link Home에서는 이 변경을 Home 자신의 결정으로 기록하므로 `ocx sync`가 유지하고, 연결된 Child는 기본값을 그대로 따릅니다. Child가 상속하는 값을 바꾸려면 `ocx route to <client> on|off`를 사용하세요. Remote Link Child에서는 일반 토글을 거부하고 그 기기용 Home 명령을 출력합니다. 해당 Child만 제외하려면 그곳에서 `ocx route to <client> off --local`을 사용하세요. [Remote Link](/ko/guides/remote-link/)를 참고하세요.
+
+## Orca
+
+Orca의 **사용량 → 컴퓨터**에서 **로컬** 표시가 붙은 컴퓨터를 선택하세요. 활성 워크스페이스가 원격 컴퓨터라면 로컬 프록시가 켜져 있어도 그 원격 컴퓨터의 사용률이 표시될 수 있습니다.
+
+Windows x64에서 npm이나 소스 코드로 OpenCodex를 실행 중이면 **라우트 → Orca** 또는 개요의 Codex 옆 **Orca** 카드에서 프록시를 켜거나 끌 수 있습니다. 진행 중인 작업을 마치고 Orca를 완전히 종료한 뒤 **Orca 실행**을 누르세요. 설정은 이 버튼으로 다음에 열 때 적용되며 실행 중인 세션은 그대로 유지됩니다.
+
+**Orca 실행**을 누르면 OpenCodex가 내장 Bun으로 `<OPENCODEX_HOME>/orca-launcher/`에 전용 실행기를 만듭니다. 기존 실행기를 교체할 때는 여유 공간이 약 350MB 필요합니다. 단독 실행 파일로 배포된 OpenCodex는 Codex 설정을 공유합니다.
+
+- **켜짐**이면 Orca의 내장 Codex 채팅이 OpenCodex를 거칩니다. 기본 계정 사용량 창에는 라우팅할 수 있는 GPT 계정의 용량을 반영한 통합 사용률이 표시됩니다. 5시간과 주간 사용률은 각 구간에 최신 통합값이 있을 때만 바뀝니다. 통합값이 없거나 오래되면 원래 계정 값을 표시합니다. 통합 사용률에는 공통 초기화 시각이 없습니다. 계정 이름과 초기화 크레딧, 이용 제한은 기존 계정 기준입니다.
+- **꺼짐**이면 일반 Codex의 프록시 설정과 관계없이 기본 ChatGPT 계정으로 직접 연결하고 해당 계정의 사용률을 표시합니다.
+
+로컬 단독 실행 대시보드, 사용자별 기본 경로에 설치한 Orca와 npm Codex, 기본 ChatGPT 프로바이더를 지원합니다. 시작 메뉴 등으로 열면 Orca가 선택한 [Codex 홈](/ko/guides/codex-integration/) 설정을 따릅니다. **Codex 설정 공유**만 표시되면 전용 실행기를 사용할 수 없는 환경입니다. 이 기능은 Orca 파일, 바로 가기, 전역 Codex 설정을 변경하지 않습니다. 원격 호스트, WSL, 사용자 지정 프로바이더는 적용 대상에서 제외됩니다.
+
+Orca의 Codex 채팅에서 메시지를 보낸 뒤 [앱별 사용량](/ko/guides/web-dashboard/#앱별-사용량)에서 **Orca**를 선택하세요. Orca 터미널에서 직접 실행한 일반 Codex CLI는 Codex로 집계될 수 있습니다.
+
 ## 스위치가 아닌 다른 다섯 서피스
 
 **API Keys**는 클라이언트가 아니라 opencodex 자체 자격 증명을 관리합니다. **Codex CLI**는 프록시 서비스가 직접 연결합니다. opencodex를 시작하면 적용되고 멈추면 네이티브 라우팅이 복원되므로 파일별 스위치가 없습니다. **Claude**는 자체 활성화 플래그와 Desktop의 Save/Apply 흐름을 유지하고, **Grok Build**는 모델을 선택한 뒤 적용하는 경계를 유지합니다. 모두 이 기능보다 먼저 있던 동작이며 바뀌지 않았습니다. **Cursor**는 아무 파일도 쓰지 않습니다. 탭에서 탐지 결과, 게이트웨이 값, 마지막 요청을 보여주고 나머지는 Cursor Private Inference 안에서 처리합니다.
@@ -88,7 +105,7 @@ opencodex는 자체 환경에서 이 값을 읽습니다. 게이트웨이가 프
 - **Restore this point…**는 오래된 작업이나 작업 이후 파일이 바뀌었을 때 표시됩니다. 이후 변경을 넘어서 복원하려면 최신 편집을 교체하기 전에 다시 확인합니다. 그 편집도 백업하므로 복원 작업 자체를 되돌릴 수 있습니다.
 - 클라이언트마다 백업 열 개를 보관합니다. 이를 넘으면 가장 오래된 스냅샷 파일을 제거하고 해당 기록 행에 **Backup expired**를 표시합니다.
 
-Disable은 opencodex가 소유한다고 기록한 항목만 제거합니다. 이후 파일이 바뀌었다면 opencodex 항목이 온전한지와 파일 형식에 따라 동작이 달라집니다. 엄격한 JSON 설정(OpenCode, Pi)에서는 블록 **옆에** MCP 서버나 자체 프로바이더를 추가하면 **Update needed**가 표시됩니다. 새로 고칠 때 사용자 항목을 유지하며 병합하지만 형식이 정규화될 수 있습니다. 예외는 JSON이 정확히 다시 쓸 수 없는 값입니다. `1e999` 같은 유한하지 않은 수, 다시 쓰면 반올림되는 수(아주 큰 정수나 0으로 사라질 만큼 작은 수), `-0`, 같은 객체에 중복된 키, 1000단계보다 깊은 중첩이 있으면 내용을 조용히 바꾸거나 버리지 않도록 스위치를 잠급니다. **OMP, DSH and Hermes**도 주변 편집의 영향을 받지 않습니다. 이들의 기록기는 소유한 프로바이더 범위만 바이트 단위로 수정해 나머지 파일을 다시 쓰지 않기 때문입니다. 주석을 담을 수 있는 나머지 형식(OpenClaw, Kimi Code, gjc, MiniMax Code, Raycast: 문서 전체를 기록하는 JSON5와 TOML 또는 원본 보존 기능이 없는 일반 YAML)이나 opencodex 항목 자체가 수정된 경우에는 어떤 편집이 사용자 것인지 추측하지 않고 스위치를 잠그고 Disable을 거부합니다.
+Disable은 opencodex가 소유한다고 기록한 항목만 제거합니다. 이후 파일이 바뀌었다면 opencodex 항목이 온전한지와 파일 형식에 따라 동작이 달라집니다. 엄격한 JSON 설정(OpenCode, Pi)에서는 블록 **옆에** MCP 서버나 자체 프로바이더를 추가하면 **Update needed**가 표시됩니다. 새로 고칠 때 사용자 항목을 유지하며 병합하지만 형식이 정규화될 수 있습니다. 예외는 JSON이 정확히 다시 쓸 수 없는 값입니다. `1e999` 같은 유한하지 않은 수, 다시 쓰면 반올림되는 수(아주 큰 정수나 0으로 사라질 만큼 작은 수), `-0`, 같은 객체에 중복된 키, 1000단계보다 깊은 중첩이 있으면 내용을 조용히 바꾸거나 버리지 않도록 스위치를 잠급니다. **OMP, DSH, Hermes, Kimi Code**도 주변 편집의 영향을 받지 않습니다. 이들의 기록기는 소유한 프로바이더 범위만 바이트 단위로 수정해 나머지 파일을 다시 쓰지 않기 때문입니다. 주석을 담을 수 있는 나머지 형식(OpenClaw, gjc, MiniMax Code, Raycast: 문서 전체를 기록하는 JSON5 또는 원본 보존 기능이 없는 일반 YAML)이나 opencodex 항목 자체가 수정된 경우에는 어떤 편집이 사용자 것인지 추측하지 않고 스위치를 잠그고 Disable을 거부합니다.
 
 잠겨도 해결 방법이 있습니다. 충돌한 클라이언트는 개요 카드와 클라이언트 페이지의 스위치 옆에 **Replace**를 표시합니다. opencodex 설정을 담은 부분을 새 블록으로 교체하기 전에 확인을 요청합니다. 대화 상자에 파일 이름, 잃게 될 내용, 되돌릴 수 있게 해 주는 스냅샷이 나옵니다. 스위치는 어떤 편집을 유지할지 판단할 수 없으므로 잠긴 채로 둡니다. 그 결정은 사용자가 해야 합니다. 그 밖의 거부 조건은 완화하지 않습니다. 파싱할 수 없거나 구조를 판단할 수 없는 파일은 여전히 거부합니다.
 
@@ -112,7 +129,7 @@ Aside는 선택한 프로필 하나에 같은 미리 보기와 확인 흐름을 
 
 ## 실제로 예상해야 할 동작
 
-**형식은 대체로 보존되지 않습니다.** 적용 과정에서 설정을 파싱하고 다시 기록하므로 JSON, JSON5, TOML의 형식이 달라질 수 있고 JSON5나 TOML의 주석은 사라집니다. OMP, DSH, Hermes는 예외입니다. YAML 기록기는 관리하는 부분만 수정합니다. OMP와 Hermes는 `providers.opencodex`를, DSH는 Desktop 패치의 `[id=llm-pi-ai].config.providers.opencodex`를 수정합니다. Desktop 프로필이 없을 때만 DSH는 `settings.yaml`의 `llm-pi-ai.providers.opencodex`를 사용합니다. 다른 프로바이더의 주석과 형식은 바이트 단위로 보존합니다. 정확한 원본 범위를 안전하게 찾을 수 없으면 작업을 거부합니다. 다른 클라이언트에서 이전 파일 바이트가 필요하면 Restore를 사용하세요. 스냅샷은 원본 그대로의 사본입니다.
+**형식은 대체로 보존되지 않습니다.** 적용 과정에서 설정을 파싱하고 다시 기록하므로 JSON과 JSON5의 형식이 달라질 수 있고 JSON5의 주석은 사라집니다. OMP, DSH, Hermes, Kimi Code는 예외입니다. YAML 기록기는 관리하는 부분만 수정합니다. OMP와 Hermes는 `providers.opencodex`를, DSH는 Desktop 패치의 `[id=llm-pi-ai].config.providers.opencodex`를 수정합니다. Desktop 프로필이 없을 때만 DSH는 `settings.yaml`의 `llm-pi-ai.providers.opencodex`를 사용합니다. 다른 프로바이더의 주석과 형식은 바이트 단위로 보존합니다. 정확한 원본 범위를 안전하게 찾을 수 없으면 작업을 거부합니다. Kimi Code 기록기는 `config.toml`에서 자신의 `[providers.opencodex]`와 `[models."opencodex/…"]` 테이블만 교체해 주석과 `[[hooks]]` 테이블을 보존하며, 이 테이블이 다른 방식으로 작성되어 있으면 거부합니다. 다른 클라이언트에서 이전 파일 바이트가 필요하면 Restore를 사용하세요. 스냅샷은 원본 그대로의 사본입니다. 단, GitHub Copilot Desktop App은 예외입니다. Undo는 관리 대상 프로바이더와 모델 행만 복원하므로, 데이터베이스 전체를 복구하려면 SQLite 백업을 따로 만들어 두세요.
 
 **값을 충실히 다시 쓸 수 없다면 스위치가 거부합니다.** 왕복 변환은 이 형식에서 실제로 쓰는 값 종류를 지원합니다. 예를 들어 사용 가능한 파서가 정확히 다시 읽을 수 없는 `inf` 또는 `nan`을 사용한 TOML 파일은 변경된 값을 성공으로 간주해 기록하지 않고 적용을 멈추며 이유를 알립니다. 파일 이름이 표시되고 디스크는 바뀌지 않습니다. 파일을 직접 편집하는 것은 계속 가능하며 자동 재작성만 거부합니다.
 
@@ -278,28 +295,7 @@ ocx export --client kilo --out ./kilo.jsonc
 
 ## GitHub Copilot 앱
 
-GitHub Copilot 데스크톱 앱에서 opencodex를 OpenAI 호환 모델 프로바이더로 사용할 수 있습니다. **연결** 페이지에 스위치가 없는 수동 클라이언트 설정이며, opencodex의 백엔드로 Copilot 구독을 사용하는 upstream `github-copilot` 프로바이더와는 별개입니다.
-
-1. opencodex를 시작하고 응답하는지 확인하세요.
-
-   ```bash
-   curl http://127.0.0.1:10100/healthz
-   curl http://127.0.0.1:10100/v1/models
-   ```
-
-2. Copilot 앱에서 **Settings → Model providers → Add provider**를 열고 다음 값을 입력하세요.
-
-   | 항목 | 값 |
-   |---|---|
-   | 이름 | 원하는 라벨(예: `OpenCodex`) |
-   | Base URL | `http://127.0.0.1:10100/v1`(바인딩 포트에 맞게 조정) |
-   | API key | 루프백 연결이면 비워 둠 |
-
-3. 엔드포인트에서 모델을 동기화하거나 `provider/model` ID로 직접 추가한 뒤 선택하세요.
-
-앱은 모델 검색에 `GET /v1/models`, 요청 처리에 `POST /v1/chat/completions`를 사용합니다. 요청은 opencodex의 일반 모델 라우팅을 거치므로 다른 클라이언트와 마찬가지로 프로바이더 자격 증명, OAuth 계정, 콤보가 적용됩니다. 허용되는 요청 필드는 [프록시 형식 레퍼런스](/reference/proxy-formats/)를 확인하세요.
-
-모델이 없다고 표시되면 Base URL이 `/v1/chat/completions`가 아니라 `/v1`로 끝나는지, `/v1/models`가 비어 있지 않은 `data` 배열을 반환하는지 확인하세요. opencodex가 루프백이 아닌 주소에서 수신 대기한다면 앱의 API key 입력란에 데이터 수용 키([원격 액세스](/reference/configuration/server/#remote-access)에 설명된 토큰 또는 대시보드에서 생성한 `ocx_…` 키)를 입력하세요. 앱은 이를 `Authorization: Bearer`로 전송하며, `/v1/chat/completions`는 프록시 수용 인증에만 사용하고 upstream으로 전달하지 않습니다. 자세한 내용은 [인증 매트릭스](/reference/proxy-formats/#authentication-matrix)를 확인하세요.
+대시보드 스위치 또는 `ocx integration client enable --client github-copilot-app`으로 데스크톱 앱이 OpenCodex의 로컬 Responses 엔드포인트를 사용하도록 설정합니다. 설정, 카탈로그 새로 고침, 세션 연결 보호 방식은 [GitHub Copilot Desktop App 가이드](/guides/github-copilot-app/)를 참고하세요. 이 통합은 Copilot 구독을 OpenCodex의 백엔드로 사용하는 상위 `github-copilot` 프로바이더와는 별개입니다.
 
 ## Factory Droid
 

@@ -1,3 +1,6 @@
+import { restoreLoweredAgentMessages } from "../item-provenance";
+import { lstatSync, readFileSync, statSync, type Stats } from "node:fs";
+import { validReplayOwnerKey } from "./replay-owner";
 import type {
   ResidentInput,
   ResidentResponseState,
@@ -7,20 +10,141 @@ import type {
 } from "../state";
 import type { ResponseSpillRef } from "../spill-store";
 import type { OcxProviderContinuationState } from "../../types";
+import {
+  captureSnapshotDiskIdentity,
+  deltaJournalPathForSnapshot,
+  replayMatchingDeltaJournal,
+  snapshotBytesDigest,
+  type SnapshotDiskIdentity,
+} from "./delta-journal";
 
 export interface SnapshotLoadStore {
-  replaceMapEntry(id: string, next: StoredResponseState, expected?: StoredResponseState): boolean;
+  replaceMapEntry(id: string, next: StoredResponseState): void;
+  deleteEntry?(id: string): void;
   stubSize(id: string, entry: Omit<SpilledResponseState, "sizeBytes">): number;
   tombstone(id: string, createdAt: number): SpillFailedResponseState;
   measureResidentEntry(id: string, entry: ResidentInput): ResidentResponseState | null;
-  admitOversizedCandidate(id: string, candidate: ResidentResponseState, expected?: StoredResponseState): void;
-  byteCap(): number;
+  admitResident(id: string, candidate: ResidentResponseState): void;
+}
+
+export interface SnapshotLoadResult {
+  oversized: boolean;
+  failed: boolean;
+  fingerprint?: string;
+  baseIdentity?: SnapshotDiskIdentity;
+  journalBytes: number;
+  journalRecords: number;
+}
+
+function fileFingerprint(stat: Stats | undefined): string | undefined {
+  return stat === undefined ? "absent" : stat.isFile()
+    ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : undefined;
+}
+
+function missingFile(error: unknown): boolean {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** A content-free stamp covering both base snapshot and any sibling delta journal. */
+export function snapshotFileFingerprint(path: string): string | undefined {
+  let base: string | undefined;
+  try { base = fileFingerprint(statSync(path, { throwIfNoEntry: false })); }
+  catch (error) { base = missingFile(error) ? "absent" : undefined; }
+  if (base === undefined) return undefined;
+  let delta: string | undefined;
+  try { delta = fileFingerprint(lstatSync(deltaJournalPathForSnapshot(path), { throwIfNoEntry: false })); }
+  catch (error) { delta = missingFile(error) ? "absent" : undefined; }
+  return delta === undefined ? undefined : `${base}|${delta}`;
+}
+
+/** Verify the snapshot on disk is still byte-identical and owner-only (0600 on POSIX). */
+export async function snapshotOnDiskMatches(path: string, payload: Buffer): Promise<boolean> {
+  try {
+    const file = Bun.file(path);
+    if (file.size !== payload.byteLength) return false;
+    if (!payload.equals(await file.bytes())) return false;
+    if (process.platform !== "win32" && (statSync(path).mode & 0o777) !== 0o600) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read failures are distinct from confirmed absence: neither callers nor cleanup may finalize them. */
+export function loadSnapshotEntries(path: string, maxBytes: number, store: SnapshotLoadStore, cutoff = -Infinity): SnapshotLoadResult {
+  let fingerprint: string | undefined;
+  let rawBytes: Buffer;
+  try {
+    // stat and read both follow symlinks. A FIFO or device could block or supply unbounded input.
+    const stat = statSync(path, { throwIfNoEntry: false });
+    fingerprint = snapshotFileFingerprint(path);
+    // Confirmed absent/non-regular targets retain the existing empty-snapshot behavior.
+    // A failed stat/read is different: the catch below leaves a later load possible.
+    if (!stat?.isFile()) return { oversized: false, failed: false, fingerprint, journalBytes: 0, journalRecords: 0 };
+    if (stat.size > maxBytes) return { oversized: true, failed: false, fingerprint, journalBytes: 0, journalRecords: 0 };
+    rawBytes = readFileSync(path);
+  } catch (error) {
+    return missingFile(error) ? { oversized: false, failed: false, fingerprint: "absent|absent", journalBytes: 0, journalRecords: 0 }
+      : { oversized: false, failed: true, journalBytes: 0, journalRecords: 0 };
+  }
+  let raw: { version?: unknown; states?: unknown };
+  try { raw = JSON.parse(rawBytes.toString("utf-8")); }
+  catch { return { oversized: false, failed: false, fingerprint, journalBytes: 0, journalRecords: 0 }; }
+  let journalBytes = 0;
+  let journalRecords = 0;
+  let baseIdentity: SnapshotDiskIdentity | undefined;
+  if (raw && (raw.version === 1 || raw.version === 2) && Array.isArray(raw.states)) {
+    for (const entry of raw.states) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") continue;
+      loadSnapshotEntry(entry[0], entry[1], store, cutoff);
+    }
+    if (raw.version === 2) {
+      baseIdentity = captureSnapshotDiskIdentity(path, rawBytes) ?? undefined;
+    }
+    if (store.deleteEntry) {
+      const digest = baseIdentity?.digest ?? snapshotBytesDigest(rawBytes);
+      const deleteEntry = store.deleteEntry;
+      const replayed = replayMatchingDeltaJournal(path, digest, rawBytes.byteLength, {
+        onPut: (id, state) => loadSnapshotEntry(id, state, store, cutoff),
+        onDelete: deleteEntry,
+      });
+      if (replayed.applied) {
+        journalBytes = replayed.bytes;
+        journalRecords = replayed.records;
+      }
+    }
+  }
+  return { oversized: false, failed: false, fingerprint, baseIdentity, journalBytes, journalRecords };
+}
+
+/** Decode and account live cold rows without running admission or disk maintenance. */
+export function stageSnapshotEntries(path: string, maxBytes: number, store: SnapshotLoadStore, cutoff: number) {
+  const entries = new Map<string, StoredResponseState>();
+  let bytes = 0;
+  const stage = (id: string, entry: StoredResponseState): void => {
+    bytes += entry.sizeBytes - (entries.get(id)?.sizeBytes ?? 0);
+    entries.delete(id);
+    entries.set(id, entry);
+  };
+  const stageDelete = (id: string): void => {
+    const existing = entries.get(id);
+    if (!existing) return;
+    bytes = Math.max(0, bytes - existing.sizeBytes);
+    entries.delete(id);
+  };
+  const result = loadSnapshotEntries(path, maxBytes, { ...store, replaceMapEntry: stage, admitResident: stage, deleteEntry: stageDelete }, cutoff);
+  let oldestCreatedAt = Infinity;
+  for (const entry of entries.values()) oldestCreatedAt = Math.min(oldestCreatedAt, entry.createdAt);
+  return { path, entries, bytes, oldestCreatedAt, ...result };
 }
 
 interface LegacySnapshotState {
   createdAt?: unknown;
   clientThreadId?: unknown;
+  replayOwnerKey?: unknown;
   items?: unknown;
+  loweredAgentIndices?: unknown;
   providers?: OcxProviderContinuationState;
   conversationId?: unknown;
   cursorCheckpointUsable?: unknown;
@@ -29,18 +153,25 @@ interface LegacySnapshotState {
 
 function isSpillRef(value: unknown): value is ResponseSpillRef {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const ref = value as ResponseSpillRef;
+  const ref = value as Record<string, unknown>;
   return ref.version === 1
     && typeof ref.fileName === "string"
+    && typeof ref.digest === "string"
     && /^[0-9a-f]{64}$/.test(ref.digest)
+    && typeof ref.payloadBytes === "number"
     && Number.isSafeInteger(ref.payloadBytes)
     && ref.payloadBytes >= 0;
 }
 
-export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoadStore): void {
+export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoadStore, cutoff: number): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const rec = value as LegacySnapshotState & { kind?: unknown; spill?: unknown };
-  if (typeof rec.createdAt !== "number" || !Number.isFinite(rec.createdAt)) return;
+  if (typeof rec.createdAt !== "number" || !Number.isFinite(rec.createdAt) || rec.createdAt < cutoff) return;
+  if (rec.replayOwnerKey !== undefined && !validReplayOwnerKey(rec.replayOwnerKey)) {
+    store.replaceMapEntry(id, store.tombstone(id, rec.createdAt));
+    return;
+  }
+  const replayOwnerKey = rec.replayOwnerKey;
   const clientThreadId = typeof rec.clientThreadId === "string" && rec.clientThreadId.trim().length > 0
     ? rec.clientThreadId.trim()
     : undefined;
@@ -61,11 +192,13 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
       kind: "spill",
       createdAt: rec.createdAt,
       ...(clientThreadId ? { clientThreadId } : {}),
+      ...(replayOwnerKey ? { replayOwnerKey } : {}),
       // Item count is unknown until materialization, so accept any non-negative integer
       // here; the spill payload validator re-checks it against the real array.
       ...(anchorFor(Number.MAX_SAFE_INTEGER) !== undefined ? { providerOutputStart: anchorFor(Number.MAX_SAFE_INTEGER) } : {}),
       ...(rec.providers ? { providers: rec.providers } : {}),
       ...(rec.unforcedStoreFalse === true ? { unforcedStoreFalse: true } : {}),
+      loweredAgentIndices: rec.loweredAgentIndices,
       spill: rec.spill,
     };
     store.replaceMapEntry(id, { ...base, sizeBytes: store.stubSize(id, base) });
@@ -77,6 +210,10 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
   }
   if (rec.kind !== undefined && rec.kind !== "resident") return;
   if (!Array.isArray(rec.items)) return;
+  if (!restoreLoweredAgentMessages(rec.items, rec.loweredAgentIndices)) {
+    store.replaceMapEntry(id, store.tombstone(id, rec.createdAt));
+    return;
+  }
   const providers = rec.providers ?? (typeof rec.conversationId === "string"
     ? {
         cursor: {
@@ -90,6 +227,7 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
   const resident = store.measureResidentEntry(id, {
     createdAt: rec.createdAt,
     ...(clientThreadId ? { clientThreadId } : {}),
+    ...(replayOwnerKey ? { replayOwnerKey } : {}),
     items: rec.items,
     ...(anchorFor(rec.items.length) !== undefined ? { providerOutputStart: anchorFor(rec.items.length) } : {}),
     ...(providers ? { providers } : {}),
@@ -99,12 +237,5 @@ export function loadSnapshotEntry(id: string, value: unknown, store: SnapshotLoa
     store.replaceMapEntry(id, store.tombstone(id, rec.createdAt));
     return;
   }
-  // Same admission boundary as live writes: an oversized snapshot row goes
-  // straight to spill (or tombstone above the payload ceiling) instead of
-  // entering the resident map and demoting unrelated rows on the first prune.
-  if (resident.sizeBytes > store.byteCap()) {
-    store.admitOversizedCandidate(id, resident, undefined);
-    return;
-  }
-  store.replaceMapEntry(id, resident);
+  store.admitResident(id, resident);
 }

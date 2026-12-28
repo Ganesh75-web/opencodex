@@ -18,7 +18,7 @@ sessions uniquement, `anthropicAccountPool.strategy` sélectionne un compte éli
 conserve le compte actif jusqu'à ce que son utilisation dans la fenêtre définie par
 `anthropicAccountPool.quotaWindow` (`five-hour` par défaut, `weekly` ou `max-utilization`) atteigne
 `autoSwitchThreshold` (80 par défaut), puis passe au compte le moins utilisé, en privilégiant les comptes encore sous leur propre seuil ; `round-robin`
-répartit les sessions uniformément (`stickyLimit`, `1` par défaut) ; `fill-first` utilise le compte actif jusqu'à
+répartit uniformément les nouvelles sessions non liées entre les candidats encore sous leur `autoSwitchThreshold` effectif dans `quotaWindow` (une utilisation inconnue et un seuil effectif de `0` comptent comme ayant de la marge ; le filtrage privilégie d'abord les comptes qui passent les filtres de fenêtre 5 heures en `weekly` et d'épuisement de modèle, retombe sur les comptes disponibles par fenêtre si le filtre de modèle n'en laisse aucun, puis sur tous les comptes éligibles uniquement si le filtre de fenêtre n'en laisse aucun, avant d'appliquer la préférence de seuil à cet ensemble ; `stickyLimit`, `1` par défaut) ; `fill-first` utilise le compte actif jusqu'à
 un délai de récupération, une réauthentification ou le seuil, puis passe au suivant. Cette fonction est
 **désactivée par défaut** et reste expérimentale.
 
@@ -42,7 +42,8 @@ Comportement lorsque cette option est activée :
   lorsqu'il est connu.
 - La récupération, y compris le basculement 429, utilise `quotaWindow` pour classer les comptes de
   remplacement admissibles, sans modifier les limites existantes de temporisation ou de basculement ;
-  `round-robin` ignore `quotaWindow`.
+  `round-robin` conserve l'ordre d'anneau simple pour les basculements 429, tandis que le placement de
+  nouvelles sessions non liées évalue le `autoSwitchThreshold` effectif de chaque candidat dans `quotaWindow`.
 
 Voir [Configuration](/fr/reference/configuration/providers/#anthropicaccountpool-expérimental).
 
@@ -62,7 +63,7 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Seuil de compactage du contexte automatique (par défaut `829800`) ; injecté uniquement lorsque le contexte automatique est activé |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (facultatif) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (facultatif ; ancien `ANTHROPIC_SMALL_FAST_MODEL` également) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*` ; lors d'un lancement par abonnement, si non défini, `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` / `claude-fable-5-1[1m]` natif |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`. Lors d’un lancement local par abonnement, avec `nativePassthrough` activé et le mode de comptabilisation du contexte à 1M (par défaut), chaque emplacement non configuré éligible au marquage automatique reçoit son modèle natif : `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]` avec Claude Code 2.1.354 ou ultérieur, et `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` si la version est antérieure ou inconnue. Fable utilise `claude-fable-5-2[1m]` avec Claude Code 2.1.290 ou ultérieur, et `claude-fable-5-1[1m]` si la version est antérieure ou inconnue. Régler `claudeCode.contextAccounting` sur `200k` désactive le marquage automatique `[1m]` et laisse vides les emplacements non configurés. Le bloc d’environnement manuel du tableau de bord exporte Fable uniquement si son emplacement est configuré. Sinon, le modèle Fable est choisi par Claude Code dans le terminal où le bloc est collé. |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | Libellé `/model` d'un emplacement de niveau qu'OpenCodex règle sur un alias routé (par exemple `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`). La même paire est écrite dans l'environnement système launchd et dans le hook shell. L'identifiant du modèle reste l'alias. Un emplacement ou un libellé que vous définissez vous-même n'est pas modifié |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `1` lorsque `alwaysEnableEffort` est activé (conditionnel) |
 | `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` lorsqu'il est défini (conditionnel ; non injecté par défaut, la valeur par défaut de Claude Code s’applique) |
@@ -76,6 +77,19 @@ remplacer silencieusement un abonnement claude.ai valide par la facturation API.
 ignore les identifiants Anthropic introduits uniquement par un fichier dotenv du projet. Une valeur réellement exportée
 dans votre shell reste toujours prioritaire, quel que soit le mode d'authentification. Pour utiliser volontairement une clé API,
 exportez-la (`export ANTHROPIC_API_KEY=...`) au lieu de la laisser dans un fichier de projet.
+
+Il en va de même pour toute autre variable introduite par un dotenv de projet, comme un `PORT`
+ou une URL de base de données destinés aux outils du projet lui-même. Claude Code lancé
+directement ne charge jamais de dotenv de projet : `ocx claude` tient donc ces valeurs à
+l'écart de la session routée comme de la session native, tandis qu'OpenCodex peut toujours
+les lire pour sa propre interpolation de configuration. Exportez la variable dans votre shell
+si la session de l'agent doit la voir. Pour des réglages Claude Code propres à un projet, utilisez le bloc
+`env` du fichier `.claude/settings.json` du projet, que Claude Code applique lui-même.
+Ce filtrage repose sur la liste des noms de variables que le lanceur `ocx` publié transmet à
+l'environnement d'exécution Bun. Un lancement direct via `bun src/cli/index.ts`, ou un
+environnement trop volumineux pour être listé (sous Windows, proche de la limite de 32 767
+caractères du bloc d'environnement), laisse en place les valeurs du dotenv de projet, et les
+noms `OCX_*` ne sont jamais filtrés.
 
 ### Lancement natif de repli quand le routage Claude est désactivé
 
@@ -170,7 +184,7 @@ unknown signifie qu’opencodex ne peut pas déterminer si les réglages pointen
 
 ### Mode picker : modèles opencodex dans le sélecteur Code first-party
 
-Le mode picker fait partie du mode first-party. Sur macOS et Windows, il est activé par défaut lorsque first-party
+Le mode picker fait partie du mode first-party. Sur macOS, Windows et Linux, il est activé par défaut lorsque first-party
 est sélectionné, sauf si `claudeCode.intercept.picker: false` est défini. Il modifie le sélecteur de
 modèles de l'onglet Code de Desktop first-party pour y afficher les modèles opencodex disponibles par
 leur nom. Lors de la première activation, macOS peut demander l'autorisation d'une autorité de certification
@@ -187,9 +201,7 @@ Une migration unique depuis une ancienne identité peut demander votre consentem
 confiance. Si ce nettoyage échoue, le picker reste indisponible et le profil appliqué utilise un relais
 sans déchiffrement jusqu'à sa réussite. macOS peut aussi demander de déverrouiller le trousseau ou
 d'autoriser l'accès d'une application aux identifiants, y compris après un redémarrage ou une mise à jour. Sur Windows, `on` ou `trust` explicite peut afficher une confirmation d'ajout de la racine.
-Le picker reste non pris en charge sous Linux : aucun travail de CA, de magasin d'identifiants
-ou de proxy picker n'y démarre. L'interception Claude principale reste disponible ; ses fichiers CA locaux
-sont protégés par des vérifications du propriétaire, des liens symboliques, des permissions et des ACL Windows.
+Sous Linux, l'activation explicite du picker utilise `certutil` pour ajouter l'autorité de certification restreinte du picker aux autorités de confiance dans la base NSS de l'utilisateur.
 
 Lorsque le mode picker est actif, Claude Desktop accède au réseau par OpenCodex. Si OpenCodex s'arrête,
 Desktop reste hors ligne jusqu'à son redémarrage complet ou jusqu'à la désactivation du mode picker.
@@ -300,6 +312,10 @@ présent dans le `PATH`. Au démarrage et avec `ocx ensure`, le hook appartenant
 si aucun exécutable du CLI Claude Code n’est trouvé dans le `PATH` ou si l’intégration de l’environnement
 système est inactive. Claude Desktop utilise son propre profil et ne déclenche pas l’installation du hook shell.
 
+Tant que les emplacements Opus et Sonnet ne sont pas définis, les valeurs partagées suivent la version de Claude Code trouvée par le proxy. Si le `claude` d'un nouveau shell est antérieur à 2.1.354, `claude-env.sh` fait passer ce shell à `claude-opus-5-5[1m]` et `claude-sonnet-5-5[1m]`. Il lit la version dans les fichiers installés sans lancer Claude Code, avec le `PATH` en vigueur au chargement du fichier. S'il ne peut pas déterminer la version, les valeurs partagées restent en place. Les applications qui reçoivent leur environnement uniquement de `launchctl` utilisent toujours les valeurs partagées. Si l'une d'elles exécute un Claude Code plus ancien, définissez les deux emplacements dans OpenCodex. Une valeur que vous avez exportée dans votre shell, ou définie avec `launchctl` avant qu'opencodex n'injecte cette clé, reste prioritaire : modifiez-la ou supprimez-la d'abord.
+
+Chaque emplacement est traité séparément. `claude-env.sh` ne le modifie que s'il n'est pas défini dans OpenCodex et contient exactement la valeur automatique. Une valeur que vous exportez vous-même est conservée, sauf si elle est identique à la valeur automatique.
+
 Désactivez cette intégration avec `claudeCode.systemEnv: false` dans la configuration ou avec le commutateur de l'interface.
 La fonctionnalité est réservée à macOS ; sur les autres plateformes, utilisez `ocx claude`.
 
@@ -326,8 +342,21 @@ l'en-tête d'admission dédié du proxy est valide. Par conséquent, l'avertisse
 
 La seule modification du corps concerne les identifiants d'appel d'outil. Un `tool_use.id` ou `tool_result.tool_use_id` qu'Anthropic refuserait (caractères hors de `a-zA-Z0-9_-`, ou plus de 64), par exemple créé plus tôt dans la session par un modèle routé, est réécrit en identifiant conforme sans rompre l'appariement appel/résultat. Les identifiants conformes sont envoyés tels quels, et un identifiant vide reçoit une erreur 400 locale.
 
-Désactivez ce comportement avec `claudeCode.nativePassthrough: false` ; définissez une autre destination avec
-`claudeCode.anthropicBaseUrl`.
+Désactivez ce comportement avec `claudeCode.nativePassthrough: false`,
+`ocx claude config set --native-passthrough off` ou l'interrupteur **Relais Claude natif** sous le
+groupe de comptes Claude dans Providers → Anthropic Claude → Accounts du tableau de bord ; définissez une autre destination avec
+`claudeCode.anthropicBaseUrl`. Les alias d'entrée du sélecteur de modèles Claude et de Claude Desktop sont résolus avant
+`modelMap`. Une entrée `modelMap` dont la clé est un identifiant de modèle brut dirige la demande
+vers le modèle cible chez l'autre fournisseur, que le relais soit activé ou désactivé. Relais
+désactivé, un identifiant brut de modèle Claude sans correspondance passe au routeur. Celui-ci vérifie d'abord
+les alias de politique de routage, puis les alias de combos. Sans correspondance, il examine dans l'ordre un fournisseur activé dont le `defaultModel` est cet identifiant, un
+fournisseur `anthropic` ou `anthropic-*` activé, un fournisseur dont la liste de modèles contient
+l'identifiant, un alias de modèle du fournisseur, puis le fournisseur par défaut. Quand la route est un fournisseur OAuth
+Anthropic, les comptes Anthropic enregistrés dans OpenCodex servent la requête ; un deuxième compte
+enregistré ajoute la bascule sur 429, et le [groupe de comptes OAuth Claude](#groupe-de-comptes-oauth-claude-expérimental) proactif s'applique
+dès que `anthropicAccountPool.enabled` est activé. Le routage suit le réglage dès la requête suivante ;
+relancez les sessions Claude Code déjà ouvertes pour que leurs emplacements de modèle et leurs fenêtres
+de contexte correspondent.
 
 ## Claude Desktop connecté à un hub distant
 
@@ -480,7 +509,15 @@ par défaut, corrige ce comportement :
    atteint au moins le seuil de compactage automatique configuré. Les lignes de découverte et du sélecteur Desktop ne suivent pas
    ce seuil : elles utilisent le plancher fixe de 829 800 jetons (1M réel pour un modèle Claude sur une route Anthropic).
 2. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (`829800` par défaut, plage `100000`–`1000000`) est injecté afin
-   que la conversation soit automatiquement résumée à ce seuil.
+   que la conversation soit automatiquement résumée à ce seuil. Pour les sessions routées, `ocx claude`
+   peut utiliser `--settings` pour appliquer des seuils par modèle lorsque le catalogue contient des
+   fenêtres plus petites. Si les arguments dépassent la limite du lanceur, la variable reste utilisée.
+
+Le JSON généré relève de la configuration en ligne de commande de Claude Code, au-dessus des fichiers locaux, du projet et de l’utilisateur, et en dessous des paramètres administrés. Passer `--settings <file>` ou `--autocompact` désactive la génération de ce JSON. Le lanceur transmet les arguments `--settings` tels quels et laisse Claude Code lire les fichiers.
+
+Quand l’une de ces options désactive la génération du JSON, le lanceur conserve `CLAUDE_CODE_AUTO_COMPACT_WINDOW` si le contexte automatique la définit. Une valeur exportée explicitement est aussi conservée et désactive la génération du JSON. Dans Claude Code, une valeur valide de cette variable prévaut sur `--autocompact` et les réglages de compactage enregistrés. Pour utiliser les réglages de compactage d’un fichier, définissez `claudeCode.autoContext` sur `false` pour désactiver l’injection automatique, retirez toute valeur exportée de `CLAUDE_CODE_AUTO_COMPACT_WINDOW` et passez `--settings <file>`. Voir [l’ordre de priorité du compactage automatique de Claude Code](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window).
+
+Le lanceur omet les réglages générés et conserve les arguments et l’environnement de lancement d’origine si un argument correspond exactement à une commande ou à un alias de Remote Control (`remote-control`, `rc`, `bridge`, `remote` ou `sync`), y compris une valeur d’option ou un argument après `--`.
 
 Trois états de configuration :
 
@@ -655,8 +692,8 @@ Le proxy traduit chaque requête Anthropic Messages API au format Codex Response
 
 | Entrée Messages | Sortie Responses |
 | --- | --- |
-| Niveau supérieur `system` | `instructions` (blocs de texte joints par `\n\n`) |
-| `messages[].role: "system"` | Également plié en `instructions` |
+| Niveau supérieur `system` | `instructions` (blocs de texte joints par `\n\n`). Pour GPT-6.2 Sol/Astra et GPT-6.3 Astra via la connexion Codex, envoyé comme premier message `developer` afin d'être mis en cache |
+| `messages[].role: "system"` | Traduits en messages `developer` à leur position d'origine |
 | Texte/image utilisateur | `input_text` / `input_image` (base64 → données URL) |
 | Texte assistant | `output_text` |
 | Assistant `tool_use` | `function_call` (`input` → JSON-stringifié `arguments`) |
@@ -762,8 +799,7 @@ dans votre shell. `ocx claude` s'abstient délibérément de définir `ANTHROPIC
 supprimez-la de l'environnement. `ocx claude` injecte `ANTHROPIC_BASE_URL`, la découverte, le contexte automatique et les modèles configurés, mais jamais `ANTHROPIC_API_KEY`.
 
 **Les modèles ne s'affichent pas dans le sélecteur de modèles** — Vérifiez que `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` est bien
-défini (automatique avec `ocx claude`). Exécutez `ocx claude` pour actualiser le cache des modèles de la passerelle dans
-`~/.claude/cache/gateway-models.json`. Vérifiez que `claudeCode.enabled` n'est pas `false`.
+défini (automatique avec `ocx claude`). Si vous souhaitez utiliser la passerelle, activez d'abord Messages sur la page API (`apiSurfaces.messages.enabled`) et vérifiez que le routage Claude est activé (`claudeCode.enabled` n'est pas `false`). Pour la liste des modèles, un réglage explicite de Messages est prioritaire. S'il est absent, le comportement hérité s'applique : la liste est activée sauf si `claudeCode.enabled` vaut `false`. `claudeCode.enabled` contrôle le routage indépendamment. Exécutez ensuite `ocx claude` pour actualiser le cache dans `~/.claude/cache/gateway-models.json`.
 
 **Environnement obsolète après un changement de port** — Si le port du proxy a changé, les anciens shells peuvent conserver
 une valeur `ANTHROPIC_BASE_URL` obsolète. Ouvrez un nouveau terminal ou réexécutez `ocx claude`.

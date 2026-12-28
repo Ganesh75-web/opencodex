@@ -1,6 +1,11 @@
+import { createHash } from "node:crypto";
+import type { SavedKeyUsage } from "../../usage/saved-totals";
+import { isPassiveRead } from "../../lib/passive-read";
+import { readUsageApiKeyRollupGroups } from "../../usage/filter-index";
 import {
   currentUsageLogRevision,
   usageLogIdentityKey,
+  usageLogRevisionKey,
   type PersistedUsageEntry,
 } from "../../usage/log";
 import { scanUsageLedgerCooperatively } from "../../usage/ledger-scanner";
@@ -35,6 +40,7 @@ export interface ApiKeyUsageSnapshot {
 export interface ApiKeyUsageAccumulator {
   add(entry: PersistedUsageEntry): void;
   snapshot(): ApiKeyUsageSnapshot;
+  readonly oldestRecent: number | null;
 }
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -91,8 +97,10 @@ export function createApiKeyUsageAccumulator(
   const totals = new Map<string, { requests7d: number; totalRequests: number; lastUsedAt?: string }>();
   let attributionSince: number | undefined;
   const cutoff = now - SEVEN_DAYS_MS;
+  let oldestRecent: number | null = null;
 
   return {
+    get oldestRecent() { return oldestRecent; },
     add(entry) {
       if (!entry.admissionKind) return;
       const timestamp = usableTimestamp(entry.timestamp);
@@ -106,7 +114,10 @@ export function createApiKeyUsageAccumulator(
       // counts toward the total; only the time-based fields are skipped.
       bucket.totalRequests += 1;
       if (timestamp !== null) {
-        if (timestamp >= cutoff) bucket.requests7d += 1;
+        if (timestamp >= cutoff) {
+          bucket.requests7d += 1;
+          if (oldestRecent === null || timestamp < oldestRecent) oldestRecent = timestamp;
+        }
         const iso = new Date(timestamp).toISOString();
         if (!bucket.lastUsedAt || iso > bucket.lastUsedAt) bucket.lastUsedAt = iso;
       }
@@ -136,7 +147,13 @@ export function createApiKeyUsageAccumulator(
  * create/rename/delete. The compact rollup is a handful of counters per key, so
  * caching it costs nothing; a new row changes the revision and invalidates it.
  */
-let rollupCache: { revisionKey: string; expiresAt: number; lastSeenSize?: number; snapshot: ApiKeyUsageSnapshot } | null = null;
+let rollupCache: {
+  revisionKey: string;
+  expiresAt: number;
+  lastSeenSize?: number;
+  snapshot: ApiKeyUsageSnapshot;
+  restored?: { revision: string; countedAt: number; oldestRecent: number | null };
+} | null = null;
 const rollupFlights = new Map<string, Promise<ApiKeyUsageSnapshot>>();
 
 /**
@@ -206,6 +223,31 @@ export function cacheApiKeyUsageFromRollup(
   return snapshot;
 }
 
+export function keyUsageConfig(ids: string[], maxReadBytes?: number): string {
+  return createHash("sha256").update(JSON.stringify([ids, maxReadBytes])).digest("hex");
+}
+
+/** The first request to age out ends the proof. Never renew these counts across an append or clock rollback. */
+export function restoreApiKeyUsage(
+  saved: SavedKeyUsage, ids: string[], maxReadBytes: number | undefined,
+  identity: string, revision: string, incomplete: boolean,
+): void {
+  if (saved.config !== keyUsageConfig(ids, maxReadBytes)) return;
+  const unique = [...new Set(ids)];
+  if (unique.length !== saved.counts.length) return;
+  const { countedAt, oldestRecent, attributionSince } = saved;
+  rollupCache = {
+    revisionKey: `${identity}|${JSON.stringify([ids, maxReadBytes])}`,
+    expiresAt: Date.now() + ROLLUP_CACHE_TTL_MS,
+    restored: { revision, countedAt, oldestRecent },
+    snapshot: {
+      rollup: new Map(unique.map((id, index) => [id, saved.counts[index]!])),
+      ...(attributionSince ? { attributionSince } : {}),
+      ...(incomplete ? { usageIncomplete: true, usageIncompleteReason: "oversized_rows" } : {}),
+    },
+  };
+}
+
 export async function readApiKeyUsageRollup(configuredIds: string[], maxReadBytes?: number): Promise<ApiKeyUsageSnapshot> {
   // JSON rather than a joined string: ids are only validated as non-empty
   // strings, so `["a\0b","c"]` and `["a","b\0c"]` join to the same value and one
@@ -217,13 +259,33 @@ export async function readApiKeyUsageRollup(configuredIds: string[], maxReadByte
     const observedKey = `${usageLogIdentityKey(observed)}|${idsKey}`;
     const observedSize = observed?.size ?? 0;
     if (rollupCache?.revisionKey === observedKey && now < rollupCache.expiresAt && observedSize >= (rollupCache.lastSeenSize ?? 0)) {
-      return rollupCache.snapshot;
+      const saved = rollupCache.restored;
+      if (!saved || (saved.revision === usageLogRevisionKey(observed) && now >= saved.countedAt
+        && (saved.oldestRecent === null || saved.oldestRecent >= now - SEVEN_DAYS_MS))) return rollupCache.snapshot;
     }
 
     const existing = rollupFlights.get(idsKey);
     if (existing) return await existing;
 
     const flight = (async (): Promise<ApiKeyUsageSnapshot> => {
+      const grouped = isPassiveRead() ? null : await readUsageApiKeyRollupGroups(configuredIds, now - SEVEN_DAYS_MS);
+      if (grouped) {
+        const counts = new Map<string, number>();
+        for (const id of configuredIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+        const groups = new Map(grouped.groups.map(group => [group.apiKeyId, group]));
+        const rollup = new Map<string, ApiKeyUsage>();
+        for (const id of configuredIds) {
+          const group = groups.get(id);
+          rollup.set(id, counts.get(id)! > 1 ? { ambiguous: true } : {
+            requests7d: group?.requests7d ?? 0, totalRequests: group?.totalRequests ?? 0,
+            ...(group?.lastUsedAt != null ? { lastUsedAt: new Date(group.lastUsedAt).toISOString() } : {}),
+          });
+        }
+        return cacheApiKeyUsageFromRollup({ rollup,
+          ...(grouped.attributionSince !== null ? { attributionSince: new Date(grouped.attributionSince).toISOString() } : {}),
+          ...(grouped.snapshot.oversizedRows > 0 ? { usageIncomplete: true as const, usageIncompleteReason: "oversized_rows" as const } : {}),
+        }, configuredIds, usageLogIdentityKey(grouped.snapshot.revision), grouped.snapshot.revision?.size ?? 0, maxReadBytes, Date.now());
+      }
       const accumulator = createApiKeyUsageAccumulator(configuredIds, now);
       const scan = await scanUsageLedgerCooperatively({ onEntry: entry => accumulator.add(entry) });
       return cacheApiKeyUsageFromRollup(
@@ -235,7 +297,7 @@ export async function readApiKeyUsageRollup(configuredIds: string[], maxReadByte
         usageLogIdentityKey(scan.revision),
         scan.revision?.size ?? 0,
         maxReadBytes,
-        now,
+        Date.now(),
       );
     })();
     rollupFlights.set(idsKey, flight);

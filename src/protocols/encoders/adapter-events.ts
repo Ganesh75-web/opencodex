@@ -1,3 +1,4 @@
+import type { OcxProviderOpaqueToolCallMetadata } from "../../types";
 import { markProxyError, isProxyError } from "../../lib/client-error-body";
 /**
  * AdapterEvent -> client wire, without the internal Responses SSE (PF-09).
@@ -90,7 +91,7 @@ export interface EncodedTerminal {
 }
 
 const encoderTransportFailures = new WeakSet<object>();
-const originalErrorEvidence = new WeakMap<object, { status?: number; type?: string; code?: string; message: string }>();
+const originalErrorEvidence = new WeakMap<object, { status?: number; type?: string; code?: string; message: string; retryable?: boolean }>();
 /** Original adapter fields for a client writer; terminal classification stays independent. */
 export function encoderOriginalErrorEvidence(terminal: EncodedTerminal) {
   return originalErrorEvidence.get(terminal);
@@ -131,7 +132,7 @@ export interface ClientWireWriter {
   toolStart(call: ClientToolCall): void;
   toolArgsDelta(itemId: string, delta: string): void;
   toolArgsDone(itemId: string, args: string): void;
-  toolDone(call: ClientToolCall & { arguments: string; status: "completed" | "incomplete" }): void;
+  toolDone(call: ClientToolCall & { arguments: string; status: "completed" | "incomplete"; providerMetadata?: OcxProviderOpaqueToolCallMetadata }): void;
   webSearchDone(search: ClientWebSearch): void;
   terminal(terminal: EncodedTerminal): void;
   overflow(): void;
@@ -154,6 +155,7 @@ export interface ClientEncodeHooks {
 
 export interface AdapterEventEncodeOptions {
   translatorBudget: TranslatorBudget;
+  proxyErrorContext?: object;
   hideThinkingSummary?: boolean;
   /** Chat client delivery only, independent of upstream thinking/summary configuration. */
   chatRawReasoningVisible?: boolean;
@@ -180,7 +182,7 @@ export interface AdapterEventEncodeOptions {
   };
 }
 
-type OpenToolCall = ClientToolCall & { args: string; argsBytes: number; namespace?: string };
+type OpenToolCall = ClientToolCall & { args: string; argsBytes: number; namespace?: string; providerMetadata?: OcxProviderOpaqueToolCallMetadata };
 
 /** Drive `events` through `writer` as a pull-based byte stream. */
 export function encodeAdapterEventStream(
@@ -421,6 +423,7 @@ export function encodeAdapterEventStream(
       itemId: call.itemId, callId: call.callId, name: call.name, kind: call.kind,
       arguments: call.kind === "function" ? argsStr : call.args,
       status: "completed",
+      ...(call.providerMetadata ? { providerMetadata: call.providerMetadata } : {}),
     });
     budget.closeCall(call.callId);
     currentToolCall = null;
@@ -687,7 +690,7 @@ export function encodeAdapterEventStream(
             const itemId = `${toolSearch ? "tsc" : freeform ? "ctc" : "fc"}_${uuid()}`;
             const call: ClientToolCall = { itemId, callId: event.id, name, kind };
             writer.toolStart(call);
-            currentToolCall = { ...call, args: "", argsBytes: 0, ...(mapped ? { namespace: mapped.namespace } : {}) };
+            currentToolCall = { ...call, args: "", argsBytes: 0, ...(mapped ? { namespace: mapped.namespace } : {}), ...(event.providerMetadata ? { providerMetadata: event.providerMetadata } : {}) };
             budget.openCall(event.id);
             break;
           }
@@ -799,7 +802,7 @@ export function encodeAdapterEventStream(
             flushHiddenRawReasoning();
             if (currentToolCall) failCurrentToolCall();
             if (currentWebSearch) closeCurrentWebSearch("failed", []);
-            const failure = adapterFailureFromEvent(event);
+            const failure = adapterFailureFromEvent(event, options.proxyErrorContext);
             const retryable = isCyberPolicyCode(failure.error.code) ? false : event.retryable;
             terminal = {
               status: "failed",
@@ -811,7 +814,7 @@ export function encodeAdapterEventStream(
               reportUsage: event.usage !== undefined,
               durable: true,
             };
-            originalErrorEvidence.set(terminal, { status: event.status, type: event.errorType, code: event.code, message: event.message });
+            originalErrorEvidence.set(terminal, { status: event.status, type: event.errorType, code: event.code, message: event.message, retryable: event.retryable });
             break;
           }
           default:

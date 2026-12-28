@@ -11,6 +11,7 @@ import { readUsageEntries, resetUsageReadCacheForTests } from "../../src/usage/l
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { managementFetch } from "../helpers/management-auth";
 
 const enc = new TextEncoder();
 const originalFetch = globalThis.fetch;
@@ -21,6 +22,7 @@ let previousRegion: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 
 beforeEach(() => {
+  clearRequestLogsForTests();
   previousOpenCodexHome = process.env.OPENCODEX_HOME;
   previousRegion = process.env.KIRO_REGION;
   isolatedCodexHome = installIsolatedCodexHome("ocx-kiro-completion-codex-");
@@ -90,7 +92,7 @@ function kiroConfig(baseUrl: string): OcxConfig {
   } as OcxConfig;
 }
 
-function scriptedKiroUpstream(attempts: Uint8Array[][]) {
+function scriptedKiroUpstream(attempts: Array<Uint8Array[] | Response>) {
   const requests: Array<Record<string, any>> = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -99,6 +101,7 @@ function scriptedKiroUpstream(attempts: Uint8Array[][]) {
       requests.push(await req.json() as Record<string, any>);
       const frames = attempts.shift();
       if (!frames) return new Response("unexpected extra Kiro attempt", { status: 500 });
+      if (frames instanceof Response) return frames;
       return new Response(streamOf(frames), {
         headers: { "content-type": "application/vnd.amazon.eventstream" },
       });
@@ -131,6 +134,164 @@ function anthropicEvents(sse: string): Array<{ name: string; data: Record<string
 }
 
 describe("Kiro completion through public server endpoints", () => {
+  test.each([
+    ["first missing", undefined, 0.04582331509121062],
+    ["retry missing", 0.04582331509121062, undefined],
+  ])("incomplete credit metering remains unavailable through persistence and API: %s", async (_label, first, second) => {
+    const meter = (value: number | undefined) => value === undefined ? [] : [eventFrame("meteringEvent", { unit: "credit", usage: value })];
+    const upstream = scriptedKiroUpstream([
+      [textFrame("Checking."), ...meter(first)],
+      [...completionFrames("Done."), ...meter(second)],
+    ]);
+    const config = kiroConfig(upstream.server.url.toString());
+    config.providers!["kiro-test"]!.creditPriceUsd = 1;
+    saveConfig(config);
+    const proxy = startServer(0);
+    try {
+      const response = await originalFetch(new URL("/v1/responses", proxy.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "kiro-test/gpt-5.6-sol", input: "Inspect", stream: true,
+          tools: [{ type: "function", name: "bash", parameters: { type: "object" } }] }),
+      });
+      expect(response.status).toBe(200);
+      expect(responseEvents(await response.text()).map(event => event.name)).toContain("response.completed");
+      expect(upstream.requests).toHaveLength(2);
+      const log = getRequestLogEntries().find(entry => entry.provider === "kiro-test");
+      const api = await managementFetch(new URL("/api/logs?tail=20", proxy.url));
+      expect(api.status).toBe(200);
+      const body = await api.json() as { logs: Array<{ requestId: string; displayMetrics: { cost: { kind: string } } }> };
+      expect(body.logs.find(row => row.requestId === log?.requestId)?.displayMetrics.cost.kind).toBe("unavailable");
+      expect(log?.usage?.providerCredits).toBe(-1);
+      resetUsageReadCacheForTests();
+      const persisted = readUsageEntries().find(entry => entry.requestId === log?.requestId);
+      expect(persisted?.usage?.providerCredits).toBe(-1);
+    } finally {
+      await proxy.stop(true);
+      upstream.server.stop(true);
+    }
+  });
+  test.each([1, 2])("a reset replay before physical send %i settles leaves credit evidence incomplete", async resetSend => {
+    const upstream = scriptedKiroUpstream([
+      [textFrame("Checking."), eventFrame("meteringEvent", { unit: "credit", usage: 2 })],
+      [...completionFrames("Ready."), eventFrame("meteringEvent", { unit: "credit", usage: 3 })],
+    ]);
+    saveConfig(kiroConfig(upstream.server.url.toString()));
+    let sends = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith(upstream.server.url.toString()) && ++sends === resetSend) {
+        throw Object.assign(new Error("synthetic connection reset"), { code: "ECONNRESET" });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const proxy = startServer(0);
+    try {
+      const response = await originalFetch(new URL("/v1/responses", proxy.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "kiro-test/gpt-5.6-sol", input: "Inspect", stream: true,
+          tools: [{ type: "function", name: "bash", parameters: { type: "object" } }] }),
+      });
+      expect(responseEvents(await response.text()).map(event => event.name)).toContain("response.completed");
+      expect(sends).toBe(3);
+      expect(upstream.requests).toHaveLength(2);
+      const log = getRequestLogEntries().find(entry => entry.provider === "kiro-test");
+      expect(log?.usage?.providerCredits).toBe(-1);
+    } finally {
+      await proxy.stop(true);
+      upstream.server.stop(true);
+    }
+  });
+
+  test("a dispatched retry network failure leaves credit cost unavailable", async () => {
+    const upstream = scriptedKiroUpstream([[textFrame("Checking."), eventFrame("meteringEvent", { unit: "credit", usage: 2 })]]);
+    const config = kiroConfig(upstream.server.url.toString());
+    config.providers!["kiro-test"]!.creditPriceUsd = 1;
+    saveConfig(config);
+    let sends = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith(upstream.server.url.toString()) && ++sends > 1) throw new Error("synthetic network failure");
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    const proxy = startServer(0);
+    try {
+      const response = await originalFetch(new URL("/v1/responses", proxy.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "kiro-test/gpt-5.6-sol", input: "Inspect", stream: true,
+          tools: [{ type: "function", name: "bash", parameters: { type: "object" } }] }),
+      });
+      await response.text();
+      expect(sends).toBe(2);
+      const log = getRequestLogEntries().find(entry => entry.provider === "kiro-test");
+      resetUsageReadCacheForTests();
+      expect(readUsageEntries().find(entry => entry.requestId === log?.requestId)?.usage?.providerCredits).toBe(-1);
+      const api = await managementFetch(new URL("/api/logs?tail=20", proxy.url));
+      const body = await api.json() as { logs: Array<{ requestId: string; displayMetrics: { cost: { kind: string } } }> };
+      expect(body.logs.find(row => row.requestId === log?.requestId)?.displayMetrics.cost.kind).toBe("unavailable");
+    } finally {
+      await proxy.stop(true);
+      upstream.server.stop(true);
+    }
+  });
+  test("HTTP failure on the retry keeps credit metering incomplete through persistence and API", async () => {
+    const upstream = scriptedKiroUpstream([
+      [textFrame("Checking."), eventFrame("meteringEvent", { unit: "credit", usage: 2 })],
+      new Response("synthetic upstream failure", { status: 500 }),
+    ]);
+    const config = kiroConfig(upstream.server.url.toString());
+    config.providers!["kiro-test"]!.creditPriceUsd = 1;
+    saveConfig(config);
+    const proxy = startServer(0);
+    try {
+      const response = await originalFetch(new URL("/v1/responses", proxy.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "kiro-test/gpt-5.6-sol", input: "Inspect", stream: true,
+          tools: [{ type: "function", name: "bash", parameters: { type: "object" } }] }),
+      });
+      await response.text();
+      expect(upstream.requests).toHaveLength(2);
+      const log = getRequestLogEntries().find(entry => entry.provider === "kiro-test");
+      resetUsageReadCacheForTests();
+      expect(readUsageEntries().find(entry => entry.requestId === log?.requestId)?.usage?.providerCredits).toBe(-1);
+      const api = await managementFetch(new URL("/api/logs?tail=20", proxy.url));
+      const body = await api.json() as { logs: Array<{ requestId: string; displayMetrics: { cost: { kind: string } } }> };
+      expect(body.logs.find(row => row.requestId === log?.requestId)?.displayMetrics.cost.kind).toBe("unavailable");
+    } finally {
+      await proxy.stop(true);
+      upstream.server.stop(true);
+    }
+  });
+  test.each([[0, 0, 0], [0.04582331509121062, 0, 0.04582331509121062], [0, 0.01, 0.01]])(
+    "explicit credit readings %s + %s persist as %s", async (first, second, expected) => {
+      const upstream = scriptedKiroUpstream([
+        [textFrame("Checking."), eventFrame("meteringEvent", { unit: "credit", usage: first })],
+        [...completionFrames("Done."), eventFrame("meteringEvent", { unit: "credit", usage: second })],
+      ]);
+      const config = kiroConfig(upstream.server.url.toString());
+      config.providers!["kiro-test"]!.creditPriceUsd = 1;
+      saveConfig(config);
+      const proxy = startServer(0);
+      try {
+        const response = await originalFetch(new URL("/v1/responses", proxy.url), {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "kiro-test/gpt-5.6-sol", input: "Inspect", stream: true,
+            tools: [{ type: "function", name: "bash", parameters: { type: "object" } }] }),
+        });
+        expect(response.status).toBe(200);
+        await response.text();
+        expect(upstream.requests).toHaveLength(2);
+        const log = getRequestLogEntries().find(entry => entry.provider === "kiro-test");
+        resetUsageReadCacheForTests();
+        expect(readUsageEntries().find(entry => entry.requestId === log?.requestId)?.usage?.providerCredits).toBe(expected);
+        const api = await managementFetch(new URL("/api/logs?tail=20", proxy.url));
+        const body = await api.json() as { logs: Array<{ requestId: string; displayMetrics: { cost: { kind: string; estimate: { cost: { total: number } } } } }> };
+        const cost = body.logs.find(row => row.requestId === log?.requestId)?.displayMetrics.cost;
+        expect(cost?.kind).toBe("value");
+        expect(cost?.estimate.cost.total).toBe(expected);
+      } finally {
+        await proxy.stop(true);
+        upstream.server.stop(true);
+      }
+    },
+  );
   test("/v1/responses releases only the final answer after bounded validation", async () => {
     const upstream = scriptedKiroUpstream([
       [textFrame("Checking the workspace."), eventFrame("meteringEvent", { unit: "credit", usage: 0.04582331509121062 })],
@@ -644,4 +805,117 @@ describe("Kiro local terminal accounting", () => {
       }
     });
   }
+});
+
+describe("Authenticated HTTP clients routed to Kiro (#9857)", () => {
+  const apiKey = "ocx_kiro_e2e_authenticated_secret";
+
+  function authenticatedKiroConfig(baseUrl: string): OcxConfig {
+    return {
+      ...kiroConfig(baseUrl),
+      apiKeys: [
+        { id: "kiro-e2e-key", name: "kiro-e2e", key: apiKey, createdAt: "2026-07-31T00:00:00.000Z" },
+      ],
+    };
+  }
+
+  test("authenticated /v1/messages tool-less and tool-enabled retry turns succeed without DataCloneError", async () => {
+    const upstream = scriptedKiroUpstream([
+      [textFrame("pong")],
+      [textFrame("Checking with auth.")],
+      completionFrames("Verified with auth."),
+    ]);
+    saveConfig(authenticatedKiroConfig(upstream.server.url.toString()));
+    const proxy = startServer(0);
+    try {
+      const ping = await originalFetch(new URL("/v1/messages", proxy.url), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "anthropic-version": "2023-06-01",
+          "x-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          model: "kiro-test/gpt-5.6-sol",
+          max_tokens: 32,
+          messages: [{ role: "user", content: "ping" }],
+        }),
+      });
+      expect(ping.status).toBe(200);
+      const pingBody = await ping.json() as { content: Array<{ type: string; text?: string }> };
+      expect(pingBody.content).toEqual([{ type: "text", text: "pong" }]);
+
+      const withTools = await originalFetch(new URL("/v1/messages", proxy.url), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "anthropic-version": "2023-06-01",
+          "x-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          model: "kiro-test/gpt-5.6-sol",
+          max_tokens: 128,
+          stream: true,
+          messages: [{ role: "user", content: "Inspect with tools" }],
+          tools: [{ name: "bash", description: "Run a command", input_schema: { type: "object" } }],
+        }),
+      });
+      expect(withTools.status).toBe(200);
+      const deltas = anthropicEvents(await withTools.text())
+        .filter(event => event.name === "content_block_delta" && event.data.delta?.type === "text_delta")
+        .map(event => event.data.delta.text);
+      expect(deltas).toEqual(["Verified with auth."]);
+      expect(upstream.requests).toHaveLength(3);
+    } finally {
+      await proxy.stop(true);
+      upstream.server.stop(true);
+    }
+  });
+
+  test("authenticated /v1/chat/completions and /v1/responses retry turns succeed without DataCloneError", async () => {
+    const upstream = scriptedKiroUpstream([
+      [textFrame("chat pong")],
+      [textFrame("Inspecting responses turn.")],
+      completionFrames("Responses turn verified."),
+    ]);
+    saveConfig(authenticatedKiroConfig(upstream.server.url.toString()));
+    const proxy = startServer(0);
+    try {
+      const chat = await originalFetch(new URL("/v1/chat/completions", proxy.url), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "kiro-test/gpt-5.6-sol",
+          messages: [{ role: "user", content: "ping" }],
+        }),
+      });
+      expect(chat.status).toBe(200);
+      const chatBody = await chat.json() as { choices: Array<{ message: { content: string } }> };
+      expect(chatBody.choices[0]?.message.content).toBe("chat pong");
+
+      const responses = await originalFetch(new URL("/v1/responses", proxy.url), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "kiro-test/gpt-5.6-sol",
+          input: "Inspect authenticated Responses turn",
+          stream: true,
+          tools: [{ type: "function", name: "bash", description: "Run a command", parameters: { type: "object" } }],
+        }),
+      });
+      expect(responses.status).toBe(200);
+      const events = responseEvents(await responses.text());
+      expect(events.at(-1)?.name).toBe("response.completed");
+      expect(upstream.requests).toHaveLength(3);
+    } finally {
+      await proxy.stop(true);
+      upstream.server.stop(true);
+    }
+  });
 });

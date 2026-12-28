@@ -10,6 +10,8 @@ import {
   discardCachedAgentTaskRecovery,
   resetAgentTaskRecoveryCache,
   resolveCachedAgentTaskRecoveryWithResult,
+  waitForRecoveryFlight,
+  type RecoveryFlight,
   type AgentTaskRecoveryResolution,
   type AgentTaskRecoveryResolutionFailureReason,
 } from "./agent-task-recovery-cache";
@@ -59,6 +61,22 @@ export type AgentTaskRecoveryFailureReason =
 export type AgentTaskRecoveryResult =
   | { readonly recovered: true }
   | { readonly recovered: false; readonly reason: AgentTaskRecoveryFailureReason };
+
+interface RecoverySend {
+  model: string;
+  status: number | undefined;
+  durationMs: number;
+  usage: unknown;
+}
+
+interface AgentTaskRecoveryContext {
+  parentThreadId?: string | null;
+  abortSignal?: AbortSignal;
+  /** The request's own recovery, kept across policy candidates. Read only when a task needs it. */
+  requestRecovery?: () => RequestTaskRecovery | undefined;
+  /** Only the caller that starts a flight observes its sends. */
+  onSend?: (send: RecoverySend) => void;
+}
 
 export function agentTaskRecoveryConfig(config: OcxConfig): AgentTaskRecoveryOptions | null {
   const raw = config.agentTaskRecovery;
@@ -240,6 +258,8 @@ function injectAssignment(input: unknown, envelope: AgentEnvelope, assignment: s
 interface RecoveryAdmission {
   headers: Headers;
   cacheScope: string;
+  /** Asked again before every send: the login can expire while a retry waits. */
+  live: () => boolean;
 }
 
 function isNativeChatGptAccessToken(token: string): boolean {
@@ -302,10 +322,61 @@ function recoveryAdmission(req: Request, config: OcxConfig): RecoveryAdmission |
     .update("\0")
     .update(explicitAccountId)
     .digest("hex");
-  return { headers, cacheScope };
+  return { headers, cacheScope, live: () => isNativeChatGptAccessToken(token) };
+}
+
+declare const requestTaskRecoveryBrand: unique symbol;
+/**
+ * One request's right to have its own encrypted tasks read, kept while policy candidates change (#10082).
+ * The next candidate's request carries no ChatGPT login, so it cannot prove that right itself. The
+ * handle is an empty object: login, tasks and text sit in a map only this module can reach, so
+ * nothing else can read, print or serialize them.
+ */
+export interface RequestTaskRecovery { readonly [requestTaskRecoveryBrand]: true }
+
+interface RequestTaskRecoveryState {
+  req: Request;
+  /** The tasks of the original body, bound to account and parent thread. Every other task is refused. */
+  tasks: ReadonlySet<string>;
+  /** Tasks of the history that a candidate found in the shared cache, which may drop them before the next one. */
+  texts: Map<string, string>;
+  /** The one recovery of this request. Its failure is kept as well, so no candidate sends it again. */
+  recovery?: { task: string; flight: RecoveryFlight };
+}
+const REQUEST_RECOVERIES = new WeakMap<RequestTaskRecovery, RequestTaskRecoveryState>();
+
+/** `input` is the original one, before any recovery put readable text into it. */
+export function openRequestTaskRecovery(req: Request, input: unknown, config: OcxConfig): RequestTaskRecovery {
+  const tasks = new Set<string>();
+  const parentThreadId = req.headers.get("x-codex-parent-thread-id")?.trim() ?? null;
+  if (Array.isArray(input)) for (const item of input) {
+    const admitted = admittedRecovery(req, [item], config, parentThreadId);
+    if (admitted.admitted) tasks.add(admitted.recovery.cacheKey);
+  }
+  const handle = Object.freeze({}) as RequestTaskRecovery;
+  REQUEST_RECOVERIES.set(handle, { req, tasks, texts: new Map() });
+  return handle;
+}
+
+/** The settled flight stays with the request, so its result, also a failure, answers every later candidate. */
+function startRequestRecovery(resolve: (signal: AbortSignal) => Promise<AgentTaskRecoveryResolution>): RecoveryFlight {
+  const controller = new AbortController();
+  const flight: RecoveryFlight = { controller, promise: resolve(controller.signal), waiters: 0, settled: false };
+  flight.promise = flight.promise.finally(() => { flight.settled = true; });
+  return flight;
+}
+
+/** End of the request. A recovery still running is stopped and can no longer hand its text to anyone. */
+export function releaseRequestTaskRecovery(handle: RequestTaskRecovery): void {
+  const state = REQUEST_RECOVERIES.get(handle);
+  state?.texts.clear();
+  state?.recovery?.flight.controller.abort(new DOMException("Request ended", "AbortError"));
+  REQUEST_RECOVERIES.delete(handle);
 }
 
 interface AdmittedRecovery {
+  /** Set when the request's own recovery admitted the task. */
+  requestRecovery?: RequestTaskRecovery;
   envelope: AgentEnvelope;
   admission: RecoveryAdmission;
   cacheKey: string;
@@ -342,6 +413,27 @@ function admittedRecovery(
     ]))
     .digest("hex");
   return { admitted: true, recovery: { envelope, admission, cacheKey } };
+}
+
+/**
+ * Admission through the request's own recovery first, then through the caller's headers. The headers
+ * alone still admit a task that history expansion added, which only the first candidate can carry.
+ */
+function admittedCandidateRecovery(
+  req: Request,
+  input: unknown,
+  config: OcxConfig,
+  context: Pick<AgentTaskRecoveryContext, "parentThreadId" | "requestRecovery">,
+): RecoveryAdmissionResult {
+  const own = admittedRecovery(req, input, config, context.parentThreadId);
+  if (!own.admitted && own.reason === "unsupported_envelope") return own;
+  const requestRecovery = context.requestRecovery?.();
+  const state = requestRecovery && REQUEST_RECOVERIES.get(requestRecovery);
+  if (!state) return own;
+  // The login, its account and its expiry are checked again on the original request.
+  const kept = admittedRecovery(state.req, input, config, context.parentThreadId);
+  return kept.admitted && state.tasks.has(kept.recovery.cacheKey)
+    ? { admitted: true, recovery: { ...kept.recovery, requestRecovery } } : own;
 }
 
 function recoveryPayload(envelope: AgentEnvelope, model: string): string {
@@ -400,8 +492,9 @@ function sseDataPayloads(raw: string): string[] {
   return payloads;
 }
 
-function assignmentFromRecoverySse(raw: string, envelope: AgentEnvelope): string | null {
+function parseRecoverySse(raw: string, envelope: AgentEnvelope): { assignment: string | null; usage: unknown } {
   let assignment: string | null = null;
+  let usage: unknown;
   let completed = false;
   let terminalFailure = false;
   let conflictingAssignments = false;
@@ -419,6 +512,9 @@ function assignmentFromRecoverySse(raw: string, envelope: AgentEnvelope): string
       || event?.type === "response.incomplete"
       || event?.type === "error"
     ) terminalFailure = true;
+    if (event?.type === "response.completed" || event?.type === "response.failed" || event?.type === "response.incomplete") {
+      usage = event.response?.usage ?? usage;
+    }
     if (event?.type === "response.completed" && event.response?.status === "completed") {
       completed = true;
     }
@@ -453,9 +549,12 @@ function assignmentFromRecoverySse(raw: string, envelope: AgentEnvelope): string
       else if (assignment !== candidate) conflictingAssignments = true;
     }
   }
-  return completed && !terminalFailure && !conflictingAssignments && !malformedEvent && !invalidAssignment
-    ? assignment
-    : null;
+  return {
+    assignment: completed && !terminalFailure && !conflictingAssignments && !malformedEvent && !invalidAssignment
+      ? assignment
+      : null,
+    usage,
+  };
 }
 
 interface RecoveryAttempt {
@@ -471,19 +570,26 @@ async function attemptRecovery(
   signal: AbortSignal,
   abortSignal: AbortSignal | undefined,
   deadlineSignal: AbortSignal,
+  onSend: AgentTaskRecoveryContext["onSend"],
 ): Promise<RecoveryAttempt> {
   const terminal = (resolution: AgentTaskRecoveryResolution): RecoveryAttempt => ({
     resolution,
     retryable: false,
   });
+  const model = options.model ?? "gpt-5.6-sol";
+  const bodyPayload = recoveryPayload(envelope, model);
+  const startedAt = Date.now();
+  let status: number | undefined;
+  let usage: unknown;
   try {
     const response = await fetch(RECOVERY_ENDPOINT, {
       method: "POST",
       headers: admission.headers,
-      body: recoveryPayload(envelope, options.model ?? "gpt-5.6-sol"),
+      body: bodyPayload,
       signal,
       redirect: "error",
     });
+    status = response.status;
     if (!response.ok) {
       // A rejected or never-settling cancellation must not extend the recovery deadline.
       try { void response.body?.cancel().catch(() => undefined); } catch { /* already closed */ }
@@ -506,7 +612,9 @@ async function attemptRecovery(
     if (abortSignal?.aborted) return terminal({ recovered: false, reason: "recovery_aborted" });
     if (deadlineSignal.aborted || body.timedOut) return terminal({ recovered: false, reason: "recovery_timeout" });
     if (body.truncated || body.oversized || !body.displaySafe) return terminal({ recovered: false, reason: "recovery_invalid_output" });
-    const assignment = assignmentFromRecoverySse(body.text, envelope);
+    const result = parseRecoverySse(body.text, envelope);
+    usage = result.usage;
+    const { assignment } = result;
     return terminal(assignment === null
       ? { recovered: false, reason: "recovery_invalid_output" }
       : { recovered: true, assignment });
@@ -517,6 +625,8 @@ async function attemptRecovery(
     return decodeFailure === "invalid_utf8"
       ? terminal({ recovered: false, reason: "recovery_invalid_output" })
       : { resolution: { recovered: false, reason: "recovery_transport_error" }, retryable: true };
+  } finally {
+    onSend?.({ model, status, durationMs: Date.now() - startedAt, usage });
   }
 }
 
@@ -524,7 +634,8 @@ async function requestRecovery(
   admission: RecoveryAdmission,
   envelope: AgentEnvelope,
   options: AgentTaskRecoveryOptions,
-  abortSignal?: AbortSignal,
+  abortSignal: AbortSignal | undefined,
+  onSend: AgentTaskRecoveryContext["onSend"],
 ): Promise<AgentTaskRecoveryResolution> {
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 45_000;
@@ -543,8 +654,9 @@ async function requestRecovery(
       ? Math.max(0, Math.min(MAX_RECOVERY_RETRIES, Math.floor(options.retries!)))
       : 0;
     for (let attempt = 0; ; attempt += 1) {
+      if (!admission.live()) return { recovered: false, reason: "recovery_unavailable" };
       const { resolution, retryable, retryHeaders } = await attemptRecovery(
-        admission, envelope, options, signal, abortSignal, controller.signal,
+        admission, envelope, options, signal, abortSignal, controller.signal, onSend,
       );
       if (resolution.recovered || !retryable || attempt >= retries) return resolution;
       // Retry-After is the provider's floor, not something our backoff cap may shorten.
@@ -575,7 +687,7 @@ export async function recoverEncryptedAgentTask(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null; abortSignal?: AbortSignal } = {},
+  context: AgentTaskRecoveryContext = {},
 ): Promise<boolean> {
   return (await recoverEncryptedAgentTaskWithResult(req, input, options, config, context)).recovered;
 }
@@ -586,19 +698,27 @@ export async function recoverEncryptedAgentTaskWithResult(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null; abortSignal?: AbortSignal } = {},
+  context: AgentTaskRecoveryContext = {},
 ): Promise<AgentTaskRecoveryResult> {
   // Admission is deliberately checked before cache access. A cache hit must not
   // turn this process into a plaintext oracle for an unauthenticated caller.
-  const admitted = admittedRecovery(req, input, config, context.parentThreadId);
+  const admitted = admittedCandidateRecovery(req, input, config, context);
   if (!admitted.admitted) return { recovered: false, reason: admitted.reason };
-  const { admission, cacheKey, envelope } = admitted.recovery;
-  const result = await resolveCachedAgentTaskRecoveryWithResult(
+  const { admission, cacheKey, envelope, requestRecovery: handle } = admitted.recovery;
+  const resolve = (abortSignal: AbortSignal | undefined) => resolveCachedAgentTaskRecoveryWithResult(
     cacheKey,
     options.cacheEntries ?? 200,
-    signal => requestRecovery(admission, envelope, options, signal),
-    context.abortSignal,
+    signal => requestRecovery(admission, envelope, options, signal, context.onSend),
+    abortSignal,
   );
+  const state = handle && REQUEST_RECOVERIES.get(handle);
+  // Checked before the request's one recovery is started, not only while waiting for it.
+  if (context.abortSignal?.aborted) return { recovered: false, reason: "caller_cancelled" };
+  if (state) state.recovery ??= { task: cacheKey, flight: startRequestRecovery(resolve) };
+  if (state?.recovery && state.recovery.task !== cacheKey) return { recovered: false, reason: "recovery_unavailable" };
+  const result = await (state?.recovery
+    ? waitForRecoveryFlight(state.recovery.flight, context.abortSignal) : resolve(context.abortSignal));
+  if (handle && !REQUEST_RECOVERIES.has(handle)) return { recovered: false, reason: "caller_cancelled" };
   if (!result.recovered) {
     return {
       recovered: false,
@@ -633,7 +753,7 @@ export function resetAgentTaskRecoveryState(): void {
 /** Codex replays the original encrypted agent messages after tool calls. Reuse only an admitted cache hit. */
 export function restoreCachedEncryptedAgentTasks(
   req: Request, input: unknown, config: OcxConfig,
-  context: { parentThreadId?: string | null } = {},
+  context: Pick<AgentTaskRecoveryContext, "parentThreadId" | "requestRecovery"> = {},
 ): number {
   if (!Array.isArray(input)) return 0;
   let restored = 0;
@@ -641,10 +761,14 @@ export function restoreCachedEncryptedAgentTasks(
     if (!item || typeof item !== "object" || item.type !== "agent_message") continue;
     const single = [item];
     // Revalidates caller credentials and the exact supported agent envelope before cache access.
-    const admitted = admittedRecovery(req, single, config, context.parentThreadId);
+    const admitted = admittedCandidateRecovery(req, single, config, context);
     if (!admitted.admitted) continue;
-    const assignment = cachedAgentTaskRecovery(admitted.recovery.cacheKey);
-    if (assignment && injectAssignment(single, admitted.recovery.envelope, assignment)) restored += 1;
+    const { cacheKey, envelope, requestRecovery: handle } = admitted.recovery;
+    const texts = handle && REQUEST_RECOVERIES.get(handle)?.texts;
+    const assignment = texts?.get(cacheKey) ?? cachedAgentTaskRecovery(cacheKey);
+    if (!assignment || !injectAssignment(single, envelope, assignment)) continue;
+    texts?.set(cacheKey, assignment);
+    restored += 1;
   }
   return restored;
 }

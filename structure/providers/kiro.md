@@ -69,6 +69,8 @@ account without a formable ARN is not probed. Persisted quota and exhaustion evi
 are bound independently by observation time, reset, and login identity, never by token
 or raw account label; removal, identity change, expiry, or malformed disk degrades routing
 evidence to unknown. Initial routing reads it through `kiroAccountEvidence`.
+Display-only account quota is excluded from that evidence; an independently recorded refusal
+verdict remains separate.
 The same identity-fenced reading carries precise plan `kiroCreditsUsed` and
 `kiroCreditsLimit`; missing or expired evidence has no metric sample. The automatic
 candidate filter and account list both use `kiroAutoSelection` from
@@ -90,7 +92,11 @@ estimate window, including the static limit when any live account lacks evidence
 that have served acquire list evidence; inactive siblings may remain unknown until refusal
 rotation reaches them. The public catalog advertises only observed IDs made of plain
 characters (no `/` the router would have to decode), at most 64 across the roster; every
-observed ID still informs routing preference.
+observed ID still informs routing preference. When `liveModels: true` is configured on Kiro,
+`refreshKiroRoster` in `src/providers/kiro-model-catalog.ts` refreshes active accounts through
+`ListAvailableModels` (30-minute cadence, rejecting paginated `nextToken` replies, and persisting
+validated public model fields to `kiro-models-<identity>.json` for 24-hour cold-start fallback)
+while keeping shipped model IDs intact.
 
 `src/adapters/kiro-refusal.ts` recognizes exact `MONTHLY_REQUEST_COUNT` and
 `OVERAGE_REQUEST_LIMIT_EXCEEDED` reasons on HTTP 400/429 as account quota exhaustion, and a
@@ -106,6 +112,18 @@ It is only consulted when the adapter the failed combo leg resolved is `kiro` (s
 credential generation and login identity, independently of quota observation time. A
 completed response from that same live credential clears an older verdict after disk
 hydration. Suspension is a process-local quarantine; rate refusals use a short cooldown.
+Usage parsing counts every pool the account can still spend (#9307): an `ACTIVE` bonus in
+`usageBreakdownList[].bonuses` that has not expired, and an active free trial, add to the routed
+monthly percentage, which stays below 100 while any of their credit remains. The `Bonus credits` and
+`Free trial` windows are emitted only below 100%, because quota routing treats each custom window as
+an independent limit. An
+account is exhausted only when its plan, active bonuses and an active free trial are all spent with
+overage disabled. A pooled request (`kiroPreferAccountFailover`) still retries its own account once
+on a burst 429 whose stated delay is at most 5 seconds; it waits that delay itself, outside the
+process-wide throttle gate, so requests on other accounts do not queue behind it. A monthly or overage refusal, a longer
+delay, or a second 429 hands off to rotation without that retry.
+`tests/providers/kiro/kiro-usage-bonus.test.ts` and `tests/providers/kiro/kiro-pooled-throttle.test.ts`
+cover both halves.
 Reactive account rotation is presence-driven even when a proactive preference switch is
 off. Pre-dispatch exclusion of an already refused account requires effective proactive
 preference with the provider override taking precedence over the global setting.
@@ -133,6 +151,77 @@ Kiro's own `kiroToolName` rewrite in `src/adapters/kiro-wire.ts` is CodeWhispere
 reserves the private completion tool. Meta Muse 64-character MCP aliases live in
 `src/responses/muse-tool-name-alias.ts` and must not import that Kiro helper.
 
+## Kiro tool catalog and schema policy
+
+`convertKiroToolContext` in `src/adapters/kiro-tools.ts` builds the outbound client-tool
+catalog, and two limits apply there per request: at most `MAX_KIRO_TOOL_COUNT` (48) converted
+tools and `MAX_KIRO_TOOL_CATALOG_BYTES` (96 KB) of serialized tool JSON. Above either limit the
+catalog is sorted by `boundedCatalogPriority` — results loaded through tool search, then the
+Codex code-mode `exec` tool, then the tool-search gateway, then the rest in declaration order —
+and admitted until the next tool would not fit. The omitted tools are named in one
+`systemAdditions` notice so the model knows what it cannot call; the notice is not an error and
+the request still goes out.
+
+Each tool description is cut to 1,024 characters, or 9,216 for `gpt-5.6-sol`, with a
+surrogate-safe ellipsis. Truncation happens while each tool is converted, before the budget
+chooses entries, so the byte limit measures the truncated strings.
+
+`OCX_KIRO_TOOL_BUDGET=off` (`KIRO_TOOL_BUDGET_ENV`) and
+`OCX_KIRO_TOOL_DESCRIPTION_LIMIT=off` (`KIRO_TOOL_DESCRIPTION_LIMIT_ENV`) are operator opt-outs
+read at request-conversion time. Turning the budget off removes both limits, so the priority sort
+and the `exec` reservation have nothing to exclude: every declared tool goes on the wire in
+declaration order and no omission notice is emitted. Admission does not build or measure projected
+catalogs when the budget is off, so it performs linear work in the number of converted entries.
+An oversized catalog therefore reaches Kiro
+intact and the upstream `ValidationException` becomes the failure mode instead of a trimmed
+request. The default remains bounded because that is the shape a fresh Kiro account is measured to
+accept.
+
+Schema sanitization is chosen per model id and per keyword, not per family or transport.
+`kiroRejectedSchemaKeys(modelId)` returns `KIRO_REJECTED_SCHEMA_KEYS` for every id except those in
+`KIRO_SCHEMA_KEY_EXCEPTIONS`, which maps an id to the rejected keys minus the ones a probe measured
+it taking. An exception can only widen what a probe covered; it is never "this model accepts
+everything".
+
+PR #8451 reports an opus-4.5 probe covering every rejected keyword, so its exception is the empty
+set. Its list writes 27 items because `if/then/else` stands for three keys, which is exactly the
+29 keys of the set, while the report states that total as 28 — one fewer than the keys its list
+names. The accepted keys, not the stated count, are what the exception encodes. It reports a
+constrained tool probe on `claude-opus-5.5` and `claude-sonnet-5.5` naming `pattern` and
+`maximum`; only those two keys survive for `claude-sonnet-5.5`.
+
+`claude-opus-5.5` also keeps the twelve keys the Claude Desktop (116 tools) and Claude Code
+(25 tools) catalogs carry: `$schema`, `additionalProperties`, `pattern`, `format`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `minItems`, `maxItems`, `propertyNames`.
+Five days of production traffic with `OCX_KIRO_TOOL_BUDGET=off` sent those catalogs in full to
+this id with every key intact: 10,565
+HTTP 200 and no `ValidationException`. The other seventeen keys appear in neither catalog and
+stay stripped.
+
+The remaining Claude ids on this provider (`claude-opus-5`, `claude-opus-4.8`,
+`claude-opus-4.7`, `claude-opus-4.6`, `claude-sonnet-5`, `claude-sonnet-4.6`,
+`claude-sonnet-4.5`, `claude-sonnet-4.0`, `claude-haiku-5.5`, `claude-haiku-4.5`) were not
+probed for schema keywords and keep the full strip. The scope is deliberate: this wire already
+separates Claude models on another field — Haiku 4.5, Opus 4.5 and Sonnet 4.5 reject
+`output_config.effort` outright and the 4.6 pair rejects `xhigh` — so a family-wide promise would
+be an inference, and a wrong one surfaces as an upstream `ValidationException` for the whole
+request rather than a lost hint. The prose contract restates the original schema only when it fits
+the instruction budget; otherwise stripped constraints are absent from the model-facing
+structured-output request.
+
+Both the client-tool path and the structured-output tool (`kiroStructuredOutputSpec` in
+`src/adapters/kiro/structured-output.ts`) pass that set into `sanitizeKiroSchema`, so the two
+cannot drift. Root
+`oneOf`/`anyOf`/`allOf` flattening in `ensureRootObjectType` stays unconditional for every
+model: it is a wire requirement, not a constraint strip.
+
+The Codex tool-catalog nudge is scoped by inbound surface, not by routed model. Requests prepared
+from the Anthropic Messages wire carry `_anthropicInbound`
+(`src/server/responses/request-prepare.ts`), and `src/adapters/kiro/payload.ts` omits the nudge
+for them: its text names Codex-only concepts (code mode, neighboring-agent tool bans) that a
+Claude Code or Claude Desktop turn does not have, and every such client sends its own tool rules.
+A non-Claude model routed from that surface therefore drops the nudge too, while the same model
+keeps it on the Codex surface. Coverage: `tests/providers/kiro/kiro-tool-catalog.test.ts`.
+
 ## Kiro Responses text controls
 
 Kiro shares the Responses freeform restoration boundary in
@@ -152,7 +241,8 @@ comes from `output_config.format`) is a contract the CodeWhisperer wire has no r
 `src/adapters/kiro/structured-output.ts` emulates it with the private terminal tool
 `codex_kiro_structured_output`, reserved against client tools in `src/adapters/kiro-wire.ts`:
 
-- The tool's input schema is the caller's schema, sanitized like every Kiro tool schema. A root that
+- The tool's input schema is the caller's schema, stripped of the keywords `kiroRejectedSchemaKeys`
+  lists for that model id, exactly as a client tool schema is. A root that
   is not a plain `type: "object"` (array, scalar, root `anyOf`/`oneOf`/`allOf`/`$ref`) is wrapped
   as `{value: <schema>}` with `$defs`/`definitions` hoisted and every other local `$ref` (`#`,
   `#/items`, ...) re-pointed under `#/properties/value`, rather than flattened the way
@@ -215,7 +305,8 @@ comes from `output_config.format`) is a contract the CodeWhisperer wire has no r
   JSON, optionally in one whole-message code fence, is accepted without a retry. Prose, an empty clean response, or a tool
   input that fails validation (including truncated JSON), takes the one bounded `text_fallback` retry with a structured-output
   retry instruction, but only after a clean stop: under `MAX_TOKENS`, a content filter or an exhausted context window the stop's own terminal applies, because a retry would hit the same limit or verdict. The retry accepts JSON text only after a clean stop too. If the retry yields neither a valid call nor JSON text, including an empty or reasoning-only retry, the turn ends with a
-  non-retryable 502 `invalid_kiro_structured_output` error.
+  non-retryable 502 `invalid_kiro_structured_output` error. Messages renders this locally
+  validated failure as `overloaded_error` with the fixed provider-failure message.
 - Held prose never reaches a structured-output caller: every drain of held events drops text and
   releases only non-text events. Commentary that precedes a real client tool call is released with
   that call, as on ordinary turns.
@@ -245,7 +336,7 @@ not reached the user and asks for an already complete reply to be resubmitted un
 the completion tool, rather than telling the model to continue an existing task, which it read as
 the user's next message and answered with "no active task to continue" in place of the real answer.
 Coverage: `tests/providers/kiro/kiro-completion-retry-wording.test.ts`.
-The retry snapshots cloneable request fields without top-level runtime callbacks, leaving the original request intact.
+When `completionMode === "required"`, `buildRequest` snapshots an explicit allowlist of Kiro-consumed fields (`modelId`, `previousResponseId`, `context`, `stream`, `options`, `_kiroAuthContext`, `_providerContinuation.kiro`, `_anthropicInbound`, `_structuredOutput`, and `_structuredOutputConformance`) for the bounded retry, keeping request-scoped runtime handles (such as `_acpResumeOwner`, `_advisorGuard`, and `_compactionRetention`) out of `structuredClone` and leaving the original request intact.
 
 A turn can carry a real tool call and the private completion call together, in either order.
 The turn then continues through the real tools: the parser drops the completion call, ends the
@@ -265,7 +356,7 @@ A `metadataEvent` `stopReason` of `CONTENT_FILTERED` or `GUARDRAIL_INTERVENED` i
 Kiro attaches `stopDetails.refusal` (`category`, `explanation`) to the stop. `src/adapters/kiro-events.ts` reads it leniently, so a malformed shape drops only the details, and bounds both fields. The incomplete message carries them: `Kiro stopped with CONTENT_FILTERED, category BIO: <explanation>`. Before this, a tool-less turn (`disabled` mode carries no content when refused) fell through to the replay-safe `empty_kiro_stream`, which Claude clients saw as a retryable 502 overload. A stream with no content and no stop reason is still `empty_kiro_stream` and stays retryable.
 Coverage: `tests/providers/kiro/kiro-content-filter.test.ts` and `tests/server/server-kiro-refusal-e2e.test.ts`.
 
-`src/adapters/kiro-retry.ts` names exhausted-budget destinations only through the [bounded error-label contract](../data-planes/error-detail.md#client-error-bodies-chat); the shared constructor removes configured URL userinfo, path, query and fragment. It uses the configured executor for every generation send and may try the existing `q.{region}.amazonaws.com` host once after a canonical-host HTTP 502/503/504 before output, subject to the same send budget. Reset, 429, alternate, and completion-fallback sends wait for a pacing slot; only the first send is pre-paid. Kiro web-search turns are paced as well. A Kiro-local wrapper maps its header deadline to HTTP 504 without changing shared or Google fetch behavior; caller cancellation remains an abort. Final HTTP 5xx text is fixed for clients, and opt-in provider diagnostics carry only closed-set status and classification codes.
+`src/adapters/kiro-retry.ts` names exhausted-budget destinations only through the [bounded error-label contract](../data-planes/error-detail.md#client-error-bodies-chat); the shared constructor removes configured URL userinfo, path, query and fragment. It uses the configured executor for every generation send and may try the existing `q.{region}.amazonaws.com` host once after a canonical-host HTTP 502/503/504 before output, subject to the same send budget. Reset, 429, alternate, and completion-fallback sends wait for a pacing slot; only the first send is pre-paid. Kiro web-search turns are paced as well. A header deadline before the physical-send receipt maps to HTTP 504. A POST header deadline after the receipt maps to the [terminal replay refusal](../data-planes/replay-refusals.md). Caller cancellation remains an abort. Final HTTP 5xx text is fixed for clients, and opt-in provider diagnostics carry only closed-set status and classification codes.
 
 When a first Kiro stream needs a completion fallback, the fallback response's non-success
 body is read through the shared display-safe bounded reader with the attempt's abort signal.
@@ -290,10 +381,47 @@ on the matching `assistantResponseMessage.reasoningContent` to preserve model re
 turns; dropping it makes every turn restart without the previous turn's reasoning. Verified on
 kiro-cli 2.14.1 and 2.16.0, all three models.
 
-Native effort admission is narrower than model eligibility: luna and terra send only
-`low`, `medium`, `high`, and `max` on the native field. Their `xhigh` requests retain the
-previous emulated thinking tags because that native rung is unverified. A future shared
-effort rung does not expand this allowlist. Sol and Opus keep their existing native ladder.
+Native effort admission is narrower than model eligibility, and the narrowing lives in
+`kiroNativeEffortField` rather than in `KIRO_NATIVE_EFFORT_FIELDS` alone
+(`src/adapters/kiro/reasoning.ts`): a model can be in the field table and still send an
+individual rung on the emulated path. Luna and terra send only `low`, `medium`, `high`, and
+`max` on the native field, and their `xhigh` keeps the previous emulated thinking tags because
+that native rung is unverified. On the Claude side, `claude-opus-4.6` and `claude-sonnet-4.6`
+reject a native `xhigh` (HTTP 400 in the 2026-11-07 probe), so `KIRO_NO_XHIGH_NATIVE_MODELS`
+routes that rung to the emulated block instead.
+
+The Claude Opus and Sonnet 5.6 rows are preemptive as of 2026-12-22: Kiro had not listed
+them, and their native `output_config` effort fields mirror 5.5 without a live probe. Their
+schema-key handling retains the default restrictions; the 5.5 exceptions do not extend to 5.6.
+Sonnet 5.6 mirrors Sonnet 5.5 for the legacy `minimal` emulation path.
+
+`KIRO_NATIVE_EFFORTS` is `low`, `medium`, `high`, `xhigh`, `max`. For `minimal`
+`buildKiroPayload` throws, and the request becomes HTTP 400 `invalid_request_error` before
+anything is sent, unless `kiroEmulatesUnsupportedEffort` accepts the model. Responses includes
+the adapter detail; Messages and Chat Completions use the fixed request-rejected message.
+`minimal` is the only outside-ladder value a caller's own request can deliver: the
+Responses parser folds `ultra` to `max` for both surfaces — the Messages translator copies
+`output_config.effort` through verbatim and hands the translated body to the same parser — and
+combo resolution draws from the catalog's `low`..`max` ladder. The emulation set includes the seven
+Claude ids #8451 moved to native effort —
+`claude-opus-4.8`, `claude-opus-4.7`, `claude-opus-4.6`, `claude-sonnet-5.5`, `claude-sonnet-5`,
+`claude-sonnet-4.6`, `claude-haiku-5.5` — and they emulated every effort before the change, so
+they keep the emulated block for `minimal` instead of failing a request they used to serve.
+`claude-opus-5` and `claude-opus-5.5` are deliberately absent: they had native effort before the
+change, so `minimal` stays an error for them, as it is for the GPT models with native effort.
+
+An operator pin is applied after parsing by `applyPinnedEffort` (`src/server/effort-policy.ts`),
+so `ultra` reaches `buildKiroPayload`. For models in `KIRO_NATIVE_EFFORT_FIELDS`, the builder
+folds it to native `max` before validating and emitting the wire field. Models outside the table
+keep the emulated path: `kiroThinkingBudget` has no `ultra` entry, so the request is sent without
+a reasoning signal. Other unsupported values still fail native validation.
+`tests/providers/kiro/kiro-pinned-effort-ultra.test.ts` covers the pin forms and client surfaces.
+
+The split is operator-visible. A `minimal` request reaches the seven and Sonnet 5.6 as emulated thinking
+block with no error, while the same request to Opus 5, Opus 5.5 or a native GPT model is a 400
+`invalid_request_error` with the surface split described above. This is an enumerated fallback,
+not a general unknown-effort path: a value outside both the ladder and this set still throws. A
+future shared effort rung does not widen any of these allowlists.
 
 The two members of `reasoningContent` are not interchangeable. The wire validates the shape of the
 member rather than its content, and the signature is not base64 — its alphabet contains `.` and
@@ -339,14 +467,16 @@ Spend arrives in `meteringEvent` as **credits, not tokens**. Kiro token usage st
 unless a `metadataEvent` carries a `tokenUsage` block; no captured response did. That block is the
 only frame that yields a measured count: the parser marks the usage `upstreamReported`,
 `mergeKiroUsage` keeps the mark only when both legs of a two-leg turn have it, and
-`usageForFinalLog` (`src/usage/log.ts`) then skips the provider-wide estimated mark while
+`usageForFinalLog` (`src/usage/log-normalize.ts`) then skips the provider-wide estimated mark while
 `finalizedUsage` (`src/server/request-log.ts`) skips the local input floor. A turn without
 `tokenUsage`, a leg without it, and a count read off the bridged Responses wire all keep the
 estimated mark. The parser preserves
 `meteringEvent` unit/usage (`amount` is an alias) and optional `unitPlural`; credit readings populate
 `OcxUsage.providerCredits` independently of token metadata. The latest reading within a response
-is a snapshot; separate completion-fallback responses add their credits. Missing metering stays
-absent and measured zero stays zero. `initial-response` carries `conversationId` through the same
+is a snapshot; separate completion-fallback responses add their credits only when both report them.
+Partially observed credits use the invalid-reading sentinel and the configured credit charge is
+unavailable; both missing readings retain the legacy absent form, and measured zero stays zero. A retry failure after physical dispatch leaves credits incomplete; a failure before dispatch preserves the first reading. When either the initial or fallback transport dispatches more than once, only its final response can supply a reading, so any observed credit total remains incomplete.
+`initial-response` carries `conversationId` through the same
 validated provider-state path as `messageMetadataEvent`. Unknown event types produce opt-in
 `debugProviderDiagnostic` entries containing only the event-type length, never the raw header or payload.
 The final usage row records summed request spend across billed physical sends; sealed attempt

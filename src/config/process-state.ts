@@ -1,7 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, unlinkSync } from "node:fs";
-import { hostname } from "node:os";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalAttestationSecret } from "../lib/local-management-attestation";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
@@ -10,6 +8,7 @@ import {
   resolveTrustedWindowsSystemDirectory,
 } from "../lib/windows-elevation";
 import { atomicWriteFile } from "./atomic-write";
+import { INIT_PID_NAMESPACE_SCOPE, ownerScope, rootOverlayUpperdirFromMountinfo, samePidSpace } from "../lib/process-holder.mjs";
 import { readWindowsProcessCommandLineNative } from "./windows-process-command-line";
 import { getConfigDir, hardenConfigDir } from "./paths";
 import { registerOwnHome, unregisterOwnerRegistryHome } from "./owner-registry";
@@ -69,63 +68,24 @@ export function hasPublishedOwnershipRecords(): boolean {
  * Elsewhere the PID space is the whole machine and the host name suffices. Linux evidence that
  * cannot be read yields a per-process value that matches no other lifetime, so the self-record
  * proof fails closed.
+ *
+ * `pidNamespace` is the PID namespace, which neither of the others identifies: a host-network container
+ * shares the host's network namespace but numbers its own processes. It decides whether a recorded PID
+ * can be compared with the process holding that number here ({@link sameRuntimePidSpace}).
  */
 export interface RuntimeOwnerScope {
   host: string;
   boot?: string;
   network?: string;
   container?: string;
+  pidNamespace?: string;
 }
-
-let cachedRuntimeOwnerScope: RuntimeOwnerScope | undefined;
 
 export function runtimeOwnerScope(): RuntimeOwnerScope {
-  cachedRuntimeOwnerScope ??= computeRuntimeOwnerScope();
-  return cachedRuntimeOwnerScope;
+  return ownerScope();
 }
 
-function scopeDigest(...parts: string[]): string {
-  return createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32);
-}
-
-/**
- * The `upperdir` of the overlay mounted at `/` when it names a randomly identified writable layer
- * (a `/<64 hex>/` path segment): a container's own layer, unique across machines. The last root
- * mount wins, as it is the one visible. Any other root filesystem (bare host, btrfs/zfs/vfs drivers,
- * fuse-overlayfs, an overlay host root, containerd's sequence-numbered snapshots) yields nothing.
- */
-export function rootOverlayUpperdirFromMountinfo(mountinfo: string): string | undefined {
-  let upperdir: string | undefined;
-  for (const line of mountinfo.split("\n")) {
-    const separator = line.indexOf(" - ");
-    if (separator < 0) continue;
-    const fields = line.slice(0, separator).split(" ");
-    if (fields[4] !== "/") continue;
-    const [fstype, , superOptions = ""] = line.slice(separator + 3).split(" ");
-    const match = fstype === "overlay" ? /(?:^|,)upperdir=([^,]+)/.exec(superOptions) : null;
-    upperdir = match && /\/[0-9a-f]{64}\//.test(match[1]) ? match[1] : undefined;
-  }
-  return upperdir;
-}
-
-function readOptional(read: () => string): string | undefined {
-  try { return read(); } catch { return undefined; }
-}
-
-function computeRuntimeOwnerScope(): RuntimeOwnerScope {
-  if (process.platform !== "linux") return { host: scopeDigest(process.platform, hostname()) };
-  const boot = readOptional(() => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim());
-  const network = readOptional(() => readlinkSync("/proc/self/ns/net"));
-  const container = readOptional(() => rootOverlayUpperdirFromMountinfo(readFileSync("/proc/self/mountinfo", "utf8")) ?? "");
-  const scope: RuntimeOwnerScope = { host: scopeDigest("linux", hostname()) };
-  if (boot && /^[0-9a-f-]{36}$/.test(boot) && network && /^net:\[\d+\]$/.test(network)) {
-    scope.boot = scopeDigest("boot", boot);
-    scope.network = scopeDigest("net", network);
-  }
-  if (container) scope.container = scopeDigest("container", container);
-  if (!scope.network && !scope.container) return { host: scopeDigest("unverifiable", randomUUID()) };
-  return scope;
-}
+export { INIT_PID_NAMESPACE_SCOPE, rootOverlayUpperdirFromMountinfo };
 
 /**
  * Whether a recorded owner scope proves the record was written where this process runs. Only an
@@ -142,27 +102,61 @@ export function sameRuntimeOwnerScope(recorded: unknown, own: RuntimeOwnerScope)
     || (own.container !== undefined && record.container === own.container);
 }
 
+/**
+ * Whether a recorded owner scope proves the record's PID was issued in the PID space this process
+ * inspects, so evidence about the process now at that number speaks about the recorded owner (#9230).
+ *
+ * Elsewhere the PID space is the whole machine, and the host suffices. On Linux the PID namespace must
+ * match, and within the same boot unless it is the initial namespace: other namespace inodes repeat
+ * across boots and machines, while within one boot an equal inode is either the same namespace or one
+ * that replaced a namespace already gone, together with every process in it. A network namespace or
+ * container layer alone is not enough: a host-network container shares the host's network namespace,
+ * and a RollingUpdate's old pod is PID 1 in its own PID namespace just like this one (#8552). Records
+ * written before the field existed, and absent, malformed or partial scopes, are "no".
+ */
+export function sameRuntimePidSpace(recorded: unknown, own: RuntimeOwnerScope): boolean {
+  return samePidSpace(recorded, own);
+}
+
 export function writePid(pid: number): void {
   ensureProcessStateDir();
   publishedOwnershipRecords = true;
   atomicWriteFile(getPidPath(), String(pid));
 }
 
+export type ClientStopOwner = { nonce: string; pid: number; startTime: string };
+
 export type RuntimePortState = {
   pid: number;
   port: number;
   hostname?: string;
+  role?: string;
+  /** OS creation identity of a standalone owner, when available. */
+  startTime?: string;
   /** Absolute relaunch prefix written by runtimes that identify their serving install. */
   command?: string[];
   /** Per-process proof key; protected by the config directory and never served. */
   attestationSecret?: string;
   /** A Link runtime is draining; new and in-flight sync commits must stand down. */
   clientStopping?: true;
+  /** Parent stop: true while active, false after it finishes with this runtime still fenced. */
+  clientStopRequested?: boolean;
+  /** This stop's exact deferred-teardown nonce and OS process incarnation. */
+  clientStopOwner?: ClientStopOwner;
+  /** Stable serving Link fingerprint, or null for a native Hub client. */
+  clientLinkOwner?: string | null;
+  /**
+   * Fresh for every publication of a client runtime, including the rollback of a failed restart.
+   * A sync compares the whole record before each commit, so one captured before a restart cannot
+   * commit into the runtime that serves again afterwards (src/client/sync-runtime.ts).
+   */
+  servingGeneration?: string;
   /**
    * The owner a client runtime classified from positive evidence (src/client/runtime-restart.ts
-   * restartOwnerEvidence: desktop, service-manager or none). Absent for a bare OCX_SERVICE=1 and for
-   * runtimes older than this field; `ocx disconnect` restarts only a runtime whose record states a
-   * value it recognises. Any string is accepted here so a later value never invalidates the record.
+   * recordedRestartOwner: desktop, service-manager or none), or legacy-flag for a bare OCX_SERVICE=1
+   * (#8545). Absent for runtimes older than this field; `ocx disconnect` restarts only a runtime whose
+   * record states a proven owner, and gives the re-register advice for legacy-flag. Any string is
+   * accepted here so a later value never invalidates the record.
    */
   restartOwner?: string;
   /**
@@ -195,6 +189,8 @@ export function isValidRuntimePortState(value: unknown): value is RuntimePortSta
     && hostnameOk
     && attestationOk
     && (state.clientStopping === undefined || state.clientStopping === true)
+    && (state.clientStopRequested === undefined || (typeof state.clientStopRequested === "boolean" && state.clientStopping === true))
+    && (state.servingGeneration === undefined || (typeof state.servingGeneration === "string" && state.servingGeneration.length <= 64))
     && (state.restartOwner === undefined || (typeof state.restartOwner === "string" && state.restartOwner.length <= 64))
     && siblingOk;
 }
@@ -487,10 +483,19 @@ function readNativeWindowsCommandLine(pid: number): string | undefined {
   }
 }
 
-export function readProcessCommandLine(pid: number): string | undefined {
+/** A caller with a deadline can share its remaining time across all subprocess fallbacks. */
+export function readProcessCommandLine(pid: number, remainingMs: () => number = () => Infinity): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const run = (executable: string, args: string[], capMs: number): string | undefined => {
+    const timeout = Math.floor(Math.min(capMs, remainingMs()));
+    if (timeout <= 0) return undefined;
+    return processCommandLineExec(executable, args, {
+      encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout, windowsHide: true,
+    });
+  };
   const platform = processCommandLinePlatformForTests ?? process.platform;
   try {
+    if (remainingMs() <= 0) return undefined;
     if (platform === "linux") {
       try {
         const output = readFileSync(`/proc/${pid}/cmdline`, "utf-8");
@@ -510,9 +515,10 @@ export function readProcessCommandLine(pid: number): string | undefined {
       // the trusted fixed PowerShell binary without consulting PATH or env roots.
       const wmic = join(resolveTrustedWindowsSystemDirectory(), "wbem", "WMIC.exe");
       try {
-        const output = processCommandLineExec(wmic, [
+        const output = run(wmic, [
           "process", "where", `ProcessId=${pid}`, "get", "CommandLine", "/VALUE",
-        ], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, windowsHide: true });
+        ], 3000);
+        if (output === undefined) return undefined;
         const match = /^CommandLine=(.*)$/m.exec(output.replace(/\r/g, ""));
         const value = match?.[1]?.trim();
         if (value) return value;
@@ -523,14 +529,14 @@ export function readProcessCommandLine(pid: number): string | undefined {
       // unchanged process and turns a guarded stop into a false approval-changed.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          const output = processCommandLineExec(resolveTrustedWindowsPowerShellExe(), [
+          const output = run(resolveTrustedWindowsPowerShellExe(), [
             "-NoProfile",
             "-NoLogo",
             "-NonInteractive",
             "-Command",
             `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`,
-          ], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, windowsHide: true });
-          return output.trim() || undefined;
+          ], 3000);
+          return output?.trim() || undefined;
         } catch {
           /* timed out or CIM unavailable — try once more, then unreadable */
         }
@@ -539,12 +545,8 @@ export function readProcessCommandLine(pid: number): string | undefined {
     }
     for (const ps of ["/bin/ps", "/usr/bin/ps"]) {
       try {
-        const output = processCommandLineExec(ps, ["-p", String(pid), "-o", "command="], {
-          encoding: "utf-8",
-          stdio: ["ignore", "pipe", "ignore"],
-          timeout: 1000,
-          windowsHide: true,
-        });
+        const output = run(ps, ["-p", String(pid), "-o", "command="], 1000);
+        if (output === undefined) return undefined;
         const value = output.trim();
         if (value) return value;
       } catch {

@@ -3,6 +3,8 @@ import { useDataSurface } from "../../data-surface";
 import { DataSurfaceSkeleton } from "../../components/data-surface";
 import { useT, type TKey } from "../../i18n/shared";
 import { Notice, Switch } from "../../ui";
+import type { AdvisorDto } from "../Advisor";
+import type { AdvisorMcpClientStatusDto } from "../advisor/AdvisorClientMcpPanel";
 import ClientMark from "../../components/ClientMark";
 import { markFor } from "../../components/integration-marks";
 import IntegrationStateBadge from "./IntegrationStateBadge";
@@ -11,6 +13,7 @@ import RestoreDialog from "./RestoreDialog";
 import RaycastPlanNotice from "./RaycastPlanNotice";
 import DroidReasoningDefaultsPanel from "./DroidReasoningDefaultsPanel";
 import { RollbackHistory } from "./RollbackHistory";
+import OmoHistory from "./OmoHistory";
 import { describeRefusal } from "./refusal-copy";
 import { previewRecoveryFor, type PreviewRecovery } from "./preview-recovery";
 import {
@@ -94,6 +97,8 @@ const SEMANTICS_KEY: Record<FileIntegrationClientId, TKey> = {
   "workbuddy": "integrations.semantics.workbuddy",
   "workbuddy-ai": "integrations.semantics.workbuddyAi",
   t3code: "integrations.semantics.t3code",
+  "github-copilot-app": "integrations.semantics.githubCopilotApp",
+  "github-copilot": "integrations.semantics.githubCopilot",
 };
 
 const TAB_LABEL_KEY: Record<FileIntegrationClientId, TKey> = {
@@ -121,6 +126,8 @@ const TAB_LABEL_KEY: Record<FileIntegrationClientId, TKey> = {
   "workbuddy": "integrations.tab.workbuddy",
   "workbuddy-ai": "integrations.tab.workbuddyAi",
   t3code: "integrations.tab.t3code",
+  "github-copilot-app": "integrations.tab.githubCopilotApp",
+  "github-copilot": "integrations.tab.githubCopilot",
 };
 
 type FileIntegrationPageProps = {
@@ -157,6 +164,46 @@ function FileIntegrationControls({
     values: Record<string, string>;
   } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const isAdvisorMcpCapable = client === "workbuddy" || client === "workbuddy-ai"
+    || client === "qoder" || client === "qoder-cn" || client === "commandcode"
+    || client === "cline" || client === "opencode";
+  const fetchAdvisorMcp = useCallback(async (signal: AbortSignal): Promise<AdvisorDto | null> => {
+    try {
+      const res = await fetch(`${apiBase}/api/advisor/settings`, { signal });
+      if (!res.ok) return null;
+      return (await res.json()) as AdvisorDto;
+    } catch {
+      // Optional advisory hint: never break integration controls when offline or unmocked.
+      return null;
+    }
+  }, [apiBase]);
+  const advisorMcpResource = useDataSurface<AdvisorDto | null>(
+    `integration-advisor-mcp:${apiBase}:${client}`,
+    [apiBase, client],
+    fetchAdvisorMcp,
+    {
+      isEmpty: data => data === null,
+      enabled: active && isAdvisorMcpCapable,
+    },
+  );
+  const advisorDto = active && isAdvisorMcpCapable ? advisorMcpResource.state.data ?? null : null;
+  const visibleAdvisorMcpInfo: {
+    client: FileIntegrationClientId;
+    enabled: boolean;
+    runnable: boolean;
+    autoMountMcp: boolean;
+    mcpClients?: readonly string[] | null;
+    entry?: AdvisorMcpClientStatusDto;
+  } | null = advisorDto
+    ? {
+        client,
+        enabled: advisorDto.settings.enabled,
+        runnable: advisorDto.runnable,
+        autoMountMcp: advisorDto.settings.autoMountMcp ?? false,
+        mcpClients: advisorDto.settings.mcpClients,
+        entry: advisorDto.mcpClients?.find(item => item.clientId === client),
+      }
+    : null;
   const [restoring, setRestoring] = useState<IntegrationJournalRow | null>(null);
   /* The row awaiting delete confirmation. */
   const [deleting, setDeleting] = useState<IntegrationJournalRow | null>(null);
@@ -315,6 +362,7 @@ function FileIntegrationControls({
       });
       setPlannedMutation(null);
       if (client === "droid") setDroidReasoningDraft(null);
+      if (isAdvisorMcpCapable) void advisorMcpResource.refresh();
     } catch (error) {
       refresh();
       if (error instanceof IntegrationApiError && error.stalePlan) throw error;
@@ -439,6 +487,31 @@ function FileIntegrationControls({
 
       <p className="page-sub">{t(SEMANTICS_KEY[client])}</p>
       <p className="integration-path">{status.configPath}</p>
+      {visibleAdvisorMcpInfo?.enabled && (() => {
+        const entry = visibleAdvisorMcpInfo.entry;
+        const path = entry?.configPath ?? "";
+        const manualList = Array.isArray(visibleAdvisorMcpInfo.mcpClients) ? visibleAdvisorMcpInfo.mcpClients : null;
+        const note = entry ? t(`advisor.mcp.note.${entry.clientId}` as TKey) : "";
+        if (entry?.mounted) {
+          return (
+            <Notice tone={entry.trustStatus === "action_required" ? "warn" : "ok"}>
+              {t("advisor.mcp.routeNoticeMounted", { path })}{note ? ` ${note}` : ""}
+            </Notice>
+          );
+        }
+        if (manualList && !manualList.includes(client)) {
+          return <Notice tone="warn">{t("advisor.mcp.routeNoticeManual")}</Notice>;
+        }
+        if (visibleAdvisorMcpInfo.runnable && visibleAdvisorMcpInfo.autoMountMcp
+          && (entry?.defaultAutoMount !== false || manualList?.includes(client))) {
+          return (
+            <Notice tone="warn">
+              {t("advisor.mcp.routeNoticeWillMount", { path })}
+            </Notice>
+          );
+        }
+        return null;
+      })()}
       {status.reason === "candidate-conflict" && status.conflictPaths?.map(path => (
         <Notice key={path} tone="err">{t("integrations.status.candidateConflict", { path })}</Notice>
       ))}
@@ -473,7 +546,10 @@ function FileIntegrationControls({
         collapses all three into an empty array and the empty state followed. A
         user whose journal request failed was told they had no history.
       */}
-      {historyResource.state.showSkeleton ? (
+      {client === "omo" ? (
+        <OmoHistory apiBase={apiBase} active={active} rows={history} onDelete={setDeleting} refresh={refresh}
+          loading={historyResource.state.showSkeleton} failed={Boolean(historyResource.state.error)} />
+      ) : historyResource.state.showSkeleton ? (
         <DataSurfaceSkeleton label={t("integrations.rollback.title")} rows={2} />
       ) : historyResource.state.kind === "failed-cold" ? (
         <Notice tone="err">

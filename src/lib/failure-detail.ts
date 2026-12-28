@@ -8,6 +8,7 @@ export const FAILURE_DETAIL_CODES = [
   "header_timeout",
   "connect_timeout",
   "connect_failed",
+  "connection_reset",
   "client_closed",
   "body_stall",
   "body_overflow",
@@ -43,6 +44,7 @@ export const FAILURE_DETAIL_FINISH_REASONS = [
   "FINISH_REASON_UNSPECIFIED", "STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST",
   "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
   "IMAGE_RECITATION", "IMAGE_OTHER", "NO_IMAGE", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+  "MALFORMED_RESPONSE", "MISSING_THOUGHT_SIGNATURE",
 ] as const;
 
 export type FailureDetailFinishReason = typeof FAILURE_DETAIL_FINISH_REASONS[number];

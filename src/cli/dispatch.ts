@@ -21,11 +21,11 @@ import { printUnknownCommand } from "./help-recovery";
 import {
   HUB_GATED_SKIP_MESSAGE,
   localClientSkipMessage,
-  setIntegrationEnabled,
   shouldSyncCodexOnStart,
   type LocalClientSkipReason,
 } from "../codex/desired-state";
 import { siblingSkipMessage } from "../codex/sibling-start";
+import { setHomeIntegrationEnabled, type HomeIntegrationResult } from "../routing/home-route-capture";
 import { syncModelsToCodex } from "../codex/sync";
 import { collectOrcaCodexHomeDiagnostic } from "../codex/home";
 import { restoreNativeCodexAsync, type CodexNativeRestoreResult } from "../codex/inject";
@@ -35,6 +35,7 @@ import { normalizeUpdateChannel, runGuiUpdateWorker } from "../update/job";
 import { isJsonOption, takeFlag } from "./runtime-api";
 import { printStopSummary, type StopOutcome } from "./stop-report";
 import { parseStopApproval, type StopApproval } from "./stop-approval";
+import { resolveStopDeadlineMs, setStopDeadlineMs } from "../service/windows-stop-deadline";
 import type { ResolveArgs } from "./resolve";
 import type { ClientConnectionState } from "../client/state";
 import { OCX_NATIVE_REPLAY_RECOVERY_NOTE } from "../responses/compaction";
@@ -53,6 +54,8 @@ export interface CliDispatchDeps {
   /** Spawn a detached proxy child (stdio ignore, unref'd, provenance env). */
   spawnDetached: (argv: readonly string[]) => void;
   handleStart: () => Promise<void>;
+  /** Test seam: the pacing a refused service start waits out (src/service/start-refusal-backoff.ts). */
+  waitBeforeServiceRefusalExit?: () => Promise<unknown>;
   handleStop: (approval?: StopApproval) => Promise<StopOutcome>;
   inspectDesktopSupervision?: typeof inspectDesktopSupervision;
   handleEnsure: (options?: { existingIsSuccess?: boolean }) => Promise<boolean>;
@@ -90,6 +93,18 @@ export function selectDefaultGuiUrl(
   return `http://${guiHost}:${live?.port ?? config.port ?? 10100}`;
 }
 
+/** An unavailable route-intent file names the file to repair; the other refusals keep their reason. */
+function desiredStateRefusal(desired: Extract<HomeIntegrationResult, { ok: false }>): string {
+  return desired.reason === "unavailable" ? `Codex desired state was not saved (unavailable): ${desired.message}`
+    : `Codex desired state was not saved (${desired.reason}).`;
+}
+
+/** A service manager restarts a refused start within seconds; as a service, pace it (src/service/start-refusal-backoff.ts). */
+async function paceServiceStartRefusal(deps: CliDispatchDeps): Promise<void> {
+  if (!process.env.OCX_SERVICE) return;
+  await (deps.waitBeforeServiceRefusalExit ?? (await import("../service/start-refusal-backoff")).waitBeforeServiceRefusalExit)();
+}
+
 const commandRunners: Record<string, CommandRunner> = {
   init: async () => {
     const { runInit } = await import("./init");
@@ -103,17 +118,27 @@ const commandRunners: Record<string, CommandRunner> = {
     await reconcileClientJournalBeforeLifecycle(clientState);
     if (clientState.kind === "invalid" || clientState.kind === "mismatched") {
       console.error(`Client state is ${clientState.kind}: ${clientState.reason}`);
+      await paceServiceStartRefusal(deps);
       return 1;
     }
-    await deps.handleStart();
+    try {
+      await deps.handleStart();
+    } catch (error) {
+      if (!(await import("../service/start-refusal-backoff")).isPacedStartRefusal(error)) throw error;
+      console.error(`❌ ${error.message}`);
+      await paceServiceStartRefusal(deps);
+      return 1;
+    }
     return Number(process.exitCode ?? 0);
   },
   stop: async deps => {
     const parsed = parseStopApproval(deps.args.slice(1));
     if (!parsed.ok) {
-      console.error("Usage: ocx stop [--json [--expect-pid <pid> --expect-port <port> --expect-hostname <host> --expect-config-home <home> --expect-cli-version <version> --expect-compatibility-token <hex>]]");
+      console.error("Usage: ocx stop [--deadline-ms <ms>] [--json [--expect-pid <pid> --expect-port <port> --expect-hostname <host> --expect-config-home <home> --expect-cli-version <version> --expect-compatibility-token <hex>]]");
       return 64;
     }
+    // #7771: the Windows checked stop's deadline, from this process's start (flag, then env, then 60 s).
+    setStopDeadlineMs(resolveStopDeadlineMs(parsed.deadlineMs));
     // Downtime warning lives HERE, not in handleStop: `restart`/tray-restart callers
     // re-start the proxy immediately, so warning there would contradict the next line.
     const warning = "⚠️  Codex/Claude requests through the proxy will fail until it is restarted ('ocx start' or 'ocx service start').";
@@ -153,7 +178,10 @@ const commandRunners: Record<string, CommandRunner> = {
     if (!deps.head.resolveArgs) return 64;
     return await deps.handleResolve(deps.head.resolveArgs);
   },
+  batch: async deps => (await import("./openai-batch")).handleOpenAiBatchCommand(deps.args.slice(1)),
+  media: async deps => (await import("./media-mcp")).runMediaMcp(deps.args.slice(1)),
   message: async deps => (await import("./message-command")).runMessageCommand(deps.args.slice(1)),
+  "agy-task": async deps => (await import("./agy-task-command")).runAgyTaskCommand(deps.args.slice(1)),
   restore: async deps => {
     const restoreArgs = deps.args.slice(1);
     const restoreJson = takeFlag(restoreArgs, "--json");
@@ -174,13 +202,13 @@ const commandRunners: Record<string, CommandRunner> = {
       if (!live) {
         return emitBack(false, "No running proxy found. Run 'ocx start' — it injects opencodex automatically.", 1);
       }
-      const desired = setIntegrationEnabled("codex", true);
+      const desired = setHomeIntegrationEnabled("codex", true);
       if (!desired.ok) {
-        return emitBack(false, `Codex desired state was not saved (${desired.reason}).`, desired.reason === "conflict" ? 2 : 1);
+        return emitBack(false, desiredStateRefusal(desired), desired.reason === "conflict" ? 2 : 1);
       }
       const synced = await syncModelsToCodex(live.port);
       if (synced.status === "skipped") {
-        // `setIntegrationEnabled` above just committed ON, so a skip here is NOT the toggle and
+        // `setHomeIntegrationEnabled` above just committed ON, so a skip here is NOT the toggle and
         // is not a competing writer either — on a hub it is the role gate. Telling the operator
         // to "retry after the competing integration change finishes" sent them waiting for a
         // writer that does not exist (#4236).
@@ -201,15 +229,15 @@ const commandRunners: Record<string, CommandRunner> = {
     if (removeProviderTable && !restoreJson) {
       console.log("⚠️  Removing [model_providers.opencodex] means conversations already tagged opencodex will stop opening.");
     }
-    const desired = setIntegrationEnabled("codex", false);
+    const desired = setHomeIntegrationEnabled("codex", false);
     if (!desired.ok) {
       if (restoreJson) {
         // Machine-readable contract: every restore --json outcome emits one
         // schema-complete envelope on stdout, including pre-machinery failures.
         const { skippedRestoreEnvelope } = await import("../codex/inject");
-        console.log(JSON.stringify(skippedRestoreEnvelope(false, `Codex desired state was not saved (${desired.reason}).`)));
+        console.log(JSON.stringify(skippedRestoreEnvelope(false, desiredStateRefusal(desired))));
       } else {
-        console.error(`Codex desired state was not saved (${desired.reason}).`);
+        console.error(desiredStateRefusal(desired));
       }
       return desired.reason === "conflict" ? 2 : 1;
     }
@@ -336,7 +364,8 @@ const commandRunners: Record<string, CommandRunner> = {
       console.error("ocx doctor does not support --json yet. Run `ocx doctor` for the human report, or use `ocx status --json` and `ocx ready --json` for machine-readable health.");
       return 2;
     }
-    const { RECOVER_ZERO_BYTE_COORDINATOR_FLAG, runDoctor, doctorFailed } = await import("./doctor");
+    const { RECOVER_ZERO_BYTE_COORDINATOR_FLAG } = await import("./doctor");
+    const { runDoctor, doctorFailed } = await import("./doctor-command");
     await runDoctor(doctorArgs);
     if (!doctorArgs.includes("--fix-codex-runtime") && !doctorArgs.includes(RECOVER_ZERO_BYTE_COORDINATOR_FLAG)) {
       console.log("");
@@ -378,6 +407,7 @@ const commandRunners: Record<string, CommandRunner> = {
     // It is deliberately not `--code`: that name carries a secret value everywhere else in the
     // CLI (`ocx account login <provider> --code <value>`) and its operand is scrubbed from stderr.
     const codeMode = loginArgs.includes("--headless");
+    const acceptAntigravityRisk = loginArgs.includes("--accept-antigravity-risk");
     const positional = loginArgs.filter(arg => !arg.startsWith("--"));
     // 'ocx login codex' is the command people type first, and until now it answered with
     // the full provider wall because the Codex pool lives behind 'ocx account login'.
@@ -398,7 +428,7 @@ const commandRunners: Record<string, CommandRunner> = {
       return code ?? 1;
     }
     const { handleLogin } = await import("../oauth/login-cli");
-    await handleLogin(positional[0], {}, { codeMode });
+    await handleLogin(positional[0], {}, { codeMode, acceptAntigravityRisk });
     return 0;
   },
   logout: async deps => {
@@ -411,6 +441,8 @@ const commandRunners: Record<string, CommandRunner> = {
     return await cmdV2(deps.args.slice(1), { runtimeApi: { findLiveProxy: deps.findLiveProxy } }, async () => (await deps.findLiveProxy())?.port);
   },
   connect: async deps => {
+    const { isGatewayClientOperand, runGatewayClientFromArgs } = await import("./gateway-client-command");
+    if (isGatewayClientOperand(deps.args[1])) return await runGatewayClientFromArgs("connect", deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
     const { handleConnectCommand } = await import("./connect");
     return await handleConnectCommand(deps.args.slice(1));
   },
@@ -423,6 +455,8 @@ const commandRunners: Record<string, CommandRunner> = {
     return await runRemoteWorkspaceCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
   },
   disconnect: async deps => {
+    const { isGatewayClientOperand, runGatewayClientFromArgs } = await import("./gateway-client-command");
+    if (isGatewayClientOperand(deps.args[1])) return await runGatewayClientFromArgs("disconnect", deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
     const { handleDisconnectCommand } = await import("./connect");
     const code = await handleDisconnectCommand(deps.args.slice(1));
     // Token recovery refuses any live client runtime and leaves nothing to restart.
@@ -474,9 +508,10 @@ const commandRunners: Record<string, CommandRunner> = {
     const jsonSafeLog = cacheJson
       ? { log: (...values: unknown[]) => console.error(...values), error: (...values: unknown[]) => console.error(...values) }
       : console;
+    let restartIncomplete = false;
     // Only warn/restart when models_cache was actually rewritten from a readable catalog.
     if (invalidated.kind === "completed" && invalidated.value === "written") {
-      await handleRestartScopeAfterWrite(restartScope, jsonSafeLog);
+      restartIncomplete = (await handleRestartScopeAfterWrite(restartScope, jsonSafeLog)).restartIncomplete === true;
     } else if (!cacheJson && invalidated.kind === "completed" && invalidated.value === "desired_disabled") {
       // Only when the OFF gate itself stopped the write does OFF explain the outcome. An
       // explicit sync-cache refreshes regardless of the toggle, so an unchanged cache, a
@@ -514,8 +549,9 @@ const commandRunners: Record<string, CommandRunner> = {
     if (cacheJson) {
       console.log(JSON.stringify({
         schemaVersion: 1,
-        ok,
+        ok: ok && !restartIncomplete,
         wrote,
+        ...(restartIncomplete ? { restartIncomplete: true } : {}),
         skipped: unchanged || contended || noCatalog,
         outcome: invalidated.kind,
         // `outcome` alone cannot separate a contended lock from a hard serialization
@@ -539,7 +575,7 @@ const commandRunners: Record<string, CommandRunner> = {
     } else if (!ok) {
       console.error(`Cache refresh did not complete (${invalidated.kind}). The Codex model cache was not rewritten.`);
     }
-    return ok ? 0 : 1;
+    return ok && !restartIncomplete ? 0 : 1;
   },
   gui: async deps => {
     const { runGuiCommand } = await import("./gui");
@@ -595,6 +631,10 @@ const commandRunners: Record<string, CommandRunner> = {
     await windowsTrayCommand(deps.args.slice(1));
     return Number(process.exitCode ?? 0);
   },
+  "claude-shim": async deps => {
+    const { manageClaudeShim } = await import("../claude/command-shim");
+    return manageClaudeShim(deps.args.slice(1));
+  },
   "codex-shim": async deps => {
     const { codexShimStatus, diagnoseCodexShim, installCodexShimAsync, uninstallCodexShimAsync } = await import("../codex/shim");
     switch (deps.args[1]) {
@@ -641,6 +681,11 @@ const commandRunners: Record<string, CommandRunner> = {
     return 0;
   },
   update: async deps => {
+    // #8246: the headless Windows Desktop updater has its own grammar (including --json) and never
+    // reaches the package or orchestrated updater.
+    if (deps.args.slice(1).includes("--desktop") && !hasHelpFlag(deps.args.slice(1))) {
+      return (await import("../desktop-update/cli")).runHeadlessDesktopUpdateCommand(deps.args.slice(1));
+    }
     const { isOrchestratedUpdateArgv, parseOrchestratedChildArgs } = await import("../update/orchestrated-arguments.mjs");
     if (process.env.OCX_UPDATE_ORCHESTRATED_CHILD === "1" && deps.args.slice(1).some(arg => /^--orchestrated-(expect|result)(?:=|$)/.test(arg))) {
       const child = parseOrchestratedChildArgs(deps.args.slice(1), process.env);
@@ -709,6 +754,10 @@ const commandRunners: Record<string, CommandRunner> = {
   capabilities: async deps => {
     const { runCapabilities } = await import("./capabilities-command");
     return await runCapabilities(deps.args.slice(1));
+  },
+  skills: async deps => {
+    const { runBundledSkills } = await import("./bundled-skills");
+    return runBundledSkills(deps.args.slice(1));
   },
   health: async deps => {
     const healthArgs = deps.args.slice(1);
@@ -781,8 +830,12 @@ const commandRunners: Record<string, CommandRunner> = {
     return await handleCompanionCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
   },
   route: async deps => {
+    if (deps.args[1] === "to") {
+      const { handleRouteToCommand } = await import("./route-to");
+      return await handleRouteToCommand(deps.args.slice(2), { findLiveProxy: deps.findLiveProxy });
+    }
     if (deps.args[1] !== "combo" && deps.args[1] !== "policy") {
-      console.error("Usage: ocx route <combo|policy> <subcommand>");
+      console.error("Usage: ocx route <to|combo|policy> <subcommand>");
       return 2;
     }
     if (deps.args[1] === "combo") {
@@ -907,6 +960,10 @@ const commandRunners: Record<string, CommandRunner> = {
     if (deps.args[1] === "intercept") {
       const { handleClaudeInterceptCommand } = await import("./integrations");
       return await handleClaudeInterceptCommand(deps.args.slice(2));
+    }
+    if (deps.args[1] === "remote") {
+      const { handleClaudeRemoteCommand } = await import("./claude-remote");
+      return await handleClaudeRemoteCommand(deps.args.slice(2), { findLiveProxy: deps.findLiveProxy });
     }
     if (deps.args[1] === "config") {
       const { handleClaudeConfigCommand } = await import("./integrations");

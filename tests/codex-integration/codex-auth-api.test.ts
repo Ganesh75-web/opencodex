@@ -1,7 +1,7 @@
 import { registerMainCollisionCases } from "../helpers/codex-main-collision";
 import { registerReloginPauseCases, registerWarmupRateLimitCases } from "../helpers/codex-warmup-rate-limit";
 import { registerResetCreditConsumeValidationTests } from "../helpers/reset-credit-consume-validation";
-import { registerPoolReauthCauseCases } from "../helpers/pool-reauth-cause";
+import { bindStoredCodexPoolRoutingForTests, registerPoolReauthCauseCases } from "../helpers/pool-reauth-cause";
 import * as usageHistoryModule from "../../src/usage/log";
 import { getAccountQuotaHistory } from "../../src/codex/quota";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -161,27 +161,28 @@ async function completeMockCodexOAuth(options: {
   const oauth = await import("../../src/oauth");
   const oauthStore = await import("../../src/oauth/store");
   const openUrlMod = await import("../../src/lib/open-url");
-  await oauthStore.saveCredential("chatgpt", {
+  const credential = {
     access: options.accessToken ?? `access-${options.requestBody.id}`,
     refresh: `refresh-${options.requestBody.id}`,
     expires: Date.now() + 5 * 60_000,
     email: options.email,
     accountId: options.oauthAccountId,
+  };
+  await oauthStore.saveCredential("chatgpt", credential);
+  const startSpy = spyOn(oauth, "startLoginFlow").mockImplementation(async (_provider, _opts, lifecycle) => {
+    lifecycle?.onCredentialPersisted?.(credential);
+    return { url: "https://example.test/oauth" };
   });
-  const startSpy = spyOn(oauth, "startLoginFlow").mockResolvedValue({ url: "https://example.test/oauth" });
   const statusSpy = spyOn(oauth, "getLoginStatus").mockReturnValue({
-    done: true,
-    loggedIn: true,
-  } as ReturnType<typeof oauth.getLoginStatus>);
+    status: "complete", done: true, loggedIn: true,
+  });
   const openSpy = spyOn(openUrlMod, "openUrl").mockImplementation(async () => ({ status: "started" as const }));
-  // Mirrors the login-status poll delay in login-flow.ts; other timers are intentionally dropped.
-  const CODEX_OAUTH_LOGIN_POLL_INTERVAL_MS = 2_000;
   const timeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
     callback: (...args: unknown[]) => void,
     delay?: number,
     ...args: unknown[]
   ) => {
-    if (delay === CODEX_OAUTH_LOGIN_POLL_INTERVAL_MS) queueMicrotask(() => callback(...args));
+    if (delay === 2_000) queueMicrotask(() => callback(...args));
     return 0 as unknown as ReturnType<typeof setTimeout>;
   }) as typeof setTimeout);
   globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -230,8 +231,7 @@ async function completeMockCodexOAuth(options: {
       if (state.status !== "pending") return { startStatus: resp!.status, state };
       // A microtask only yields to work already queued. The login flow awaits real
       // I/O -- credential reads, the WHAM fetch -- so under load its continuation can
-      // land on the macrotask queue instead, and 500 microtask turns burn through
-      // without it ever running. The flow then hits its own 150-poll ceiling and
+      // land on the macrotask queue instead. The flow then hits its own 150-poll ceiling and
       // reports "Login timed out" where the test asserts a specific error, which reads
       // as a behavioural regression rather than a starved poller.
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -551,7 +551,7 @@ beforeEach(() => {
   TEST_CODEX_HOME = join(TEST_DIR, "codex");
   mkdirSync(TEST_CODEX_HOME, { recursive: true });
   process.env.OPENCODEX_HOME = TEST_DIR;
-  process.env.CODEX_HOME = TEST_CODEX_HOME;
+  process.env.CODEX_HOME = TEST_CODEX_HOME; bindStoredCodexPoolRoutingForTests();
   delete process.env[MANUAL_IMPORT_ENV];
   clearAccountNeedsReauth("__main__");
   clearAccountQuota();
@@ -877,7 +877,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      return handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      return handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
     };
 
     const pending = request();
@@ -1022,7 +1022,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "quota-reset-busy" }),
       });
-      const response = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const response = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(response?.status).toBe(200);
       expect(response?.headers.get("Retry-After")).toBeNull();
       expect(await response?.json()).toEqual({ code: "reset" });
@@ -2876,7 +2876,7 @@ describe("codex-auth API", () => {
     expect(resp?.status).toBe(200);
     expect(await resp?.json()).toEqual({
       credits: [{ granted_at: "2026-01-01T00:00:00Z", expires_at: "2026-02-01T00:00:00Z" }],
-      available_count: 1,
+      available_count: 1, sessionCanSpend: false,
     });
   });
 
@@ -2912,7 +2912,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-reset" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset", remaining: 2 });
       expect(usageCalls).toBe(1);
@@ -2947,7 +2947,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-idempotent" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "already_redeemed", remaining: 3 });
       expect(getAccountQuota("pool-idempotent")?.resetCredits).toBe(3);
@@ -2981,7 +2981,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-nocount" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       // Cache may still preserve the prior credit count for other callers.
@@ -3013,7 +3013,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-wham-fail" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       expect(getAccountQuota("pool-wham-fail")?.resetCredits).toBe(5);
@@ -3156,7 +3156,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "already_redeemed" });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(4);
@@ -3193,7 +3193,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(6);
@@ -3229,7 +3229,7 @@ describe("codex-auth API", () => {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const response = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const response = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(response?.status).toBe(200);
       expect(await response?.json()).toEqual({ code, remaining: 1 });
       expect(consumeCalls).toBe(1); expect(usageCalls).toBe(1);
@@ -3267,7 +3267,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset", remaining: 1 });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(1);
@@ -3325,7 +3325,7 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-idem", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
         expect(await first!.json()).toEqual({ code: "reset", remaining: 2 });
@@ -3333,7 +3333,7 @@ describe("codex-auth API", () => {
         const second = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-idem", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(second!.status).toBe(200);
         // Replayed from the durable ledger: no fresh available_count, so no remaining.
@@ -3356,7 +3356,7 @@ describe("codex-auth API", () => {
           const resp = await handleCodexAuthAPI(
             consumeRequest({ accountId: "pool-legacy" }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(resp!.status).toBe(200);
           expect(await resp!.json()).toEqual({ code: "reset", remaining: 2 });
@@ -3379,7 +3379,7 @@ describe("codex-auth API", () => {
           const resp = await handleCodexAuthAPI(
             consumeRequest({ accountId: "pool-badid", operationId }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(resp!.status).toBe(400);
           expect(await resp!.json()).toMatchObject({ error: "Invalid operationId format" });
@@ -3399,14 +3399,14 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-owner", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
 
         const stolen = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-other", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(stolen!.status).toBe(409);
         expect(await stolen!.json()).toEqual({
@@ -3429,14 +3429,14 @@ describe("codex-auth API", () => {
         const failed = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-retry", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(failed!.status).toBe(500);
 
         const retried = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-retry", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(retried!.status).toBe(200);
 
@@ -3463,18 +3463,18 @@ describe("codex-auth API", () => {
         await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         const retried = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OTHER_OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(retried!.status).toBe(200);
         const replayed = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OTHER_OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(replayed!.status).toBe(200);
         expect(await replayed!.json()).toEqual({ code: "reset", replayed: true });
@@ -3514,7 +3514,7 @@ describe("codex-auth API", () => {
           const response = await handleCodexAuthAPI(
             consumeRequest({ accountId, operationId: OTHER_OP_ID }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(response!.status).toBe(failure === "throw" ? 500 : failure === "non-2xx" ? 503 : 200);
           expect(readOperation()).toEqual({ ...pending!, state: "ambiguous" });
@@ -3534,7 +3534,7 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-weird", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
         expect(await first!.json()).toEqual({ code: "weird" });
@@ -3543,7 +3543,7 @@ describe("codex-auth API", () => {
         const second = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-weird", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(second!.status).toBe(200);
         expect(upstream.redeemRequestIds).toEqual([OP_ID, OP_ID]);
@@ -3565,7 +3565,7 @@ describe("codex-auth API", () => {
         const resp = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-nodb", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
 
         expect(resp!.status).toBe(503);
@@ -3597,7 +3597,7 @@ describe("codex-auth API", () => {
         const resp = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-settlefail", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
 
         expect(resp!.status).toBe(200);
@@ -4858,7 +4858,7 @@ describe("codex-auth API", () => {
       });
       const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
       const data = await resp!.json() as { flowId: string };
-      expect(startSpy).toHaveBeenCalledWith("chatgpt", expect.any(Object), { flowId: data.flowId });
+      expect(startSpy).toHaveBeenCalledWith("chatgpt", expect.any(Object), expect.objectContaining({ flowId: data.flowId }));
       return {
         flowId: data.flowId,
         oauth,
@@ -5697,9 +5697,9 @@ describe("codex-auth API", () => {
   });
 
   test.each([
-    ["legacy manual map", undefined, false],
-    ["dashboard-managed hidden picker", false, true],
-  ] as const)("OAuth creation preserves namespace ownership for %s", async (_case, enabled, expectedBinding) => {
+    ["legacy manual map", undefined, false, false], ["legacy manual map / null WHAM", undefined, false, true],
+    ["dashboard-managed hidden picker", false, true, false], ["dashboard-managed hidden picker / null WHAM", false, true, true],
+  ] as const)("OAuth creation preserves namespace ownership for %s", async (_case, enabled, expectedBinding, nullUsage) => {
     const accountId = enabled === undefined ? "oauth-manual-map" : "oauth-hidden-picker";
     const config = makeConfig({
       codexAccountNamespaces: { desktop: "@main" },
@@ -5712,7 +5712,7 @@ describe("codex-auth API", () => {
       requestBody: { id: accountId },
       oauthAccountId: `acct-${accountId}`,
       email: `${accountId}@example.test`,
-      onWarmup: () => {},
+      onWarmup: () => {}, usageResponse: nullUsage ? () => Response.json(null) : undefined,
       convergeCodexCatalog: async () => {
         convergenceCalls += 1;
         return { status: "committed", changed: false, degraded: false, notices: [] };
@@ -5832,7 +5832,7 @@ describe("codex-auth API", () => {
     expect(getCodexAccountCredential("shared-account-id")).toBeNull();
   });
 
-  test("OAuth reauth preserves the stored plan when the usage probe fails", async () => {
+  test.each(["null", "503"])("OAuth reauth preserves the stored plan when the usage probe returns %s", async response => {
     const config = makeConfig({
       codexAccounts: [{
         id: "reauth-plan",
@@ -5855,7 +5855,7 @@ describe("codex-auth API", () => {
       oauthAccountId: "acct-reauth-plan",
       email: "reauth-plan@example.test",
       onWarmup: () => {},
-      usageResponse: () => new Response("unavailable", { status: 503 }),
+      usageResponse: () => response === "null" ? Response.json(null) : new Response("unavailable", { status: 503 }),
     });
 
     expect(result.state).toMatchObject({ status: "done" });
@@ -5878,7 +5878,7 @@ describe("codex-auth API", () => {
 
   test("OAuth pool login waits for the current flow to finish, not stale credentials", async () => {
     const source = await Bun.file("src/codex/auth-api/login-flow.ts").text();
-    expect(source).toContain("st.done && st.loggedIn");
+    expect(source).toContain('getLoginStatus("chatgpt", true, flowId)');
     expect(source).toContain("Login timed out before OAuth completed.");
   });
 
@@ -6040,7 +6040,7 @@ describe("manual reset cooldown recovery (#3973)", () => {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ accountId: id, operationId }),
     });
-    return handleCodexAuthAPI(req, new URL(req.url), config);
+    return handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
   }
   function mock(consumeResponse: () => Response | Promise<Response>, usageResponse: () => Response | Promise<Response>) {
     const urls: string[] = [];

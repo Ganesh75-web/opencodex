@@ -1,16 +1,23 @@
+import { applyJevQuotaPacing, createPacedDispatchGuard, createPacingDispatchObserver } from "./jev-quota-pacing-apply";
+import { isCodexDaybreakAlias } from "./codex-daybreak-wire";
+import { beginDaybreakObservation } from "../../usage/daybreak-program";
+import { ContinuationReplayRequiredError } from "../../responses/continuation-replay-required";
 import { clientFacingModelText } from "../../lib/error-destination";
+import { recordSessionInspectorAdapterRequest } from "../../session-inspector/request-log-hook";
+import { providerAffinityGenerationIsCurrent } from "../../providers/api-key-selection";
 import { markProxyError } from "../../lib/client-error-body";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
-import { passthroughBuildErrorResponse } from "./passthrough-build-error";
-import { recoverAutoPausedAccount, rotatePassthroughKeyOn429 } from "./passthrough-key-rotation";
+import { continuationReplayRequiredResponse, passthroughBuildErrorResponse } from "./passthrough-build-error";
+import { isOpenAiFlexCapacityResponse, recoverAutoPausedAccount, rotatePassthroughKeyOn429 } from "./passthrough-key-rotation";
 import { createAutoPauseRefreshErrorMapper } from "./account-auto-pause-recovery";
 import { physicalSendAccounting } from "./deferred-send-reporter";
-import { adoptCodexWsStage, capturePassthroughAffinity } from "./passthrough-observations";
+import { adoptCodexWsStage, capturePassthroughAffinity, observePassthroughCodexModelDenial } from "./passthrough-observations";
 import { spendLedgerStorageErrorResponse } from "./spend-storage-error";
 import { requestPacingOverloadResponse } from "./pacing-overload";
 import { recordDistributedResponseFailure } from "../../providers/api-key-response-ownership";
 import { createSteeringSettingsNormalizer } from "./native-steering-policy";
 import { nativeResponseControlEligible } from "./native-response-control";
+import { resolveContextPrincipal } from "../auth-cors";
 import { NativeInjectionReplay } from "./native-injection-replay";
 import { NativeSteeringReplay } from "./native-steering-replay";
 import type {
@@ -23,10 +30,10 @@ import { CopilotAutoAdapterHandoff, type ResponsesTransport } from "./request-tr
 import type { ResponsesEffects } from "./response-effects";
 import { transientSendCapFor, type ResponsesSendBudget } from "./request-send-budget";
 import { renewMainQuotaDispatchForAttempt } from "../../codex/main-account-cache";
-import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { isCanonicalOpenAiForwardProvider, isOpenAiOperatedResponsesDestination } from "../../providers/openai-tiers";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { resolveConnectTimeoutMs } from "../../stall-timeout";
-import { codexSafetyBufferingFilterOptions, terminalStatusFromParsed } from "../relay";
+import { codexSafetyBufferingFilterOptions, createTerminalStatusTracker } from "../relay";
 import { imageGenToolCallAliases } from "../responses-image-gen-repair";
 import { rememberResponseState, isBodyNonPersistable } from "../../responses/state";
 import {
@@ -50,7 +57,6 @@ import {
   codexProbeLeaseId,
   codexProbeQuotaScope,
   codexTransientProbeGrant,
-  createCodexAuthDispatchGuard,
 } from "../../codex/auth-context";
 import {
   restoreRoutedNamespaceCalls,
@@ -62,11 +68,13 @@ import {
   collectFunctionCallRepairSchemas,
   repairFunctionCallsInJson,
 } from "../../responses/function-call-compat";
-import type { RoutedNamespaceToolAliases } from "../../responses/namespace-tool-compat";
+import { authorizedBareNamespaceToolAliases as authorizedBareNamespaceAliases } from "./bare-namespace-aliases";
+import { outboundToolScope } from "./outbound-request-body";
 import { hasResponsesSnapshotRepair, repairResponsesSnapshotJson } from "../responses-snapshot-repair";
 import { backfillResponsesFieldsJson } from "./responses-field-backfill";
 import type { AdapterRequest } from "../../adapters/base";
 import { isXaiResponsesDestination, resolveProviderTransport } from "../../providers/xai-transport";
+import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
 import { CODE_MODE_EXEC_TOOL_NAME } from "../../types";
 import type { ResponsesTerminalStatus } from "../../bridge";
 import { hasPassiveAccountQuota, recordPassiveAccountQuota } from "../../providers/quota";
@@ -83,6 +91,7 @@ import {
   recordAttemptCredentialSource,
 } from "../request-log";
 import { noteAttemptRecoveryWithheld } from "../request-log";
+import { credentialRecoveryStatus } from "../request-log-attempt-recovery";
 import {
   upstreamHostHealthKey,
   normalizeUpstreamHostCircuitThreshold,
@@ -96,26 +105,25 @@ import {
   safeOriginLabel,
   fetchWithHeaderTimeout,
   providerFetch,
-  safeHostLabel,
+  safeHostLabel, codexWsAdmittedCaller,
 } from "./fetch-helpers";
 import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
 import { anthropicPoolCooldownResponse, clientCancelledResponse } from "./core-errors";
+import { projectXaiResetRefusal } from "./non-replayable-error";
 import {
   upstreamHostCircuitOpenResponse,
   usesCodexForwardPoolAuth,
   codexWsQuotaObserver,
-  codexPoolAccountModel400Denial,
-  shouldRetryCodexPoolAccountQuota,
-  shouldRetryCodexPoolAccountTransient,
-  retryCodexPoolOnAlternateAccount,
+  CODEX_POOL_TRAVERSAL_ADMISSION_MS,
+  rotateCodexPoolOnRefusals,
   PoolPreOutputRefusals,
-  poolPreOutputRefusalHold,
+  subscriptionPreOutputRefusalHold,
+  codexPoolAccountRoute,
 } from "./core-codex-account";
-import {
-  clearCodexModelDenialEvidence,
-  recordCodexModelDenialEvidence,
-} from "../../codex/model-entitlements";
+import { CodexWsCooldownTurn } from "./codex-ws-cooldown";
+import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { codexWsSocketDeathStage, isCodexWsUpstreamResponse } from "./codex-ws-wire";
+import { codexWsReceiptMode, capturePhysicalSendRecovery } from "./codex-ws-send-accounting";
 import { linkAbortSignal } from "./core-lifetime";
 import type { CodexAuthContext } from "../../codex/auth-context";
 import { checkOutboundBodySize, describeOutboundBodyRefusal } from "./outbound-body-guard";
@@ -124,11 +132,12 @@ import {
   SendBudgetExhaustedError, errorDestinationLabel,
   fetchWithTransientRetry,
   applyUpstreamRecoveryInit,
-  isNonReplayableResponse,
+  isNonReplayableResponse, isAutomaticReplayBlocked, isReplayRefusalResponse, hasUpstreamReplayRefusal, replayRefusalBodyCode,
   isConnectionResetError,
   settleOperatorReplacement,
   refetchAfterProtocolSafeReset,
   replayRefusalResponse,
+  retainPacedRetryResponse,
   prepareSameTarget429Wait,
   sleepWithAbort,
 } from "../../lib/upstream-retry";
@@ -137,6 +146,7 @@ import { classifyTransportFailureKind, transportErrorCode } from "../../lib/upst
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { codexFailureWindowOutcomeMeta, recordCodexUpstreamOutcome } from "../../codex/routing";
 import { describeUpstreamConnectFailure } from "./upstream-error";
+import { createProviderOfflineResendWait } from "../../lib/offline-resend";
 import type { OpaqueBlobRecoveryGuard } from "./core-opaque-recovery";
 import {
   rateLimitRetryPolicyFor,
@@ -163,18 +173,32 @@ import {
   isEncryptedFunctionOutputRejection, retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
   outboundResponsesBodyCarriesEncryptedFunctionOutput,
   resetStreamedOpaqueBlobLogContext,
+  rememberVetoedReasoningCiphertextRejection,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
   refusedReasoningEffortDowngrade, withRawBodyReasoningEffort,
 } from "./core-opaque-recovery";
 import type { RequestLogContext } from "../request-log";
-import { deferProtocolSafeResetRecovery, preflightComboStreamResponse } from "./combo-stream-preflight";
-import { ambiguousResendAllowanceFor, ambiguousResendAuthorizer, nativePassthroughReplayJudgmentBody, selfContainedResponsesBody } from "./reset-replay";
+import { preflightComboStreamResponse } from "./combo-stream-preflight";
+import { captureCurrentPhysicalSendUsage } from "../../lib/request-execution-budget";
+import { failedTerminalUsage } from "../request-log-payload";
+import type { RequestFailureStage } from "../../lib/request-failure-model";
+import {
+  ambiguousResendAllowanceFor, ambiguousResendAuthorizer, UnsafePhysicalReplacement,
+} from "./reset-replay";
+import { createNativeReplayGuard } from "./native-replay-guard";
 import { upstreamErrorMessageFromPayload, ENCRYPTED_FUNCTION_OUTPUT_REJECTION } from "../../lib/errors";
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
 import { unboundPoolSpendRefusalResponse } from "../workflow-refusal";
 import { createNativeContinuationDispatch } from "./native-continuation-send";
-import { guardPassthroughCompletion, parseOutboundRequestBody } from "./passthrough-completion";
+import {
+  attachInheritedConfigurationUpdateReasoning,
+  bindConfigurationUpdateEffortScope,
+  buildPassthroughConfigurationUpdateEffortScope,
+  rememberConfigurationUpdateEffortForLog,
+  rememberInspectedConfigurationUpdateEffort,
+} from "./configuration-update-effort";
+import { guardPassthroughCompletion, isResetReplacementStream, parseOutboundRequestBody, selectPassthroughResetResponse } from "./passthrough-completion";
 
 /** Transfer an uncommitted Copilot exchange to the existing translated pipeline without new admission. */
 export interface PassthroughAdapterHandoff { kind: "adapter-handoff" }
@@ -220,7 +244,7 @@ export async function preparePassthroughExchange(
     | "genericFailovers"
     | "genericFailoverLimit"
     | "applyFailoverSnapshot"
-    | "noteRoutedAttemptSend" | "deferPhysicalAttribution"
+    | "noteRoutedAttemptSend" | "createCredentialReplayAttempt" | "credentialReplayHandoff" | "deferPhysicalAttribution"
     | "selectionIsCurrent"
     | "requestBindings"
   >,
@@ -249,12 +273,18 @@ export async function preparePassthroughExchange(
     | "workflowRootId"
     | "sendsUsed"
     | "targetSendsUsed"
+    | "compactHandoffSendCeiling"
+    | "noteTargetSends"
     | "initialSendAllowance"
     | "noteInitialDispatch"
     | "adapterSendBudget"
   >,
 ) {
   const { config, logCtx, options, req } = requestContext;
+  // Read at each physical send: failover may move this request to another pool account.
+  const accountRoute = () => codexPoolAccountRoute(config, admissionState.authCtx);
+  const codexWsCaller = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission));
+  const codexWsCooldown = new CodexWsCooldownTurn(codexWsCaller);
   const {
     route,
     toolBridgeMaps,
@@ -377,6 +407,7 @@ export async function preparePassthroughExchange(
         providerName: route.providerName,
         translatorBudget,
       });
+      recordSessionInspectorAdapterRequest(logCtx, parsed, request, route.providerName, transportState.adapter.name);
     } catch (error) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
       const refusal = passthroughBuildErrorResponse(error, route.codexAccountNamespace);
@@ -426,7 +457,8 @@ export async function preparePassthroughExchange(
     // `{model, input, stream}` with no tools and Copilot answers with a `custom_tool_call` for
     // `apply_patch`. Policing an absent catalog truncates that turn. An unreadable body lands there
     // too because the proxy cannot establish the caller's declared authorization boundary.
-    let outboundRequestBody: Record<string, unknown> | undefined;
+    // #8601: only the outbound body's tool scope (outbound-request-body.ts) stays with the turn, never a parsed copy of it.
+    let outboundRequestScope: Record<string, unknown> | undefined;
     const declaredWireToolNames = new Set<string>();
     const declaredBareWireToolNames = new Set<string>();
     const declaredNamelessClientCallTypes = new Set<string>();
@@ -437,22 +469,12 @@ export async function preparePassthroughExchange(
     // checks. `exec` uses separate handling: its bridge alias is copied into the declared set only
     // when the client itself declared bare `exec`, because otherwise code-mode normalization could
     // authorize the unrelated code-mode helper names.
-    const authorizedBareNamespaceToolAliases: RoutedNamespaceToolAliases = new Map(
-      [...toolBridgeMaps.toolNsMap].flatMap(([alias, identity]) =>
-        alias === identity.name
-          ? [[alias, {
-              namespace: identity.namespace,
-              name: identity.name,
-              kind: identity.freeform ? "custom" as const : "function" as const,
-            }] as const]
-          : []
-      ),
-    );
+    const authorizedBareNamespaceToolAliases = authorizedBareNamespaceAliases(toolBridgeMaps.toolNsMap);
     const restoreAuthorizedBareNamespaceToolCalls = (value: unknown): unknown =>
       restoreRoutedNamespaceCalls(value, authorizedBareNamespaceToolAliases).value;
     const normalizeFunctionCompletionJson = (text: string): string => {
       const snapshot = hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair)
-        ? repairResponsesSnapshotJson(text, outboundRequestBody)
+        ? repairResponsesSnapshotJson(text, outboundRequestScope)
         : text;
       // Sparse gateways need completion status inferred before schema repair can
       // distinguish completed arguments from in-progress placeholders.
@@ -460,7 +482,8 @@ export async function preparePassthroughExchange(
     };
     let undeclaredToolGuardActive = false;
     const refreshUndeclaredToolGuard = (builtRequest: AdapterRequest): void => {
-      outboundRequestBody = parseOutboundRequestBody(builtRequest.body);
+      const outboundRequestBody = parseOutboundRequestBody(builtRequest.body);
+      outboundRequestScope = outboundToolScope(outboundRequestBody);
       providerExecutedCallTypes.clear();
       if (isXaiResponsesDestination(route.provider)) {
         // Preserve the caller-declared authorization recognized by the original classifier, then
@@ -545,7 +568,6 @@ export async function preparePassthroughExchange(
     // untouched upstream stream, so it can still observe a `response.completed` the client never
     // received; checking the payload itself rather than a flag shared with the client relay keeps
     // this free of tee ordering races.
-    //
     // Checking only the terminal snapshot is not enough. An upstream can announce the undeclared
     // call in `response.output_item.added`, which trips the client guard, and then close with a
     // `response.completed` whose `output` is empty. The client gets `response.failed`, the terminal
@@ -555,14 +577,20 @@ export async function preparePassthroughExchange(
     let inspectedTerminal: ResponsesTerminalStatus | null = null;
     let inspectedCompletionSeen = false;
     let firstTerminalAllowsRecall = false;
+    const inspectedTerminalStatus = createTerminalStatusTracker();
     const passiveQuotaObserved = hasPassiveAccountQuota(route.providerName)
       && route.provider.authMode === "oauth";
+    let recordComboSpend: ReturnType<typeof captureCurrentPhysicalSendUsage>;
     const noteInspectedPayload = (payload: unknown) => {
       // First terminal stays authoritative even in metadata-only inspection, which
       // intentionally continues parsing after a failed/incomplete terminal.
-      const terminal = terminalStatusFromParsed(payload);
-      if (inspectedTerminal === null && terminal !== null) {
+      const terminal = inspectedTerminalStatus(payload);
+      const isFirstTerminal = inspectedTerminal === null && terminal !== null;
+      if (isFirstTerminal) {
         inspectedTerminal = terminal;
+        // A failed target's raw usage belongs to this send. The next target reports only its own.
+        const failedUsage = recordComboSpend && terminal === "failed" ? failedTerminalUsage(payload) : undefined;
+        if (failedUsage) recordComboSpend?.(failedUsage);
         // The client boundary accepts a terminal by event type, even without a
         // response object. Such a terminal must permanently decline recall.
         if (terminal === "completed" && payload && typeof payload === "object"
@@ -605,10 +633,11 @@ export async function preparePassthroughExchange(
       ) !== undefined) {
         inspectionSawUndeclaredTool = true;
       }
+      rememberInspectedConfigurationUpdateEffort(logCtx, terminal, isFirstTerminal, inspectionSawUndeclaredTool, payload);
       // The snapshot callback opts the inspector into output reconstruction. Compaction
       // has no continuation cache, so use the parsed terminal here without adding retention.
-      if (responseEffects.plaintextV2AgentMessageToolNames.size === 0 && !rememberPassthroughResponse && payload && typeof payload === "object"
-        && "type" in payload && payload.type === "response.completed"
+      if (responseEffects.plaintextV2AgentMessageToolNames.size === 0 && !rememberPassthroughResponse
+        && terminal === "completed" && inspectedTerminal === "completed" && payload && typeof payload === "object"
         && "response" in payload && payload.response && typeof payload.response === "object"
         && !Array.isArray(payload.response)) {
         rememberPassthroughResponseChecked(payload.response as Record<string, unknown>);
@@ -660,6 +689,9 @@ export async function preparePassthroughExchange(
           ).value
         : replayResponse) as typeof replayResponse;
       rememberPassthroughResponse?.(normalizedReplayResponse);
+      if (inspectedTerminal !== "failed" && (response.status === "completed" || response.status === "incomplete")) {
+        rememberConfigurationUpdateEffortForLog(logCtx, response.id);
+      }
       const firstCompletion = !inspectedCompletionSeen;
       inspectedCompletionSeen = true;
       if (firstCompletion && (inspectedTerminal === null || firstTerminalAllowsRecall)) {
@@ -676,7 +708,22 @@ export async function preparePassthroughExchange(
         }
       }
     };
-    recordAdapterReasoning(logCtx, request);
+    const recordPassthroughReasoning = (outbound: typeof request): void => {
+      bindConfigurationUpdateEffortScope(logCtx, buildPassthroughConfigurationUpdateEffortScope({
+        openAiOperated: isOpenAiOperatedResponsesDestination(route.provider),
+        providerName: route.providerName,
+        admissionPrincipalId: parsed._admissionPrincipalId,
+        admission: options.admission,
+        inboundTransport: options.inboundTransport,
+        replayScope: options.replayScope,
+        stateOptions: responseStateOptions(),
+        ownThreadId: parsed._codexOwnThreadId,
+        conversationId: logCtx.conversationId,
+      }));
+      attachInheritedConfigurationUpdateReasoning(logCtx, outbound);
+      recordAdapterReasoning(logCtx, outbound);
+    };
+    recordPassthroughReasoning(request);
     recordAdapterTier(logCtx, request);
     const actualHostKey = upstreamHostHealthKey(
       route.providerName,
@@ -736,43 +783,37 @@ export async function preparePassthroughExchange(
     const cleanupUpstreamAbort = linkAbortSignal(upstream, options.abortSignal ?? req.signal);
     const sendConnectMs = () => route.provider.authMode === "forward" ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(request.url) }) : 0;
     const connectMs = resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(route.provider.baseUrl) });
-    /**
-     * This leg's transient-5xx ladder cap, from the provider's own `transientRetryOn5xx`.
-     *
-     * The lane used to pass `TRANSIENT_RETRY_MAX_ATTEMPTS` at every call site, so an operator who
-     * configured the option on a key-auth `openai-responses` provider changed nothing in either
-     * direction, while the same provider on `openai-chat` was tuned normally. That asymmetry is
-     * #4893. The gate in `transientRetryPolicyFor` returns null for OAuth and forward providers,
-     * so the ChatGPT pool keeps exactly the ladder it has always had.
-     *
-     * Read per call rather than captured once, for two reasons. `route.provider` is reassigned
-     * inside the recovery loop by credential rotation and transport resolution, so a hoisted
-     * policy could outlive the provider row it came from. And the configured value is a total for
-     * the whole request, so it has to be measured against what the request has already sent at
-     * the moment each leg asks.
-     *
-     * Still bounded by the request: every site feeds this to `remainingTransientSendBudget` or
-     * `recoverySendAllowance`, which intersect it with the request-wide base allowance. So a
-     * provider can narrow this request's sends exactly and cannot widen the bound that exists to
-     * stop per-request amplification (#4546).
-     */
+    // Each leg re-reads the live provider policy and remaining physical sends.
     const transientSendPolicy = () => transientRetryPolicyFor(route.provider);
+    const overloadBackoff = () => options.comboAttempt ? undefined : transientSendPolicy()?.overloadBackoff;
+    const { compactHandoffSendCeiling } = sendBudgetState;
+    const reserveRetrySpend = () => sendBudgetState.adapterSendBudget?.spendEnforced === true
+      && (compactHandoffSendCeiling !== undefined || isCanonicalOpenAiForwardProvider(route.provider) && transientSendPolicy() !== null);
     const transientSendAttempts = (): number => transientSendCapFor(
       transientSendPolicy()?.attempts,
       sendBudgetState.targetSendsUsed,
     );
-    const configuredTransientSendBudgetExhausted = (): boolean =>
-      transientSendPolicy() !== null && transientSendAttempts() === 0;
-    /**
-     * Judged once. The inbound body does not change between legs, and every rebuild this lane
-     * performs only ever REMOVES a hazard -- `previous_response_id` is expanded, hosted tools
-     * are lowered into client execution -- so a body that was replaceable stays replaceable.
-     * Memoized rather than recomputed because it walks the input array, and a provider that
-     * never opted in must not pay for it at all.
-     */
-    let selfContainedJudgment: boolean | undefined;
-    const requestIsSelfContained = (): boolean =>
-      selfContainedJudgment ??= selfContainedResponsesBody(nativePassthroughReplayJudgmentBody(parsed));
+    const configuredTransientSendBudgetExhausted = (): boolean => transientSendPolicy() !== null && transientSendAttempts() === 0;
+    // Check replay safety on the inbound body and again on each physical send.
+    const replayGuard = createNativeReplayGuard({
+      providerExecuted: () => isXaiResponsesDestination(route.provider)
+        && collectProviderExecutedCallTypes(clientToolAuthorizationBody).size > 0,
+      parsed,
+      currentRequest: () => request,
+    });
+    // Native Codex skips alias selection for Blue, so inspect the serialized request after admission.
+    const observePhysicalSend = (sent: AdapterRequest) => {
+      if (options.comboAttempt) recordComboSpend = captureCurrentPhysicalSendUsage();
+      beginDaybreakObservation(logCtx, sent.outboundDaybreakBlue === true && isCanonicalOpenAiForwardProvider(route.provider));
+    };
+    const recordPhysicalSend = (next?: () => void) => replayGuard.sendHandler(() => {
+      next?.();
+      observePhysicalSend(request);
+    });
+    const onWireSend = createPacingDispatchObserver(config, route, admissionState, parsed, () => request);
+    const dispatchGuard = () => isCanonicalOpenAiForwardProvider(route.provider)
+      ? createPacedDispatchGuard(parsed, request, admissionState.authCtx, options.codexAuthPolicy ?? config,
+        route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined;
     /**
      * The operator's replacement grant for THIS logical request.
      *
@@ -782,7 +823,7 @@ export async function preparePassthroughExchange(
      * child shares, so every ambiguous stage of this request draws on the same grant.
      */
     const ambiguousResend = () =>
-      ambiguousResendAllowanceFor(route.provider, requestIsSelfContained, claimAmbiguousResend);
+      ambiguousResendAllowanceFor(route.provider, replayGuard.isSelfContained, claimAmbiguousResend);
     const authorizeAmbiguousResend = ambiguousResendAuthorizer(ambiguousResend, () => safeHostLabel(request.url));
     /**
      * The pre-header row of the stage table, asked through the one gate.
@@ -791,7 +832,12 @@ export async function preparePassthroughExchange(
      * the server tree; routing the answer through `authorizeResendForRecovery` here is what
      * keeps the decision derived from the table rather than restated as a boolean.
      */
-    const claimPreHeaderResend = (): boolean => authorizeAmbiguousResend("pre-header");
+    const claimRecoveryResend = (stage: RequestFailureStage): boolean => {
+      const allowed = authorizeAmbiguousResend(stage);
+      if (allowed) replayGuard.authorize();
+      return allowed;
+    };
+    const claimPreHeaderResend = (): boolean => claimRecoveryResend("pre-header");
     /**
      * The one replacement send the ambiguous rows at the end of the recovery loop may buy: an SSE
      * body that died before any output, and a Codex WebSocket that died under its create frame
@@ -801,8 +847,9 @@ export async function preparePassthroughExchange(
      * row replaces an HTTP stream, which a WS create frame is not, and the WebSocket row replaces
      * the transport that just failed.
      */
-    const copilotSendAccounting = (permit?: Parameters<typeof transientSendReporter>[0]) => physicalSendAccounting(
-      transientSendReporter(permit), route.providerName === "github-copilot" && route.provider.authMode !== "forward"
+    const sendAccounting = (permit?: Parameters<typeof transientSendReporter>[0]) => physicalSendAccounting(
+      transientSendReporter(permit), (route.providerName === "github-copilot" && route.provider.authMode !== "forward")
+        || ((request.outboundDaybreakBlue || isCodexDaybreakAlias(route.modelId)) && isCanonicalOpenAiForwardProvider(route.provider))
         ? { permit, destination: () => errorDestinationLabel(request.url) } : undefined);
     const sendAmbiguousReplacement = (
       signal: AbortSignal = upstream.signal,
@@ -810,7 +857,8 @@ export async function preparePassthroughExchange(
       if (admissionState.authCtx.kind === "main" && admissionState.authCtx.mainQuotaDispatch) {
         admissionState.authCtx.mainQuotaDispatch = renewMainQuotaDispatchForAttempt(admissionState.authCtx.mainQuotaDispatch);
       }
-      const accounting = copilotSendAccounting(), report = accounting.report;
+      const accounting = sendAccounting(), report = accounting.report;
+      const credentialGuard = dispatchGuard();
       let started = false;
       const run = () => fetchWithHeaderTimeout(
       request.url,
@@ -822,37 +870,25 @@ export async function preparePassthroughExchange(
       signal,
       sendConnectMs(),
       true,
-      providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+      providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute,
         httpOnly: true,
         providerName: route.providerName,
         modelId: route.modelId,
         dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-        onPhysicalDispatch: accounting.onPhysicalDispatch ? () => { accounting.onPhysicalDispatch!(); started = true; } : undefined,
-        beforeDispatch: headers => {
+        onWireSend,
+        onPhysicalDispatch: recordPhysicalSend(() => {
+          transportState.noteRoutedAttemptSend(passthroughEstimate, "connection-reset");
+          if (report.beforeSend?.(reserveRetrySpend()) === false) throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
+          accounting.onPhysicalDispatch?.();
+          started = true;
+        }),
+        beforeDispatch: Object.assign((headers: Headers) => {
           if (signal.aborted) throw signal.reason;
           if (!transportState.selectionIsCurrent(transportState.requestBindings.get(request))) {
             throw new Error("Credential selection changed before pre-output stream recovery");
           }
-          if (isCanonicalOpenAiForwardProvider(route.provider)) {
-            createCodexAuthDispatchGuard(
-              admissionState.authCtx,
-              options.codexAuthPolicy ?? config,
-              route.modelId,
-              options.admission,
-              options.visionDescribeTerminal === true,
-            )?.(headers);
-          }
-          // Recorded with the kind the gate derived its cause from, at the moment the
-          // send actually leaves. One authorisation, one recorded reason, one send.
-          transportState.noteRoutedAttemptSend(passthroughEstimate, "connection-reset");
-          // Charged to the SAME request counter every other send goes through. The
-          // replacement is bought here rather than by a nested retry helper, so there is
-          // one charge for one send and no per-layer counter to reconcile.
-          if (!accounting.onPhysicalDispatch) {
-            if (report.beforeSend?.() === false) throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
-            started = true;
-          }
-        },
+          credentialGuard?.(headers);
+        }, { finalCredentials: credentialGuard?.finalCredentials }),
       }),
       route.provider.authMode === "forward",
     );
@@ -902,7 +938,8 @@ export async function preparePassthroughExchange(
         describeOutboundBodyRefusal(result),
       );
     };
-    const transportFailureResponse = (err: unknown): Response | PassthroughAdapterHandoff => {
+    type CredentialReplay = ReturnType<typeof transportState.createCredentialReplayAttempt>;
+    const transportFailureResponse = (err: unknown, replay?: CredentialReplay): Response | PassthroughAdapterHandoff => {
       cleanupUpstreamAbort();
       upstream.abort();
       if (options.abortSignal?.aborted || req.signal.aborted) {
@@ -911,11 +948,17 @@ export async function preparePassthroughExchange(
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         return clientCancelledResponse();
       }
+      const replayRefusal = continuationReplayRequiredResponse(err);
+      if (replayRefusal) {
+        releaseUpstreamHostAdmission(nativeHostState.lease);
+        nativeHostState.lease = null;
+        releaseCodexAuthContextProbeLease(admissionState.authCtx);
+        return replayRefusal;
+      }
       if (lastDistributedResponse) recordDistributedResponseFailure(lastDistributedResponse, config, route.providerName, options.abortSignal);
-      // A budget refusal is a proxy decision, not an upstream fault. Reporting it as
-      // 502 upstream_error would blame the provider for a limit this process applied, and
-      // would record a fake reachability failure against the account's health.
+      // A budget refusal is local; a 502 would falsely record an account reachability failure.
       if (err instanceof SendBudgetExhaustedError) {
+        logCtx.terminalSource = "synthetic";
         releaseUpstreamHostAdmission(nativeHostState.lease);
         nativeHostState.lease = null;
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
@@ -924,15 +967,16 @@ export async function preparePassthroughExchange(
       }
       const refusal = unwrapUpstreamRetryEvidenceError(err);
       if (refusal instanceof CopilotAutoAdapterHandoff) {
-        bindRefreshedAdapter(refusal.adapter);
-        return handoffToChat(refusal.adapter);
+        bindRefreshedAdapter(refusal.adapter, !replay);
+        return handoffToChat(refusal.adapter, replay);
       }
-      const dispatchRefusal = requestPacingOverloadResponse(refusal) ?? copilotRefusalResponse(refusal);
-      if (dispatchRefusal) {
-        releaseUpstreamHostAdmission(nativeHostState.lease);
-        nativeHostState.lease = null;
+      const pacingRefusal = requestPacingOverloadResponse(refusal);
+      if (pacingRefusal) logCtx.terminalSource = "synthetic";
+      const localDispatchRefusal = pacingRefusal ?? copilotRefusalResponse(refusal);
+      if (localDispatchRefusal) {
+        releaseUpstreamHostAdmission(nativeHostState.lease); nativeHostState.lease = null;
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
-        return dispatchRefusal;
+        return localDispatchRefusal;
       }
       // Pacing may outlive the selected account's admission. No fetch occurred, so do
       // not turn an operator pause into a 502 or charge it to host/account health.
@@ -995,15 +1039,17 @@ export async function preparePassthroughExchange(
     };
     const initialBodyRefusal = refuseOversizedOutboundBody(request);
     if (initialBodyRefusal) return initialBodyRefusal;
-    // A combo-owned first send is settled by the physical-dispatch receipt unless spend
-    // enforcement is on, where the shared reporter already owns the permit lifecycle.
-    // Stable per request: the Combo booking (`reserveDispatch`) already started and froze the spend
-    // policy, so `spendEnforced` cannot change before dispatch even though no reporter starts it here.
-    const receiptMode = !sendBudgetState.adapterSendBudget?.spendEnforced && Boolean(options.comboInitialSend);
-    const initialAccounting = copilotSendAccounting();
-    // #6969: Pool sends hold empty lifecycle frames so a pre-output refusal reaches the ladder below.
+    const initialAccounting = codexWsReceiptMode(sendBudgetState.adapterSendBudget, Boolean(options.comboInitialSend))
+      ? { report: transientSendReporter(undefined, true), onPhysicalDispatch: sendBudgetState.noteInitialDispatch }
+      : sendAccounting();
+    // #6969: Subscription sends hold empty lifecycle frames so a pre-output refusal reaches the ladder below.
     const preOutputRefusals = new PoolPreOutputRefusals();
-    const preOutputRefusalHold = () => poolPreOutputRefusalHold(admissionState.authCtx, route.provider, connectMs, options.comboAttempt);
+    const poolTraversal = {
+      visited: new Set<string>(),
+      identities: [],
+      deadline: Date.now() + CODEX_POOL_TRAVERSAL_ADMISSION_MS,
+    };
+    const preOutputRefusalHold = () => subscriptionPreOutputRefusalHold(admissionState.authCtx, route.provider, connectMs, options.comboAttempt);
     const onContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
     try {
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
@@ -1023,20 +1069,20 @@ export async function preparePassthroughExchange(
             headers: request.headers,
             body: request.body,
           }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-            providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              httpOnly: canonicalBufferedJson,
+            providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
+              httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                 && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                 ? options.nativeControl : undefined,
               dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
               providerName: route.providerName,
               modelId: route.modelId,
-              onPhysicalDispatch: receiptMode ? sendBudgetState.noteInitialDispatch : initialAccounting.onPhysicalDispatch,
+              onWireSend,
+              onPhysicalDispatch: recordPhysicalSend(initialAccounting.onPhysicalDispatch),
               onContinuationDispatch,
               accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
               onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-              beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+              beforeDispatch: dispatchGuard(),
               preOutputRefusalHold: preOutputRefusalHold(),
             }),
             route.provider.authMode === "forward")
@@ -1046,10 +1092,12 @@ export async function preparePassthroughExchange(
         },
         { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
-          // Reporter path: direct requests and enforced spend. Receipt-mode sends are settled
-          // by `onPhysicalDispatch`; a reporter as well would count them twice.
-          ...(receiptMode ? {} : { onSendsConsumed: initialAccounting.report }),
+          overloadBackoff: overloadBackoff(),
+          reserveRetrySpend,
+          onSendsConsumed: initialAccounting.report,
           claimAmbiguousResend: claimPreHeaderResend,
+          // A combo fails over to another member instead of waiting once per target.
+          offlineWait: options.comboAttempt ? undefined : createProviderOfflineResendWait(route.providerName, route.provider, request.url, config.offlineResendWaitSec),
         },
       );
     } catch (err) {
@@ -1065,7 +1113,7 @@ export async function preparePassthroughExchange(
     // published ladder one refused rung at a time; the request send budget bounds those retries.
     const reasoningEffortDowngradeGuard: { attempted: boolean } = { attempted: false };
     /** Rebind the refreshed wire before transferring this request to the Chat pipeline. */
-    function bindRefreshedAdapter(refreshedAdapter: typeof transportState.adapter) {
+    function bindRefreshedAdapter(refreshedAdapter: typeof transportState.adapter, publishAttempt = true) {
       bindRouteReasoningReplayScope({
         parsed,
         providerName: route.providerName,
@@ -1073,6 +1121,7 @@ export async function preparePassthroughExchange(
         adapterName: refreshedAdapter.name,
         oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot,
       });
+      if (!publishAttempt) return;
       if (!transportState.deferPhysicalAttribution) {
         logCtx.providerAdapter = refreshedAdapter.name;
         sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, refreshedAdapter.name, logCtx.accountLogLabel);
@@ -1080,7 +1129,8 @@ export async function preparePassthroughExchange(
       recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, refreshedAdapter.name);
     }
     /** Transfer adapter ownership without retaining the native abort link or request cache. */
-    function handoffToChat(refreshedAdapter: typeof transportState.adapter) {
+    function handoffToChat(refreshedAdapter: typeof transportState.adapter, replay?: CredentialReplay) {
+      transportState.credentialReplayHandoff = replay;
       cleanupUpstreamAbort();
       upstream.abort();
       transportState.adapter = transportState.activeAdapter = transportState.runTurnAdapter = refreshedAdapter;
@@ -1089,15 +1139,51 @@ export async function preparePassthroughExchange(
     }
     let oauth401ReplayAttempted = transportState.oauth401ReplayAttempted;
     let codex401ReplayKind: "main" | "stored" | null = null;
+    let pool401OutcomeSettled = false;
     // Console Go answers a transient 400 "Invalid upload request." for bodies it accepts
     // moments later; at most one byte-identical replay is allowed per request.
     const consoleGoUploadRetryGuard: { attempted: boolean } = { attempted: false };
     const rateLimitPolicy = rateLimitRetryPolicyFor(route.provider);
     let rateLimitRetries = 0;
+    const fetchCredentialReplay = (commit: CredentialReplay, adapter: string, notify?: () => void, retryFrom?: Response) => {
+      const accounting = sendAccounting();
+      return fetchWithTransientRetry(
+        recovery => fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
+          method: request.method, headers: request.headers, body: request.body,
+        }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
+          providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
+            httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(() => commit(request, adapter)),
+            nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
+              && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? options.nativeControl : undefined,
+            dispatchOverride: oauthDispatch(request, parsed, "passthrough", true),
+            onWireSend,
+            onPhysicalDispatch: recordPhysicalSend(() => {
+              upstream.signal.throwIfAborted();
+              accounting.onPhysicalDispatch?.();
+              notify?.();
+              commit(request, adapter, recovery);
+              passthroughEstimate = request.usageLog?.inputTokens;
+            }),
+            providerName: route.providerName,
+            modelId: route.modelId,
+            onContinuationDispatch,
+            accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
+            onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
+            beforeDispatch: dispatchGuard(),
+          }), route.provider.authMode === "forward").then(adoptObservedResponse),
+        { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
+          attempts: remainingTransientSendBudget(transientSendAttempts()),
+          overloadBackoff: overloadBackoff(),
+          reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend },
+      );
+    };
     const rebuildAndRefetch = async (
       recovery: AttemptRecoveryKind,
       preserveFailureResponse?: Response,
+      staged?: CredentialReplay,
     ): Promise<Response | { failed: Response | PassthroughAdapterHandoff }> => {
+      const replay = staged ?? (credentialRecoveryStatus(recovery) === undefined ? undefined
+        : transportState.createCredentialReplayAttempt(upstreamResponse.status, recovery));
       const retryAdapter = resolveSelectionAdapter(
         resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
         config.cacheRetention,
@@ -1115,10 +1201,9 @@ export async function preparePassthroughExchange(
           });
         }
         refreshRequestToolAliases(request);
-        recordAdapterReasoning(logCtx, request);
-        recordAdapterTier(logCtx, request);
+        if (!replay) { recordPassthroughReasoning(request); recordAdapterTier(logCtx, request); }
       } catch (err) {
-        if (err instanceof CodexInstallationIdUnavailableError) return { failed: transportFailureResponse(err) };
+        if (err instanceof CodexInstallationIdUnavailableError || err instanceof ContinuationReplayRequiredError) return { failed: transportFailureResponse(err) };
         upstream.abort();
         if (options.abortSignal?.aborted) return { failed: clientCancelledResponse() };
         const msg = err instanceof Error ? err.message : String(err);
@@ -1127,67 +1212,68 @@ export async function preparePassthroughExchange(
       passthroughEstimate = typeof request.usageLog?.inputTokens === "number"
         ? request.usageLog.inputTokens
         : undefined;
-      if (passthroughEstimate !== undefined) logCtx.usageLogInputTokens = passthroughEstimate;
       refreshUndeclaredToolGuard(request);
-      if (!transportState.deferPhysicalAttribution) {
-        logCtx.providerAdapter = retryAdapter.name;
-        sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, retryAdapter.name, logCtx.accountLogLabel);
+      if (!replay) {
+        if (passthroughEstimate !== undefined) logCtx.usageLogInputTokens = passthroughEstimate;
+        if (!transportState.deferPhysicalAttribution) {
+          logCtx.providerAdapter = retryAdapter.name;
+          sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, retryAdapter.name, logCtx.accountLogLabel);
+        }
+        recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, retryAdapter.name);
       }
-      recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, retryAdapter.name);
       const rebuiltBodyRefusal = refuseOversizedOutboundBody(request);
       if (rebuiltBodyRefusal) return { failed: rebuiltBodyRefusal };
-      // The base allowance is spent first. An unconfigured provider may then draw the one shared
-      // final-recovery reserve, which keeps a validated sanitized rebuild after a 5xx streak alive
-      // at four total sends instead of dying at three. An explicit provider total cannot widen.
-      // Reserve outside the try so the finally can hand it back if the leg never reaches its send.
+      // Unconfigured recovery can draw the shared final reserve after base sends are spent.
       const allowance = recoverySendAllowance(
         transientSendAttempts(),
         recoveryClassFor(recovery),
         `${route.providerName}|${route.modelId}|${recovery}`,
-        { allowFinalRecoveryReserve: transientSendPolicy() === null },
+        { allowFinalRecoveryReserve: transientSendPolicy() === null && !reserveRetrySpend() },
       );
       if (recovery === "empty-completion") allowance.attempts = Math.min(1, allowance.attempts);
       // An unfunded combo rung keeps the upstream refusal for combo failover instead of a budget 429.
       if (preserveFailureResponse && allowance.attempts < 1) { request.releaseBodyObservation?.(); return { failed: preserveFailureResponse }; }
-      const recoveryAccounting = copilotSendAccounting(allowance.permit);
+      const recoveryAccounting = sendAccounting(allowance.permit);
       try {
         return await fetchWithTransientRetry(
           innerRecovery => {
-            // Gated on the return, not fire-and-forget: a consumed permit means this leg
-            // already sent once, and letting the second call through would be a free send.
             if (!recoveryAccounting.onPhysicalDispatch && allowance.permit && !allowance.permit.use()) {
               throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
             }
-            transportState.noteRoutedAttemptSend(passthroughEstimate, innerRecovery ?? recovery);
+            if (!replay) transportState.noteRoutedAttemptSend(passthroughEstimate, innerRecovery ?? recovery);
             return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
               method: request.method,
               headers: request.headers,
               body: request.body,
             }, innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                httpOnly: canonicalBufferedJson,
+              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
+                httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: recoveryAccounting.onPhysicalDispatch,
+                dispatchOverride: oauthDispatch(request, parsed, "passthrough", Boolean(replay)),
+                onWireSend,
+                onPhysicalDispatch: recordPhysicalSend(() => {
+                  recoveryAccounting.onPhysicalDispatch?.();
+                  replay?.(request, retryAdapter.name, innerRecovery);
+                }),
                 providerName: route.providerName,
                 modelId: route.modelId,
                 onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+                beforeDispatch: dispatchGuard(),
               }),
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
-            onSendsConsumed: recoveryAccounting.report,
+            overloadBackoff: overloadBackoff(),
+            reserveRetrySpend, retryFrom: reserveRetrySpend() ? preserveFailureResponse : undefined, onSendsConsumed: recoveryAccounting.report,
             claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend },
         );
       } catch (err) {
-        return { failed: transportFailureResponse(err) };
+        return { failed: transportFailureResponse(err, replay) };
       } finally {
         // A no-op once the permit was used or once onSendsConsumed settled it; it only refunds
         // a reservation whose send never happened.
@@ -1198,7 +1284,9 @@ export async function preparePassthroughExchange(
 
     // Keep recovery kinds in sync with the generic `recovery:` loop below.
     passthroughRecovery: for (;;) {
-      if (wasAccountAutoPaused(upstreamResponse) && route.provider.authMode !== "forward") {
+      // Credential and request-shape recovery use the same veto even on reset-only sends.
+      await hasUpstreamReplayRefusal(upstreamResponse, upstream.signal, { requireCompleteBody: true });
+      if (!isAutomaticReplayBlocked(upstreamResponse) && wasAccountAutoPaused(upstreamResponse) && route.provider.authMode !== "forward") {
         const recovered = await recoverAutoPausedAccount({ requestKey: transportState, reserve: reserveCredentialHop,
           remaining: transientSendCapFor(transientRetryPolicyFor(route.provider)?.attempts, sendBudgetState.targetSendsUsed),
           mapRefreshError: createAutoPauseRefreshErrorMapper(upstreamResponse, upstream, cleanupUpstreamAbort, copilotRefusalResponse, () => (options.abortSignal ?? req.signal).aborted, clientCancelledResponse),
@@ -1208,39 +1296,59 @@ export async function preparePassthroughExchange(
         upstreamResponse = recovered; continue passthroughRecovery;
       }
 
-
     if (
-      upstreamResponse.status === 401 && !wasPermanentAccountRefusal(upstreamResponse)
-      && (admissionState.authCtx.kind === "main-pool" || admissionState.authCtx.kind === "pool")
+      upstreamResponse.status === 401 && !wasPermanentAccountRefusal(upstreamResponse) && !isAutomaticReplayBlocked(upstreamResponse)
       && usesCodexForwardPoolAuth(admissionState.authCtx, route.provider)
       && codex401ReplayKind === null
     ) {
       codex401ReplayKind = admissionState.authCtx.kind === "pool" ? "stored" : "main";
-      try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed */ }
+      const canReplay = (transientSendPolicy() === null && sendBudgetState.adapterSendBudget?.explicitSendCeiling === undefined)
+        || remainingTransientSendBudget(transientSendAttempts()) > 0;
+      // Seal only a refusal with a replay plan; an unaffordable replay keeps the 401 final.
+      const commit = canReplay ? transportState.createCredentialReplayAttempt(upstreamResponse.status, "oauth-401") : undefined;
+      const retryFrom = canReplay && reserveRetrySpend() ? await retainPacedRetryResponse(upstreamResponse, upstream.signal) : undefined;
+      if (canReplay && !retryFrom) {
+        try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed */ }
+      }
       const poolAuthCtx = admissionState.authCtx.kind === "pool" ? admissionState.authCtx : undefined;
       const poolReplay = poolAuthCtx
-        ? await refreshPoolForwardAuth({ req, config, route, authCtx: poolAuthCtx, substituteMainCredential, options, logCtx })
+        ? await refreshPoolForwardAuth({ req, config, route, authCtx: poolAuthCtx, substituteMainCredential, options, logCtx: canReplay ? logCtx : undefined })
         : undefined;
       const replay = poolReplay
         ?? await refreshNativeMainForwardAuth({ req, config, route, authCtx: admissionState.authCtx, substituteMainCredential, options });
-      if (!replay.ok) {
-        // Compact already records this; core historically returned without recording,
-        // so a dead grant stayed selectable and every request repeated the same doomed
-        // refresh. Fenced by the generation the 401 belongs to (#2887).
-        if (poolAuthCtx && poolReplay && !poolReplay.ok && poolReplay.quarantine) {
-          recordCodexUpstreamOutcome(config, poolAuthCtx.accountId, 401, {
-            threadId: poolAuthCtx.affinityKey,
-            fixedAccount: poolAuthCtx.fixedAccount,
-            modelId: route.modelId,
-            writerGeneration: poolAuthCtx.writerGeneration,
-            credentialGeneration: poolReplay.quarantineGeneration ?? poolAuthCtx.generation,
-          });
+      if (poolAuthCtx && poolReplay && !poolReplay.ok && poolReplay.quarantine) {
+        // A dead grant retires only the rejected credential generation (#2887).
+        recordCodexUpstreamOutcome(config, poolAuthCtx.accountId, 401, {
+          threadId: poolAuthCtx.affinityKey,
+          fixedAccount: poolAuthCtx.fixedAccount,
+          modelId: route.modelId,
+          writerGeneration: poolAuthCtx.writerGeneration,
+          credentialGeneration: poolReplay.quarantineGeneration ?? poolAuthCtx.generation,
+        });
+      }
+      // Keep the original 401 after refresh when another send is unaffordable.
+      if (!commit) {
+        if (!replay.ok) void replay.response.body?.cancel().catch(() => {});
+        if (upstream.signal.aborted || req.signal.aborted) {
+          void upstreamResponse.body?.cancel().catch(() => {});
+          upstream.abort();
+          releaseCodexAuthContextProbeLease(admissionState.authCtx);
+          return clientCancelledResponse();
         }
+        pool401OutcomeSettled = true;
+        break passthroughRecovery;
+      }
+      if (!replay.ok) {
+        void retryFrom?.body?.cancel().catch(() => undefined);
         upstream.abort();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         return replay.response;
       }
+      const rejectedAuthCtx = admissionState.authCtx;
+      const rejectedAccountLabel = logCtx.accountLogLabel;
+      const rejectedProvider = route.provider;
       admissionState.authCtx = replay.authCtx;
+      if (retryFrom) logCtx.accountLogLabel = codexAuthContextLogLabel(replay.authCtx, config);
       route.provider = replay.provider;
       requestState.selectedForwardHeaders = withClaudeNativeSession(replay.headers, replay.provider, options.claudeNativeSessionId);
       const replayAdapter = resolveSelectionAdapter(
@@ -1259,81 +1367,36 @@ export async function preparePassthroughExchange(
         codexAuthContext: admissionState.authCtx,
         forwardHeaders: requestState.selectedForwardHeaders,
       });
-      logCtx.providerAdapter = replayAdapter.name;
-      sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, replayAdapter.name, logCtx.accountLogLabel);
-      recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, replayAdapter.name);
       try {
+        applyJevQuotaPacing(parsed, route, admissionState.authCtx, Date.now(), config, requestState.selectedForwardHeaders, options.codexAuthPolicy);
         request = await replayAdapter.buildRequest(parsed, {
           headers: requestState.selectedForwardHeaders,
           providerName: route.providerName,
           translatorBudget,
         });
         refreshRequestToolAliases(request);
-        recordAdapterReasoning(logCtx, request);
-        recordAdapterTier(logCtx, request);
         refreshUndeclaredToolGuard(request);
-        // The 401 replay rebuilds the body before sending, so it needs the same ceiling as
-        // every other build site; a replay is exactly when a grown payload reappears.
         const replayBodyRefusal = refuseOversizedOutboundBody(request);
         if (replayBodyRefusal) return replayBodyRefusal;
-        // The replay-dispatched signal is what bounds the rest of this logical request, so it
-        // has to describe a send that actually happened. fetchWithHeaderTimeout awaits pacing
-        // admission BEFORE calling the executor, so signalling at the call site would spend the
-        // budget even when a rejected pacing wait means nothing reaches the network. Signal
-        // only after the physical-dispatch policy check succeeds; a local refusal is no send.
-        // A replacement is another send of the same replay, rather than a second announcement.
-        const replayGuard = isCanonicalOpenAiForwardProvider(route.provider)
-          ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined;
         let replayNotified = false;
-        const oauthReplayExecutor = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-            httpOnly: canonicalBufferedJson,
-            nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-              && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-              ? options.nativeControl : undefined,
-            dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-            providerName: route.providerName,
-            modelId: route.modelId,
-            onContinuationDispatch,
-            accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-            onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-            beforeDispatch: headers => {
-              replayGuard?.(headers);
-              if (codex401ReplayKind === "stored" && !replayNotified) {
-                replayNotified = true;
-                options.onStoredPool401ReplayDispatched?.();
-              }
-            },
-          });
-        // Routed through the shared helper so an ambiguous reset on THIS leg answers with the
-        // same refusal every other leg gives. A bare fetch here rejected instead, and the
-        // caller's transport-failure path turns a rejection into a client-retryable 502 --
-        // which invites the whole turn to be sent again, on a leg whose first send may already
-        // have run it.
-        upstreamResponse = await fetchWithTransientRetry(
-          recovery => {
-            transportState.noteRoutedAttemptSend(passthroughEstimate, recovery ?? "oauth-401");
-            return fetchWithHeaderTimeout(
-              request.url,
-              applyUpstreamRecoveryInit({
-                method: request.method,
-                headers: request.headers,
-                body: request.body,
-              }, recovery),
-              upstream.signal,
-              sendConnectMs(),
-              upstreamRequestsStream,
-              oauthReplayExecutor,
-              route.provider.authMode === "forward",
-            ).then(adoptObservedResponse);
-          },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
-            attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: transientSendReporter(), claimAmbiguousResend: claimPreHeaderResend },
-        );
+        upstreamResponse = await fetchCredentialReplay(commit, replayAdapter.name, () => {
+          if (codex401ReplayKind === "stored" && !replayNotified) {
+            replayNotified = true;
+            options.onStoredPool401ReplayDispatched?.();
+          }
+        }, retryFrom);
       } catch (err) {
         return transportFailureResponse(err);
       } finally {
         request.releaseBodyObservation?.();
+      }
+      if (retryFrom && upstreamResponse === retryFrom) {
+        admissionState.authCtx = rejectedAuthCtx;
+        logCtx.accountLogLabel = rejectedAccountLabel;
+        route.provider = rejectedProvider;
+        releaseCodexAuthContextProbeLease(replay.authCtx);
+        pool401OutcomeSettled = true;
+        break passthroughRecovery;
       }
       continue passthroughRecovery;
     }
@@ -1345,7 +1408,7 @@ export async function preparePassthroughExchange(
     // rebuilt replay. xAI's current subscription models use this branch now that their official
     // Grok CLI catalog declares the Responses backend.
     if (
-      upstreamResponse.status === 401 && !wasPermanentAccountRefusal(upstreamResponse)
+      upstreamResponse.status === 401 && !wasPermanentAccountRefusal(upstreamResponse) && !isAutomaticReplayBlocked(upstreamResponse)
       && isOAuth401ReplayProvider
       && transportState.sentOAuthSnapshot
       && !oauth401ReplayAttempted
@@ -1355,6 +1418,7 @@ export async function preparePassthroughExchange(
       && !sendBudgetExhausted(transientSendAttempts())
     ) {
       oauth401ReplayAttempted = transportState.oauth401ReplayAttempted = true;
+      const commit = transportState.createCredentialReplayAttempt(upstreamResponse.status, "oauth-401");
       try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
       let refreshed: OAuthAccessSnapshot;
       try {
@@ -1397,10 +1461,10 @@ export async function preparePassthroughExchange(
         resolveWireProtocolOverride(route.providerName, route.modelId, refreshedProvider, inboundWire, route.staticPolicy),
         config.cacheRetention,
       );
-      bindRefreshedAdapter(refreshedAdapter);
+      bindRefreshedAdapter(refreshedAdapter, false);
       if (!("passthrough" in refreshedAdapter) || !refreshedAdapter.passthrough) {
         if (route.providerName === "github-copilot" && refreshedAdapter.name === "openai-chat") {
-          return handoffToChat(refreshedAdapter);
+          return handoffToChat(refreshedAdapter, commit);
         }
         upstream.abort();
         return formatErrorResponse(502, "upstream_error", "OAuth refresh changed the provider wire unexpectedly");
@@ -1412,10 +1476,8 @@ export async function preparePassthroughExchange(
           translatorBudget,
         });
         refreshRequestToolAliases(request);
-        recordAdapterReasoning(logCtx, request);
-        recordAdapterTier(logCtx, request);
       } catch (err) {
-        if (err instanceof CodexInstallationIdUnavailableError) return transportFailureResponse(err);
+        if (err instanceof CodexInstallationIdUnavailableError || err instanceof ContinuationReplayRequiredError) return transportFailureResponse(err);
         upstream.abort();
         if (options.abortSignal?.aborted) return clientCancelledResponse();
         const msg = err instanceof Error ? err.message : String(err);
@@ -1424,42 +1486,24 @@ export async function preparePassthroughExchange(
       refreshUndeclaredToolGuard(request);
       const refreshedBodyRefusal = refuseOversizedOutboundBody(request);
       if (refreshedBodyRefusal) return refreshedBodyRefusal;
-      const oauthReplayAccounting = copilotSendAccounting();
       try {
-        upstreamResponse = await fetchWithTransientRetry(
-          recovery => {
-            transportState.noteRoutedAttemptSend(passthroughEstimate, recovery ?? "oauth-401");
-            return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
-              method: request.method,
-              headers: request.headers,
-              body: request.body,
-            }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                httpOnly: canonicalBufferedJson,
-                nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                  && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                  ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: oauthReplayAccounting.onPhysicalDispatch,
-                providerName: route.providerName,
-                modelId: route.modelId,
-                onContinuationDispatch,
-                accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-              }),
-              route.provider.authMode === "forward")
-              .then(adoptObservedResponse);
-          },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: oauthReplayAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
-        );
+        upstreamResponse = await fetchCredentialReplay(commit, refreshedAdapter.name);
       } catch (err) {
-        return transportFailureResponse(err);
+        return transportFailureResponse(err, commit);
       } finally {
         request.releaseBodyObservation?.();
       }
+    }
+
+    if (oauth401ReplayAttempted) {
+      await hasUpstreamReplayRefusal(upstreamResponse, upstream.signal, { requireCompleteBody: true });
+    }
+    if (upstreamResponse.status === 429 && !isReplayRefusalResponse(upstreamResponse)
+      && isAutomaticReplayBlocked(upstreamResponse) && transportState.genericFailoverAccountId) {
+      // The real refusal still informs later account selection. Record its cooldown
+      // without committing a rotation or reserving another physical send.
+      rotateGenericOAuthAccountOn429(config, route.providerName, transportState.genericFailoverAccountId,
+        upstreamResponse.headers.get("retry-after"), Date.now(), route.modelId, false);
     }
 
     // Native Responses returns before the generic adapter's OAuth rotation loop. Keep
@@ -1469,7 +1513,7 @@ export async function preparePassthroughExchange(
       // Not a provider rate limit when this proxy synthesized it for a refused reset
       // replay; rotating accounts on it would re-send an inference that may already
       // have run and would cool down an account that refused nothing.
-      && !isNonReplayableResponse(upstreamResponse)
+      && !isAutomaticReplayBlocked(upstreamResponse)
      && transportState.genericFailoverAccountId
       && transportState.genericFailovers < transportState.genericFailoverLimit
       && isGenericOAuthFailoverEnabled(config, route.providerName)
@@ -1492,7 +1536,9 @@ export async function preparePassthroughExchange(
             route.modelId,
           );
           let snapshot: OAuthAccessSnapshot | undefined;
+          let commit: CredentialReplay | undefined;
           if (nextAccountId) {
+            commit = transportState.createCredentialReplayAttempt(upstreamResponse.status, "oauth-account-429");
             try { snapshot = await failoverAccountSnapshot(route.providerName, nextAccountId); }
             catch { /* Keep the original 429 body readable when the next credential is unavailable. */ }
           }
@@ -1505,14 +1551,14 @@ export async function preparePassthroughExchange(
               resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
               config.cacheRetention,
             );
-            bindRefreshedAdapter(rotatedAdapter);
+            bindRefreshedAdapter(rotatedAdapter, false);
             try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already closed */ }
             sendBudgetState.pendingHopPermit = hop.permit;
             if (route.providerName === "github-copilot" && rotatedAdapter.name === "openai-chat") {
               transferred = true;
-              return handoffToChat(rotatedAdapter);
+              return handoffToChat(rotatedAdapter, commit);
             }
-            const result = await rebuildAndRefetch("oauth-account-429");
+            const result = await rebuildAndRefetch("oauth-account-429", undefined, commit);
             sendBudgetState.pendingHopPermit = undefined;
             if ("failed" in result) return result.failed;
             upstreamResponse = result;
@@ -1543,8 +1589,8 @@ export async function preparePassthroughExchange(
     // keep their pool logic below (rateLimitRetryPolicyFor returns null for them).
    while (
      upstreamResponse.status === 429
-      && !isNonReplayableResponse(upstreamResponse)
-     && rateLimitPolicy !== null
+      && !isAutomaticReplayBlocked(upstreamResponse)
+     && rateLimitPolicy !== null && providerAffinityGenerationIsCurrent(config, route.providerName, route.provider)
       && rateLimitRetries < rateLimitPolicy.attempts
       // Checked here rather than inside the helper: prepareSameTarget429Wait releases the 429
       // body, so a refusal discovered after the wait can no longer return the real rate-limit
@@ -1554,9 +1600,10 @@ export async function preparePassthroughExchange(
       rateLimitRetries += 1;
       // Release unread body + deliberate wait via the shared same-target helper.
       const retryAfterHeader = upstreamResponse.headers.get("retry-after");
+      const retryFrom = reserveRetrySpend() ? await retainPacedRetryResponse(upstreamResponse, upstream.signal) : undefined;
       try {
         for await (const _ of prepareSameTarget429Wait({
-          body: upstreamResponse.body,
+          body: retryFrom ? null : upstreamResponse.body,
           signal: options.abortSignal,
           delayMs: rateLimitRetryDelayMs(rateLimitPolicy, retryAfterHeader, Date.now()),
         })) {
@@ -1572,7 +1619,7 @@ export async function preparePassthroughExchange(
         upstream.abort();
         return clientCancelledResponse();
       }
-      const failoverAccounting = copilotSendAccounting();
+      const failoverAccounting = sendAccounting();
       try {
         upstreamResponse = await fetchWithTransientRetry(
           recovery => {
@@ -1584,32 +1631,37 @@ export async function preparePassthroughExchange(
               headers: request.headers,
               body: request.body,
             }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                httpOnly: canonicalBufferedJson,
+              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown,
+                httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
                 dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: failoverAccounting.onPhysicalDispatch,
+                onWireSend,
+                onPhysicalDispatch: recordPhysicalSend(failoverAccounting.onPhysicalDispatch),
                 providerName: route.providerName,
                 modelId: route.modelId,
                 onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+                beforeDispatch: dispatchGuard(),
               }),
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
+            overloadBackoff: overloadBackoff(),
+            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
         );
       } catch (err) {
         return transportFailureResponse(err);
       }
+      if (retryFrom && upstreamResponse === retryFrom) break passthroughRecovery;
+      await hasUpstreamReplayRefusal(upstreamResponse, upstream.signal, { requireCompleteBody: true });
     }
-    const keyRotation = await rotatePassthroughKeyOn429({ config, route, parsed, response: upstreamResponse, adapterName: transportState.adapter.name, budgetSpent: () => sendBudgetExhausted(transientSendAttempts()), refetch: () => rebuildAndRefetch("key-429") }); if (keyRotation) { if ("failed" in keyRotation) return keyRotation.failed; upstreamResponse = keyRotation; continue passthroughRecovery; }
+    if (upstreamResponse.status === 429 && request.tierLog?.outcome.firstPartyOpenAiFlexModel
+      && await isOpenAiFlexCapacityResponse(upstreamResponse, upstream.signal)) break passthroughRecovery;
+    const keyRotation = await rotatePassthroughKeyOn429({ config, route, parsed, response: upstreamResponse, adapterName: transportState.adapter.name, signal: upstream.signal, onResponseReplaced: next => { upstreamResponse = next; }, budgetSpent: () => sendBudgetExhausted(transientSendAttempts()), refetch: () => rebuildAndRefetch("key-429") }); if (keyRotation) { if ("failed" in keyRotation) return keyRotation.failed; upstreamResponse = keyRotation; continue passthroughRecovery; }
     const captureAffinityResponse = (
       response: Response,
       captureAuthCtx: CodexAuthContext = admissionState.authCtx,
@@ -1622,115 +1674,56 @@ export async function preparePassthroughExchange(
     };
     recordDistributedResponseFailure(lastDistributedResponse ?? upstreamResponse, config, route.providerName, options.abortSignal);
     captureAffinityResponse(upstreamResponse);
-    if (usesCodexForwardPoolAuth(admissionState.authCtx, route.provider)) {
-      let poolRetryOutcome: number | undefined;
-      // A success is the freshest evidence there is about this pair, and it outranks any earlier
-      // refusal: whatever the entitlement was when upstream declined, it is not that now. Both
-      // ids are cleared because the wire model can differ from the routed one.
-      if (upstreamResponse.ok) {
-        clearCodexModelDenialEvidence(
-          admissionState.authCtx.accountId,
-          route.modelId,
-          admissionState.authCtx.kind === "pool" ? admissionState.authCtx.generation : undefined,
-        );
-        clearCodexModelDenialEvidence(
-          admissionState.authCtx.accountId,
-          parsed.modelId,
-          admissionState.authCtx.kind === "pool" ? admissionState.authCtx.generation : undefined,
-        );
-      }
-      const model400Denial = await codexPoolAccountModel400Denial(
-        upstreamResponse,
-        route.modelId,
-        options.abortSignal,
-        parsed.modelId,
-      );
-      if (wasAccountAutoPaused(upstreamResponse)) {
-        poolRetryOutcome = upstreamResponse.status;
-      } else if (model400Denial !== undefined) {
-        // Spend this refusal on more than one retry. It is the account's own authenticated
-        // answer about this model, and the roster cache that selection otherwise reads expires
-        // five minutes after a catalog sync fills it -- so without remembering this, the next
-        // request selects the same account on quota alone and takes the same 400 (#4906).
-        recordCodexModelDenialEvidence(
-          admissionState.authCtx.accountId,
-          model400Denial,
-          admissionState.authCtx.kind === "pool" ? admissionState.authCtx.generation : undefined,
-        );
-        poolRetryOutcome = 400;
-      } else if (!admissionState.authCtx.fixedAccount && await shouldRetryCodexPoolAccountQuota(
-        upstreamResponse,
-        options.abortSignal,
-      )) {
-        // Pre-stream only: once SSE has begun, mid-stream quota stays terminal.
-        // ChatGPT sometimes wraps quota exhaustion in a generic 5xx. Normalize only
-        // body-confirmed cases to quota evidence so cooldown and rotation both apply.
-        poolRetryOutcome = upstreamResponse.status >= 500 ? 429 : upstreamResponse.status;
-      } else if (!admissionState.authCtx.fixedAccount && shouldRetryCodexPoolAccountTransient(upstreamResponse)) {
-        // A plain transient 5xx the same-account retry layer could not absorb. Keep the real
-        // status so it records as transient rather than quota.
-        poolRetryOutcome = upstreamResponse.status;
-      }
-
-      if (poolRetryOutcome !== undefined) {
-        // A stored Pool 401 spent this request's account budget on its own refresh and replay, so
-        // nothing afterwards may be paid for out of a DIFFERENT account. One flag carries that,
-        // rather than a status check here as well: a quota failure has no same-account move, so
-        // `sameAccountOnly` makes it terminal by refusing the alternate; the gated-model 400
-        // ladder does have one — retrying the account the refreshed roster still grants — and
-        // keeps it. An earlier revision also broke here on a non-400 outcome, which no test could
-        // justify because this flag already produced the identical result.
-        const storedReplaySpent = codex401ReplayKind === "stored" && !wasAccountAutoPaused(upstreamResponse);
-        const retry = await retryCodexPoolOnAlternateAccount({
-          callerAuthHeaders,
-          config,
-          route,
-          parsed,
-          logCtx,
-          options: { ...options, workflowRootId },
-          firstAuthCtx: admissionState.authCtx,
-          firstResponse: upstreamResponse,
-          outcomeStatus: poolRetryOutcome,
-          sameAccountOnly: storedReplaySpent,
-          upstream,
-          connectMs,
-          passthroughEstimate,
-          stream: upstreamRequestsStream,
-          httpOnly: canonicalBufferedJson,
-          preOutputRefusalHold: preOutputRefusalHold(),
-          onResponse: (response, retryAuthCtx, retryRequest) => {
-            adoptCodexWsStage(response, logCtx);
-            captureAffinityResponse(
-              response,
-              retryAuthCtx,
-              retryRequest,
-              retryAuthCtx.kind !== "main",
-            );
-          },
-        });
-        if (retry.kind === "transport") {
-          admissionState.authCtx = retry.authCtx;
-          return transportFailureResponse(retry.error);
-        }
-        if (retry.kind === "retried") {
-          admissionState.authCtx = retry.authCtx;
-          request = retry.request;
-          refreshRequestToolAliases(request);
-          refreshUndeclaredToolGuard(request);
-          upstreamResponse = retry.upstreamResponse;
-          requestState.selectedForwardHeaders = retry.selectedForwardHeaders;
-          // Keep subagent quota-failure health keyed to the account that actually served.
-          requestState.subagentFallbackAccountId = retry.authCtx.accountId;
-        }
-      }
+    const poolRotation = await rotateCodexPoolOnRefusals({
+      traversal: poolTraversal,
+      upstreamResponse,
+      authCtx: admissionState.authCtx,
+      callerAuthHeaders,
+      config,
+      route,
+      parsed,
+      logCtx,
+      options: { ...options, workflowRootId, codexWsCooldown },
+      codex401ReplayKind,
+      configuredSendsRemaining: () => transientSendPolicy() ? transientSendAttempts()
+        : compactHandoffSendCeiling === undefined ? undefined : Math.max(0, compactHandoffSendCeiling - sendBudgetState.sendsUsed),
+      upstream,
+      connectMs,
+      stream: upstreamRequestsStream,
+      httpOnly: canonicalBufferedJson,
+      preOutputRefusalHold,
+      observeModelDenial: (response, authCtx) => observePassthroughCodexModelDenial(response, authCtx, route.modelId, parsed.modelId, options.abortSignal),
+      onPhysicalSend: (retryRequest, body) => {
+        sendBudgetState.noteTargetSends(1);
+        replayGuard.record(retryRequest, body);
+        observePhysicalSend(retryRequest);
+      },
+      onResponse: (response, retryAuthCtx, retryRequest) => {
+        adoptCodexWsStage(response, logCtx);
+        captureAffinityResponse(response, retryAuthCtx, retryRequest, retryAuthCtx.kind !== "main");
+      },
+      onRetried: retry => {
+        admissionState.authCtx = retry.authCtx;
+        request = retry.request;
+        refreshRequestToolAliases(request);
+        refreshUndeclaredToolGuard(request);
+        requestState.selectedForwardHeaders = retry.selectedForwardHeaders;
+        // Keep subagent quota-failure health keyed to the account that actually served.
+        requestState.subagentFallbackAccountId = retry.authCtx.accountId;
+      },
+    });
+    if (poolRotation.kind === "transport") {
+      admissionState.authCtx = poolRotation.authCtx;
+      return transportFailureResponse(poolRotation.error);
     }
+    upstreamResponse = poolRotation.upstreamResponse;
     // #6969: a projection nothing above recovered goes on as the original stream, before any reader.
     upstreamResponse = preOutputRefusals.restore(upstreamResponse);
     // The deterministic route record cannot classify history it never observed (restart, expiry,
     // eviction, or an older transcript). Inspect only a bounded clone of a 4xx whose exact outbound
     // Responses body still carries opaque state, then rebuild once through the ordinary adapter
     // sanitation path. A second rejection falls through unchanged because the guard stays armed.
-    if (!configuredTransientSendBudgetExhausted()) {
+    if (!isAutomaticReplayBlocked(upstreamResponse) && !configuredTransientSendBudgetExhausted()) {
       const opaqueBlobRecovery = await attemptOpaqueBlobRecovery({
         response: upstreamResponse,
         outboundBody: request.body,
@@ -1738,16 +1731,24 @@ export async function preparePassthroughExchange(
         parsed,
         guard: opaqueBlobRecoveryGuard,
         signal: upstream.signal,
+        preserveResponse: reserveRetrySpend(),
       }, rebuildAndRefetch);
       if (opaqueBlobRecovery.kind === "failed") return opaqueBlobRecovery.response;
       if (opaqueBlobRecovery.kind === "recovered") {
         upstreamResponse = opaqueBlobRecovery.response;
         continue passthroughRecovery;
       }
+    } else if (upstreamResponse.status === 400 && isAutomaticReplayBlocked(upstreamResponse)) {
+      // A vetoed refusal keeps its original failure and is never resent. Only the client's next
+      // request may omit the ciphertext this destination refused (#9701).
+      await rememberVetoedReasoningCiphertextRejection({
+        response: upstreamResponse, outboundBody: request.body, parsed, signal: upstream.signal,
+      });
     }
 
     const recoveryContentType = upstreamResponse.headers.get("content-type")?.toLowerCase() ?? "";
     const streamedFunctionOutputCandidate = upstreamResponse.ok
+      && !isAutomaticReplayBlocked(upstreamResponse)
       && !!upstreamResponse.body
       && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && upstreamRequestsStream))
       && !opaqueBlobRecoveryGuard.attempted
@@ -1774,7 +1775,7 @@ export async function preparePassthroughExchange(
       upstreamResponse = preflight.response;
       if (preflight.kind === "failed") {
         // A zero-output failure does not undo an ambiguous replacement already sent.
-        if (!configuredTransientSendBudgetExhausted() && !sendBudgetState.ambiguousResendSpent) {
+        if (!isAutomaticReplayBlocked(upstreamResponse) && !configuredTransientSendBudgetExhausted() && !sendBudgetState.ambiguousResendSpent) {
           const streamedOpaqueRecovery = await attemptOpaqueBlobRecovery({
             response: upstreamResponse,
             outboundBody: request.body,
@@ -1782,6 +1783,7 @@ export async function preparePassthroughExchange(
             parsed,
             guard: opaqueBlobRecoveryGuard,
             signal: upstream.signal,
+            preserveResponse: reserveRetrySpend(),
           }, rebuildAndRefetch);
           if (streamedOpaqueRecovery.kind === "failed") return streamedOpaqueRecovery.response;
           if (streamedOpaqueRecovery.kind === "recovered") {
@@ -1791,24 +1793,25 @@ export async function preparePassthroughExchange(
           }
         }
         logCtx.upstreamError = preflightLog.upstreamError;
-        logCtx.terminalHttpStatus = preflightLog.terminalHttpStatus;
+        logCtx.terminalHttpStatus = preflightLog.terminalHttpStatus; logCtx.terminalResetAt = preflightLog.terminalResetAt;
         logCtx.terminalErrorCode = preflightLog.terminalErrorCode;
         logCtx.terminalIncompleteReason = preflightLog.terminalIncompleteReason;
         // The projected failure must not invite another send after the replacement was spent.
-        if (sendBudgetState.ambiguousResendSpent) upstreamResponse = settleOperatorReplacement(upstreamResponse);
+        if (sendBudgetState.ambiguousResendSpent) upstreamResponse = await settleOperatorReplacement(upstreamResponse, upstream.signal);
       }
     }
     // Console Go (opencode-zen / opencode-go) intermittently rejects a body it accepts seconds
     // later with 400 invalid_request_error / "Invalid upload request." Replay the byte-identical
     // request once after the exact gateway rejection. Single-shot guard.
     // This recovery reuses the captured request; other recovery kinds still rebuild.
-    if (!consoleGoUploadRetryGuard.attempted) {
+    if (!isAutomaticReplayBlocked(upstreamResponse) && !consoleGoUploadRetryGuard.attempted) {
       const uploadRejectionBody = await consoleGoUploadRejectionBody(
         upstreamResponse,
         consoleGoUploadRetryGuard.attempted,
         upstream.signal,
       );
       if (uploadRejectionBody !== undefined
+        && !replayRefusalBodyCode(uploadRejectionBody)
         && !configuredTransientSendBudgetExhausted()
         && isTransientConsoleGoUploadRejection({
           status: upstreamResponse.status,
@@ -1829,22 +1832,20 @@ export async function preparePassthroughExchange(
         continue passthroughRecovery;
       }
     }
-    // A rung the catalog advertises can still be refused upstream -- metadata describes the
-    // model's ladder, not this account's entitlement. Learn each refusal so later turns clamp
-    // before dispatch. Direct requests repair once; combo candidates may retry the next lower
-    // published rung until it works, the ladder ends, or the send budget is spent.
-    const downgrade = await refusedReasoningEffortDowngrade(upstreamResponse, upstream.signal, reasoningEffortDowngradeGuard,
-      options.comboAttempt, { provider: route.provider, modelId: parsed.modelId, requested: parsed.options.reasoning });
-    if (downgrade && !configuredTransientSendBudgetExhausted()) {
+    // Learn each refused effort. Direct requests repair once and Combo targets can walk the ladder.
+    const downgrade = isReplayRefusalResponse(upstreamResponse) ? undefined
+      : await refusedReasoningEffortDowngrade(upstreamResponse, upstream.signal, reasoningEffortDowngradeGuard,
+        options.comboAttempt, { provider: route.provider, modelId: parsed.modelId, requested: parsed.options.reasoning });
+    if (downgrade && !isAutomaticReplayBlocked(upstreamResponse) && !configuredTransientSendBudgetExhausted()) {
       reasoningEffortDowngradeGuard.attempted = true;
       parsed.options.reasoning = downgrade.effort;
       parsed._rawBody = withRawBodyReasoningEffort(parsed._rawBody, downgrade.effort);
-      // A combo keeps the refusal, so an unfunded rung still reaches combo failover as the original 400.
-      const refusal = options.comboAttempt ? upstreamResponse : undefined;
+      const refusal = reserveRetrySpend() ? await retainPacedRetryResponse(upstreamResponse, upstream.signal)
+        : options.comboAttempt ? upstreamResponse : undefined;
       if (!refusal) try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
       const result = await rebuildAndRefetch("reasoning-effort-downgrade", refusal);
       if ("failed" in result) return result.failed;
-      if (refusal) try { void refusal.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+      if (refusal && refusal !== result) try { void refusal.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
       upstreamResponse = result;
       continue passthroughRecovery;
     }
@@ -1862,17 +1863,20 @@ export async function preparePassthroughExchange(
       // Asked before the gate, which claims last: a replacement the budget cannot fund must not
       // spend the request's one grant.
       && remainingTransientSendBudget(transientSendAttempts()) > 0
-      && authorizeAmbiguousResend(socketDeathStage)
+      && claimRecoveryResend(socketDeathStage)
     ) {
-      try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
       console.warn(`[upstream-retry] codex websocket died before any Responses event (${safeHostLabel(request.url)}); `
         + "using one replacement over HTTP");
       let replacement: Response | undefined;
+      let unsafeReplacement = false, replacementReset = false;
       while (!replacement) {
         try {
           replacement = await sendAmbiguousReplacement().then(adoptObservedResponse);
         } catch (err) {
           if (upstream.signal.aborted) return transportFailureResponse(err);
+          replacementReset = isConnectionResetError(err);
+          if (reserveRetrySpend() && err instanceof SendBudgetExhaustedError) break passthroughRecovery;
+          if (err instanceof UnsafePhysicalReplacement) { unsafeReplacement = true; break; }
           // A replacement that reset before its head is the pre-header row again: a configured
           // second grant (and a send the budget can still fund) may buy one more send. The gate
           // claims from the request's finite allowance, so this loop is bounded by it.
@@ -1886,7 +1890,10 @@ export async function preparePassthroughExchange(
       }
       // The first send may already have run the turn, so a replacement that failed settles as
       // the refusal rather than as a transport error the client would retry.
-      upstreamResponse = replacement ? settleOperatorReplacement(replacement) : replayRefusalResponse();
+      if (unsafeReplacement) break passthroughRecovery;
+      try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+      upstreamResponse = replacement ? await settleOperatorReplacement(replacement, upstream.signal)
+        : replayRefusalResponse(replacementReset ? { code: "connection_reset" } : undefined); // Logs keep the observed reset.
       continue passthroughRecovery;
     }
 
@@ -1896,7 +1903,7 @@ export async function preparePassthroughExchange(
     const streamRecoveryContentType = upstreamResponse.headers.get("content-type")?.toLowerCase() ?? "";
     const protocolRecoveryCandidate = upstreamResponse.ok
       && !!upstreamResponse.body
-      && !isNonReplayableResponse(upstreamResponse)
+      && !isAutomaticReplayBlocked(upstreamResponse)
       // The WebSocket transport settles its own ambiguous failures and marks them
       // non-replayable; re-reading its body here would be a second owner of one exchange.
       && !isCodexWsUpstreamResponse(upstreamResponse)
@@ -1905,32 +1912,32 @@ export async function preparePassthroughExchange(
       // This preflight retains that event until output commits, so the two contracts cannot
       // share one body owner.
       && !(options.nativeControl && options.inboundTransport === "websocket")
-      && ambiguousResend() !== undefined
+      // Only a self-contained request can be replaced; any other preflight only delays its head.
+      && ambiguousResend()?.selfContained === true
       && remainingTransientSendBudget(transientSendAttempts()) > 0
       && (streamRecoveryContentType.includes("text/event-stream") || (!streamRecoveryContentType && upstreamRequestsStream));
     if (protocolRecoveryCandidate) {
-      upstreamResponse = deferProtocolSafeResetRecovery(
-        upstreamResponse,
+      const grokOAuthLogCtx = isXaiGrokOAuth(route.providerName, route.provider) ? logCtx : undefined;
+      // Selection may publish the replacement's own head until one is committed; see the helper.
+      upstreamResponse = await selectPassthroughResetResponse(
+        upstreamResponse, admissionState,
         { model: logCtx.model, provider: logCtx.provider },
-        (error, stage) => refetchAfterProtocolSafeReset(
+        (error, stage, signal, accepts) => refetchAfterProtocolSafeReset(
           (signal = upstream.signal) => sendAmbiguousReplacement(signal).then(adoptObservedResponse),
           error,
           {
-            abortSignal: upstream.signal,
+            abortSignal: AbortSignal.any([upstream.signal, signal]),
             label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
             attempts: remainingTransientSendBudget(transientSendAttempts()),
-            // The whole decision, including the stage the preflight observed and the grant the
-            // pre-header helper shares. A committed stage refuses here without touching the
-            // allowance, which is what keeps a turn that already emitted output from draining
-            // the replacement a later ambiguous reset would have been entitled to.
-            authorize: () => authorizeAmbiguousResend(stage),
-            acceptResponse: candidate => {
-              const type = candidate.headers.get("content-type")?.toLowerCase() ?? "";
-              return type.includes("text/event-stream") || (!type && upstreamRequestsStream);
-            },
+            // The observed stage gates the same replacement grant as pre-header recovery.
+            authorize: () => claimRecoveryResend(stage),
+            acceptTerminalRefusal: true,
+            projectTerminalRefusal: grokOAuthLogCtx ? candidate => projectXaiResetRefusal(candidate, signal, grokOAuthLogCtx) : undefined,
+            acceptResponse: candidate => accepts(candidate) && isResetReplacementStream(candidate, upstreamRequestsStream),
           },
         ),
-        { allowMissingContentType: !streamRecoveryContentType && upstreamRequestsStream },
+        { request, config, signal: upstream.signal, allowMissingContentType: !streamRecoveryContentType && upstreamRequestsStream, grokOAuthLogCtx,
+          delivery: canonicalBufferedJson ? "buffered-json" : options.comboAttempt ? "combo-child" : "direct-stream" },
       );
     }
     break;
@@ -1961,10 +1968,10 @@ export async function preparePassthroughExchange(
     },
     functionRepairSchemas,
     get outboundRequestBody(): Record<string, unknown> | undefined {
-      return outboundRequestBody;
+      return outboundRequestScope;
     },
     set outboundRequestBody(value: Record<string, unknown> | undefined) {
-      outboundRequestBody = value;
+      outboundRequestScope = outboundToolScope(value);
     },
     declaredWireToolNames,
     declaredBareWireToolNames,
@@ -1984,6 +1991,7 @@ export async function preparePassthroughExchange(
     connectMs: resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream }),
     localUpstream,
     upstreamResponse,
+    pool401OutcomeSettled,
     terminalOutcomeRecorded: preOutputRefusals.outcomeRecorded,
   };
 }

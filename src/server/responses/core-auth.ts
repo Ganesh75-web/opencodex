@@ -2,10 +2,11 @@ import { markProxyError } from "../../lib/client-error-body";
 import { applyClaudeBridgePoolSession } from "../claude-bridge-pool-session";
 import type { OcxProviderConfig, OcxConfig } from "../../types";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
-import type { CodexAuthContext } from "../../codex/auth-context";
+import type { CodexAuthContext, ResolveCodexAuthContextOptions } from "../../codex/auth-context";
 import type { RouteResult } from "../../router";
 import { routeConcreteModel } from "../../router";
 import type { HandleResponsesOptions } from "./core-options";
+import { isCodexDaybreakAlias } from "./codex-daybreak-wire";
 import {
   hasForwardableCodexBearer,
   validateForwardAdmissionCredential,
@@ -35,6 +36,8 @@ import { formatErrorResponse } from "../../bridge";
 import { clientCancelledResponse } from "./core-errors";
 import { formatCodexProviderForLog, handOffThreadAffinityGeneration } from "../../codex/routing";
 import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./codex-auth-error";
+import { canPortConversationState, collectConversationStateCarriers } from "./account-change-state";
+import { isToolLoopContinuation } from "./combo-tool-loop-pin";
 import {
   isTerminalCodexPoolRefreshFailure,
   forceRefreshCodexPoolToken,
@@ -47,8 +50,10 @@ import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { forceRefreshMainAccountToken, mainAccountTokenQuotaWriter } from "../../codex/main-account";
 import { rebindPoolCreditPolicy } from "../../codex/pool-credit-policy";
 import { safeCallerSessionId } from "../caller-session-identity";
+import type { MainHardLockCallerCheck } from "./main-hard-lock-routing";
 import { copyResponsesClientMetadata } from "../../adapters/openai-responses/transport";
-import { AgentAssertionUnsupportedError, agentAssertionUnsupportedResponse, authorizationCredential, carryAgentAssertionForCallerBearer, hasAgentAssertionAuthorization } from "../../lib/authorization-scheme";
+import { copyInternalSessionAffinityHeaders, isCommandCodeProviderTarget } from "../../providers/command-code-session";
+import { AgentAssertionUnsupportedError, agentAssertionUnsupportedResponse, authorizationCredential, carryAccountRoutingForCallerBearer, carryAgentAssertionForCallerBearer, hasAgentAssertionAuthorization } from "../../lib/authorization-scheme";
 
 /** Normalize caller aliases only on native egress; preserve ingress and fallback identity. */
 export function withClaudeNativeSession(headers: Headers, provider: OcxProviderConfig, sessionId?: string): Headers {
@@ -227,6 +232,16 @@ export function codexRouteCredentialOwnership(
 }
 
 
+/** Only a fresh request can leave this Pool for a different destination. */
+function portablePoolCandidate(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Object.hasOwn(body, "stream_id") || isToolLoopContinuation(body)) return false;
+  // Stored items and pending approvals belong to the provider which issued them.
+  const { input } = body as { input?: unknown };
+  if (Array.isArray(input) && input.some(item =>
+    item?.type === "item_reference" || item?.type === "mcp_approval_response")) return false;
+  return canPortConversationState(collectConversationStateCarriers(body)).portable;
+}
+
 /**
  * Resolve Codex auth for a route. On unusable contexts, releases any probe lease
  * before returning the 401 (nothing reaches upstream).
@@ -238,6 +253,9 @@ export async function resolveResponsesCodexAuth(
   options: HandleResponsesOptions,
   credentialDomainWasRewritten = false,
   retainAccountForUploadedFiles = false,
+  serviceTier?: string,
+  daybreakSelection?: ResolveCodexAuthContextOptions["daybreakSelection"],
+  fallbackCandidateBody?: unknown,
 ): Promise<ResponsesAuthResolution> {
   let authCtx: CodexAuthContext | undefined;
   // Ingress already refuses assertion_only; a later internal hop must not reach a pool or
@@ -311,6 +329,9 @@ export async function resolveResponsesCodexAuth(
         codexAuthPolicy: options.codexAuthPolicy,
         accountId: route.codexAccountId,
         modelId: route.modelId,
+        ...(daybreakSelection ? { daybreakSelection }
+          : isCanonicalOpenAiForwardProvider(route.provider) && isCodexDaybreakAlias(route.modelId)
+          ? { daybreakSelection: { model: route.provider.codexDaybreakModel } } : {}),
         substituteMainCredentialForDirect: substituteMainCredential,
         requestScopedMainCredential,
         beginCodexAccountSelection: codexAccountSelectionForTurn(options.turnAdmissionLease),
@@ -318,6 +339,12 @@ export async function resolveResponsesCodexAuth(
         signal: options.abortSignal,
         nativeMainRefreshDependencies: options.nativeMainRefreshDependencies,
         retainAccountForUploadedFiles,
+        serviceTier,
+        onInitialPoolEmpty: reasons => {
+          console.info("[codex] pool_selection_empty", JSON.stringify({
+            stage: "before_dispatch", reasons,
+          }));
+        },
       });
       options.onCodexAuthContextResolved?.(authCtx);
     } else {
@@ -381,10 +408,14 @@ export async function resolveResponsesCodexAuth(
     // Auth materialization keeps only its credential allowlist. Responses turns and compact
     // handoffs also need the provider's permitted metadata, without replacing selected identity.
     restoreResponsesClientMetadata(headers, authInputHeaders, route.provider, options.compactionRecoveryKind);
+    if (isCommandCodeProviderTarget(route.provider)) {
+      copyInternalSessionAffinityHeaders(headers, authInputHeaders);
+    }
     // dual_header: the assertion is first-party only and travels only beside the caller's own
     // unchanged Bearer, compared with the ORIGINAL request (injected credentials do not count).
     if (isCanonicalOpenAiForwardProvider(route.provider) && authCtx?.kind === "main" && !substituteMainCredential) {
       carryAgentAssertionForCallerBearer(headers, req.headers);
+      carryAccountRoutingForCallerBearer(headers, req.headers);
     }
     return {
       ok: true,
@@ -410,6 +441,7 @@ export async function resolveResponsesCodexAuth(
     if (err instanceof AgentAssertionUnsupportedError) return { ok: false, response: markProxyError(agentAssertionUnsupportedResponse()) };
     const response = mapCodexAuthContextErrorToResponse(err, {
       accountSelector: route.codexAccountNamespace,
+      poolCandidate: !authCtx && route.codexAccountId === undefined && portablePoolCandidate(fallbackCandidateBody),
       now: Date.now(),
     });
     if (response) return { ok: false, response };
@@ -646,7 +678,7 @@ export async function refreshNativeMainForwardAuth(args: {
 /** Inspect the original credential domain, before fallback changes the route or drops headers. */
 export function mainHardLockFallbackCallerCheck(
   req: Request, config: OcxConfig, options: HandleResponsesOptions,
-): (sourceModel: string) => Promise<(() => boolean) | null> {
+): MainHardLockCallerCheck {
   return async sourceModel => {
     let sourceRoute: ReturnType<typeof routeConcreteModel>;
     try { sourceRoute = routeConcreteModel(config, sourceModel); }

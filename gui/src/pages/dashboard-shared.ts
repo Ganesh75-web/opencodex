@@ -45,10 +45,11 @@ export async function requireJson<T>(res: Response, fallbackMessage?: string): P
 }
 
 export interface HealthData { status: string; version: string; uptime: number }
-export interface ProviderInfo { name: string; adapter: string; baseUrl: string; defaultModel?: string; hasApiKey: boolean }
-export interface ModelInfo { id: string; provider: string; namespaced: string; owned_by?: string; reasoningEfforts?: string[] }
+export interface ProviderInfo { name: string; adapter: string; baseUrl: string; defaultModel?: string; hasApiKey: boolean; authMode?: string; disabled?: boolean; nativeOnlyCompaction?: boolean }
+export interface ModelInfo { id: string; provider: string; namespaced: string; owned_by?: string; reasoningEfforts?: string[]; native?: boolean; disabled?: boolean; compactionRecoveryRedirected?: true }
 export interface SettingsData {
   codexAutoStart: boolean;
+  replayRefusalRetryable?: boolean;
   codexDesktopAuthless?: boolean;
   codexClientCompaction?: boolean;
   catalogRefreshPending?: boolean;
@@ -209,6 +210,7 @@ export function defaultUpdateChannel(version: string | undefined): UpdateChannel
 export function updateReasonLabel(reason: string | undefined, t: (key: TKey) => string): string {
   switch (reason) {
     case "source_checkout": return t("dash.updateReason.source_checkout");
+    case "managed_release": return t("dash.updateReason.managed_release");
     case "latest_unavailable": return t("dash.updateReason.latest_unavailable");
     case "already_latest": return t("dash.updateReason.already_latest");
     case "externally_managed": return t("dash.updateReason.externally_managed");

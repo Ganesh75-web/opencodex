@@ -22,6 +22,30 @@ function poolReport(current: unknown = { weeklyPercent: 70, updatedAt: observedA
 }
 const render = (node: ReactNode) => renderToStaticMarkup(<LanguageProvider>{node}</LanguageProvider>);
 
+test("Mistral budget windows display unknown without a false zero", () => {
+  const report = { quota: { updatedAt: observedAt, unknownBudgetWindows: [
+    { label: "API budget (EDU)", resetAt: Date.UTC(2026, 11, 1) },
+    { label: "Vibe budget (EDU)", resetAt: Date.UTC(2026, 11, 1) },
+  ] } };
+  const markup = render(<ProviderCurrentQuota report={report} />);
+  expect(markup).toContain("API budget (EDU)");
+  expect(markup).toContain("Vibe budget (EDU)");
+  expect(markup).toContain("Quota unknown");
+  expect(markup).not.toContain("0% used");
+});
+
+test("Mistral measured budgets use the existing quota renderer", () => {
+  const report = { quota: { updatedAt: observedAt, customWindows: [
+    { label: "API budget", displayLabel: "API budget (EUR 2.50 of EUR 20.00 used; EDU)", percent: 12.5, resetAt: Date.UTC(2026, 11, 1) },
+    { label: "Vibe budget", displayLabel: "Vibe budget (EUR 0.20 of EUR 10.00 used; EDU)", percent: 2, resetAt: Date.UTC(2026, 11, 1) },
+  ] } };
+  const markup = render(<ProviderCurrentQuota report={report} />);
+  expect(markup).toContain("API budget (EUR 2.50 of EUR 20.00 used; EDU)");
+  expect(markup).toContain("Vibe budget (EUR 0.20 of EUR 10.00 used; EDU)");
+  expect(markup).toContain("13% used");
+  expect(markup).toContain("2% used");
+});
+
 test("current quota projection uses the account measurement and timestamp, never the aggregate", () => {
   const projected = currentAccountQuotaReport(poolReport());
   expect(accountQuotaFromReport(projected)?.weeklyPercent).toBe(70);
@@ -115,4 +139,23 @@ test("safe account failure categories reach both current and all-account quota v
   expect(unknown).not.toContain("hostname");
   const recovered = render(<ProviderAccountQuota {...reading} quotaUnavailable={false} />);
   expect(recovered).not.toContain("hostname");
+});
+
+test("Kiro credit counts accompany the pooled percentage and the separate bonus bar", () => {
+  const quota = { monthlyPercent: 25, updatedAt: observedAt, customWindows: [{ label: "Bonus credits", percent: 0 }],
+    kiroCreditPools: { total: { used: 125.25, limit: 501 }, bonus: { used: 0, limit: 300 } } };
+  const markup = render(<ProviderCurrentQuota report={{ quota }} />);
+  expect(markup).toContain("25% used");
+  expect(markup).toContain("125.25 / 501 Credits");
+  expect(markup).toContain("0 / 300 Credits");
+  expect(markup.match(/class="kiro-credit-pair"/g)).toHaveLength(2);
+});
+
+test("legacy or malformed credit data leaves the percentage alone", () => {
+  for (const kiroCreditPools of [undefined, { total: { used: NaN, limit: 500 } }, { total: { used: 5, limit: 0 } }]) {
+    const quota = { monthlyPercent: 45, updatedAt: observedAt, kiroCreditPools };
+    const markup = render(<ProviderCurrentQuota report={{ quota }} />);
+    expect(markup).toContain("45% used");
+    expect(markup).not.toContain("kiro-credit-pair");
+  }
 });

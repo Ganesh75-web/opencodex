@@ -4,7 +4,15 @@ import { anthropicProviderIdentityError, cmdAnthropicAccountThreshold } from "./
 import { isReservedCodexAccountWord, reportCodexAccountTargetError, resolveCodexAccountTarget } from "./account-target";
 import { hasPassiveAccountQuota } from "../providers/quota";
 import { isWeeklyAllowancePercent } from "../providers/quota-types";
-import { terminalSafeText } from "./runtime-api";
+import { readSecretLine, terminalSafeText } from "./runtime-api";
+import {
+  ANTIGRAVITY_RISK_ACK_FIELD,
+  ANTIGRAVITY_RISK_CLI_FLAG,
+  ANTIGRAVITY_RISK_REFUSAL_CODE,
+  antigravityRiskDecisionMessage,
+  resolveAntigravityRiskAcknowledgement,
+} from "../oauth/antigravity-risk";
+import { isAgentDriven } from "./agent-driven";
 import { closeSync, openSync, readSync, readFileSync, statSync } from "node:fs";
 import {
   MAX_ACCOUNT_PRIORITY,
@@ -15,6 +23,7 @@ import {
 import {
   apiError,
   apiJson,
+  accountClassificationConfig,
   classifyAccount,
   fetchCodexRows,
   fetchProviderQuotaReport,
@@ -50,7 +59,7 @@ const EXTENDED_USAGE = `Usage:
   ocx account pause <provider> <id|alias|main> [--json]
   ocx account resume <provider> <id|alias|main> [--if-healthy] [--json]
   ocx account pause-exhausted <provider> [--json]
-  ocx account strategy <provider> [<quota|round-robin|fill-first|least-loaded|reset-first>] [--json]
+  ocx account strategy <provider> [<quota|round-robin|fill-first|reset-near-weighted|least-loaded|reset-first|preserve-long-quota>] [--json]
   ocx account sticky <provider> [<1-100>] [--json]
   ocx account routes <anthropic|anthropic2> [--file <json-file>|--clear] [--json]
   ocx account remove <provider> <id|alias|main> --yes [--json]
@@ -290,7 +299,7 @@ function quotaParts(quota: ProviderQuotaDto): string[] {
   // Same rule as the dashboard: a routed row with the same label wins over a display-only one.
   const routed = new Set((quota.customWindows ?? []).map(window => window.label));
   for (const window of quota.displayWindows ?? []) {
-    if (routed.has(window.label)) continue;
+    if (routed.has(window.label) || (window.label === "5h" && quota.fiveHourPercent !== undefined)) continue;
     const share = isWeeklyAllowancePercent(window.weeklyAllowancePercent) ? `up to ${window.weeklyAllowancePercent}% of weekly; ` : "";
     add(terminalSafeText(window.label), window.percent, window.resetAt, `${share}not in effect`);
   }
@@ -558,6 +567,7 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
   const formatArg = flagValue(args, "--format");
   const fileArg = flagValue(args, "--file");
   const fromStdin = flag(args, "--stdin");
+  const acceptRisk = flag(args, ANTIGRAVITY_RISK_CLI_FLAG);
   const provider = args.shift();
 
   // Admission happens before source I/O. In particular, an inline JSON positional argument is
@@ -574,6 +584,25 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
   const hasFile = fileArg.found && typeof fileArg.value === "string" && fileArg.value.length > 0;
   if (args.length > 0 || hasFile === fromStdin || (fileArg.found && !hasFile)) {
     return usage("Error: choose exactly one bounded source: --file <path> or --stdin");
+  }
+
+  // Before reading the document: an imported Antigravity credential carries the same account
+  // risk as a fresh login. With --stdin the document owns stdin, so only the flag can accept.
+  const stdinInput: AccountStdin = deps.stdinImpl ?? process.stdin;
+  const decision = await resolveAntigravityRiskAcknowledgement({
+    flag: acceptRisk,
+    interactive: !fromStdin && stdinInput.isTTY === true
+      && (deps.antigravityRisk?.promptVisible ?? (() => process.stderr.isTTY === true))(),
+    agentDriven: (deps.antigravityRisk?.agentDriven ?? isAgentDriven)(),
+    warn: text => console.error(text),
+    ask: async question => {
+      process.stderr.write(question);
+      return await readSecretLine(deps, "confirmation");
+    },
+  });
+  if (decision !== "accepted") {
+    console.error(antigravityRiskDecisionMessage(decision));
+    return 1;
   }
 
   let source: string;
@@ -611,6 +640,7 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
       provider,
       format: formatArg.value,
       document,
+      [ANTIGRAVITY_RISK_ACK_FIELD]: true,
     }, { signal: controller.signal });
   } finally {
     clearTimeout(timer);
@@ -621,7 +651,9 @@ export async function cmdImport(args: string[], deps: AccountDeps): Promise<numb
     return 1;
   }
   if (response.status !== 200) {
-    if (IMPORT_CODES.has(response.json.code as AccountImportCode)) {
+    if (response.json.code === ANTIGRAVITY_RISK_REFUSAL_CODE) {
+      console.error(`Error: ${ANTIGRAVITY_RISK_REFUSAL_CODE}`);
+    } else if (IMPORT_CODES.has(response.json.code as AccountImportCode)) {
       console.error(`Error: ${response.json.code as AccountImportCode}`);
     } else {
       console.error(`Error: import_request_failed (status ${response.status})`);
@@ -732,10 +764,14 @@ export async function cmdPriority(args: string[], deps: AccountDeps): Promise<nu
   const requestedId = args.shift();
   const requestedPriority = args.shift();
   if (!name || !requestedId || args.length) return usage();
-  const classified = configAndType(deps, name);
+  // On a Remote Link Child the pools live on the Home, so classify against its providers.
+  const classification = await accountClassificationConfig(deps, deps.loadConfigImpl?.() ?? loadConfig());
+  if ("error" in classification) return usage(`Error: ${classification.error}`);
+  const classified = classifyAccount(classification.config, name);
   if ("error" in classified) return usage(`Error: ${classified.error}`);
-  if (classified.type !== "codex") {
-    return usage("Error: selection order only applies to the openai Codex account pool");
+  const anthropicPool = classified.type === "oauth" && isAnthropicOAuthInstance(name);
+  if (classified.type !== "codex" && !anthropicPool) {
+    return usage("Error: selection order only applies to the openai Codex and Anthropic OAuth account pools");
   }
   // Validate before touching the network so a typo never reaches the proxy.
   let priority: number | null | undefined;
@@ -748,6 +784,7 @@ export async function cmdPriority(args: string[], deps: AccountDeps): Promise<nu
 
   const baseUrl = await resolveBaseUrl(deps);
   if (!baseUrl) return proxyUnreachable();
+  if (anthropicPool) return anthropicPriority(deps, baseUrl, name, requestedId, priority, wantsJson);
   const target = await resolveCodexAccountTarget(deps, baseUrl, requestedId);
   if ("networkDown" in target) return proxyUnreachable(target.transportError);
   if ("error" in target) {
@@ -797,6 +834,43 @@ export async function cmdPriority(args: string[], deps: AccountDeps): Promise<nu
   // which means a write storing the order an account already had still releases it. Without
   // this line that is a silent side effect of a command that looks purely declarative.
   console.error('Also releases any manual "use this account now" pin, on any account.');
+  return 0;
+}
+
+/**
+ * The Anthropic OAuth pools keep the order on the account row, so both the read and the write go
+ * through the generic OAuth account routes. Same output shape as the Codex branch above.
+ */
+async function anthropicPriority(
+  deps: AccountDeps, baseUrl: string, name: string, requested: string, priority: number | null | undefined, wantsJson: boolean,
+): Promise<number> {
+  const list = await apiJson(deps, baseUrl, "GET", `/api/oauth/accounts?provider=${name}`);
+  if (list.status === 0) return proxyUnreachable(list.transportError);
+  if (list.status !== 200) return apiError(list.json, `failed to read ${name} accounts`, list.status);
+  const rows: unknown[] = Array.isArray(list.json?.accounts) ? list.json.accounts : [];
+  const target = resolveGenericOAuthAccountTarget(rows, requested);
+  if ("error" in target) return usage(`Error: ${target.error}`);
+  const row = rows.find(candidate => (candidate as { id?: unknown } | null)?.id === target.id) as { priority?: unknown };
+  if (typeof row.priority !== "number") {
+    return apiError({}, "proxy does not support Anthropic account selection order; upgrade and restart it", list.status);
+  }
+  const report = (value: number, verb: string) => {
+    if (wantsJson) console.log(JSON.stringify({ ok: true, provider: name, id: target.id, priority: value, preset: priorityPresetName(value) }, null, 2));
+    else console.log(`${name}: ${requested} selection order ${verb} ${formatPriority(value)}`);
+  };
+  if (priority === undefined) {
+    report(normalizeAccountPriority(row.priority), "is");
+    return 0;
+  }
+  const response = await apiJson(deps, baseUrl, "PUT", "/api/oauth/accounts/priority", { provider: name, accountId: target.id, priority });
+  if (response.status === 0) return proxyUnreachable(response.transportError);
+  if (response.status !== 200) return apiError(response.json, `failed to set selection order for ${requested}`, response.status);
+  const applied = parseAccountPriority(response.json.priority);
+  if (response.json.provider !== name || response.json.accountId !== target.id || applied === null) {
+    return apiError({}, "invalid account selection order response", response.status);
+  }
+  report(applied, "is now");
+  console.error("While the pool is enabled, takes effect from the next new session or recovery; sessions already bound to an account keep it.");
   return 0;
 }
 
@@ -1083,6 +1157,8 @@ async function poolSetting(
           : autoSwitchThreshold > 0
           ? (strategy === "fill-first"
               ? `drain at ${autoSwitchThreshold}%`
+              : strategy === "preserve-long-quota"
+              ? `preserve long-term quota below ${autoSwitchThreshold}%`
               : strategy === "reset-first"
               ? `nearest reset below ${autoSwitchThreshold}%`
               : `switch at ${autoSwitchThreshold}%`)
@@ -1184,7 +1260,7 @@ export async function cmdRoutes(args: string[], deps: AccountDeps): Promise<numb
     try {
       const info = statSync(file.value!);
       if (!info.isFile() || info.size > 64 * 1024) return usage("Error: route file must be a regular JSON file of at most 64 KiB");
-      routes = JSON.parse(readFileSync(file.value!, "utf8"));
+      routes = JSON.parse(readFileSync(file.value!, "utf8").replace(/^\uFEFF/, ""));
     } catch {
       return usage("Error: could not read a valid JSON route file");
     }

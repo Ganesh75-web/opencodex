@@ -4,15 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { usageLogPath } from "../../src/usage/log";
+import { protectedHomeForTests } from "../../src/lib/test-home-guard";
 import {
   addRequestLog,
   clearRequestLogsForTests,
   evictOldestRequestLogForBudget,
   getRequestLogEntries,
+  hydrateRequestLogsFromDisk,
+  rehydrateRequestLogsAfterLedgerReplacement,
   type RequestLogEntry,
 } from "../../src/server/request-log";
+import { mergeLogDelta } from "../../gui/src/pages/log-poll";
 import type { OcxConfig } from "../../src/types";
+import { markNativeGeminiProtocol, protocolTraceForRequest } from "../../src/protocols/trace";
 import { buildRouteDecisionTrace } from "../../src/routing/trace";
+import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { summarizeUsage } from "../../src/usage/summary";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
@@ -24,6 +30,7 @@ interface LogPollEnvelope {
   generatedAt: number;
   timeZone: string;
   total: number;
+  classifierStage?: "all" | "stage1" | "stage2";
 }
 
 async function readLogPoll(query = "", cursor?: string): Promise<LogPollEnvelope> {
@@ -59,6 +66,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearRequestLogsForTests();
+  closeRequestHistoryIndex();
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
   if (testDir) removeTreeWithRetry(testDir);
@@ -88,6 +96,84 @@ function baseEntry(overrides: Partial<RequestLogEntry>): RequestLogEntry {
 }
 
 describe("GET /api/logs display metrics", () => {
+  test("classifier selectors compose before live pagination and distinguish marked from all traffic", async () => {
+    addRequestLog(baseEntry({ requestId: "one", timestamp: 1000, classifierStage: "stage1" }));
+    for (let index = 0; index < 130; index += 1) addRequestLog(baseEntry({ requestId: `ordinary-${index}`, timestamp: 1000 }));
+    addRequestLog(baseEntry({ requestId: "two", timestamp: 1000, classifierStage: "stage2" }));
+    addRequestLog(baseEntry({ requestId: "one-new", timestamp: 1000, classifierStage: "stage1" }));
+    addRequestLog(baseEntry({ requestId: "other-provider", timestamp: 1000, provider: "openai", classifierStage: "stage1" }));
+    for (const [query, expected, total] of [
+      ["classifierStage=all&provider=anthropic&limit=1", ["one-new"], 3],
+      ["classifierStage=all&provider=anthropic&limit=1&offset=1", ["two"], 3],
+      ["classifierStage=all&provider=anthropic&limit=1&offset=2", ["one"], 3],
+      ["classifierStage=stage1&provider=anthropic&tail=1", ["one-new"], 1],
+      ["classifierStage=stage2&model=claude-3-haiku-20240307", ["two"], 1],
+      ["classifierStage=stage2&status=500", [], 0],
+      ["classifierStage=all&provider=missing", [], 0],
+      ["limit=1", ["other-provider"], 134],
+    ] as const) {
+      const body = await readLogPoll(query);
+      expect(body.logs.map(row => row.requestId)).toEqual([...expected]);
+      expect(body.total).toBe(total);
+      const selector = new URLSearchParams(query).get("classifierStage");
+      if (selector === null) expect(body).not.toHaveProperty("classifierStage");
+      else expect(body.classifierStage).toBe(selector);
+    }
+    const first = await readLogPoll("classifierStage=stage1");
+    const switched = await readLogPoll("classifierStage=stage2", first.cursor);
+    expect(switched.reset).toBe(true);
+    expect(switched.logs.map(row => row.requestId)).toEqual(["two"]);
+    for (const selector of ["all", "stage1", "stage2"] as const) {
+      const query = `classifierStage=${selector}`;
+      const snapshot = await readLogPoll(query);
+      expect(snapshot.classifierStage).toBe(selector);
+      const empty = await readLogPoll(query, snapshot.cursor);
+      expect(empty.logs).toEqual([]);
+      expect(empty.classifierStage).toBe(selector);
+      addRequestLog(baseEntry({ requestId: `follow-${selector}`, classifierStage: selector === "all" ? "stage1" : selector }));
+      const appended = await readLogPoll(query, empty.cursor);
+      expect(appended.logs.map(row => row.requestId)).toEqual([`follow-${selector}`]);
+      expect(appended.classifierStage).toBe(selector);
+    }
+    const unfiltered = await readLogPoll();
+    expect(unfiltered).not.toHaveProperty("classifierStage");
+    expect(await readLogPoll("", unfiltered.cursor)).not.toHaveProperty("classifierStage");
+  });
+
+  test("live API rejects invalid or repeated classifier selectors instead of silently widening", async () => {
+    for (const selector of ["", "unknown", "STAGE1", "stage1&classifierStage=stage2", "all&classifierStage=all"]) {
+      const url = new URL(`http://localhost/api/logs?classifierStage=${selector}`);
+      const response = await handleManagementAPI(new Request(url), url, config);
+      expect(response?.status).toBe(400);
+      expect(await response!.json()).toMatchObject({ error: { code: "invalid_classifier_stage" } });
+    }
+  });
+
+  test("native Gemini OAuth replay reports only the subtotal of priced attempts", async () => {
+    const provider = "google-antigravity", model = "gemini-4-neon-medium";
+    const usage = { inputTokens: 100, outputTokens: 10 };
+    const attempt = { provider, model, adapter: "google", durationMs: 100, sendCount: 1, accountLogLabel: "o123abc" as const };
+    const row = baseEntry({
+      provider, model, usage, usageStatus: "unreported",
+      attempts: [
+        { ...attempt, ordinal: 1, status: 401, recoveryKinds: [], usageStatus: "unreported" },
+        { ...attempt, ordinal: 2, status: 200, recoveryKinds: ["oauth-401"], usageStatus: "reported", usage },
+      ],
+    });
+    markNativeGeminiProtocol(row);
+    row.protocolTrace = protocolTraceForRequest(row, undefined);
+    addRequestLog(row);
+    const ledgerBefore = readFileSync(usageLogPath(), "utf8");
+    const [dto] = await readLogs();
+    expect(dto!.attempts[0].displayMetrics.cost.kind).toBe("unavailable");
+    expect(dto!.attempts[1].displayMetrics.cost.kind).toBe("value");
+    const subtotalUsd = dto!.attempts[1].displayMetrics.cost.estimate.cost.total;
+    expect(subtotalUsd).toBeGreaterThan(0);
+    expect(dto!.displayMetrics.cost).toEqual({ kind: "partial", subtotalUsd, unpricedAttempts: 1 });
+    expect(dto!.attempts.map((item: { accountLogLabel: string }) => item.accountLogLabel)).toEqual(["o123abc", "o123abc"]);
+    expect(readFileSync(usageLogPath(), "utf8")).toBe(ledgerBefore);
+  });
+
   test("parent, individual attempt DTO and summary agree on unresolved slash cost without rewriting history", async () => {
     const model = "anthropic/claude-3-haiku-20240307";
     const row = baseEntry({
@@ -305,19 +391,16 @@ describe("GET /api/logs display metrics", () => {
     expect(resolvedTarget).toBe(join(testDir, "usage.jsonl"));
     expect(readFileSync(resolvedTarget, "utf-8")).toContain(requestId);
 
-    // The default location (what the resolver returns with no OPENCODEX_HOME
-    // override) must never be the write target for this suite.
-    const previousHome = process.env.OPENCODEX_HOME;
-    delete process.env.OPENCODEX_HOME;
-    try {
-      const defaultTarget = usageLogPath();
-      expect(defaultTarget).not.toBe(resolvedTarget);
-      if (existsSync(defaultTarget)) {
-        expect(readFileSync(defaultTarget, "utf-8")).not.toContain(requestId);
-      }
-    } finally {
-      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-      else process.env.OPENCODEX_HOME = previousHome;
+    // The fixture must stay clear of both the protected home and the sandbox's default.
+    const protectedHome = protectedHomeForTests();
+    expect(protectedHome).toBeTruthy();
+    expect(resolvedTarget).not.toBe(usageLogPath(protectedHome!));
+    const sandboxHome = process.env.HOME;
+    if (!sandboxHome || sandboxHome === process.env.OCX_REAL_HOME) throw new Error("test HOME was not isolated");
+    const defaultTarget = usageLogPath(join(sandboxHome, ".opencodex"));
+    expect(defaultTarget).not.toBe(resolvedTarget);
+    if (existsSync(defaultTarget)) {
+      expect(readFileSync(defaultTarget, "utf-8")).not.toContain(requestId);
     }
   });
 });
@@ -417,6 +500,74 @@ describe("GET /api/logs snapshot polling", () => {
     }
   });
 
+  test("a full ring sends only the rows logged since the cursor and still resets for every other change", async () => {
+    const seed = (prefix: string) => () => Array.from({ length: 2000 }, (_, index) =>
+      ({ ...baseEntry({ requestId: `${prefix}-${index}`, timestamp: index + 1 }), client: "unknown" as const }));
+    const append = (count: number) => { for (let index = 0; index < count; index++) addRequestLog(baseEntry({})); };
+    expect(hydrateRequestLogsFromDisk(seed("seed"))).toBe(2000);
+    let held = await readLogPoll("limit=2000");
+    const check = async (reset: boolean, sent: number) => {
+      const poll = await readLogPoll("limit=2000", held.cursor);
+      expect({ reset: poll.reset, sent: poll.logs.length }).toEqual({ reset, sent });
+      const logs = poll.reset ? poll.logs : mergeLogDelta(held.logs, poll.logs);
+      expect(logs).toEqual((await readLogPoll("limit=2000")).logs);
+      held = { ...poll, logs };
+    };
+    append(1);
+    await check(false, 1);
+    append(3);
+    await check(false, 3);
+    await check(false, 0);
+    append(1);
+    getRequestLogEntries()[7]!.status = 500;
+    await check(true, 2000);
+    // A budget eviction can be hidden by the next append before the client polls.
+    evictOldestRequestLogForBudget();
+    append(1);
+    await check(true, 2000);
+    evictOldestRequestLogForBudget();
+    await check(true, 1999);
+    append(2);
+    await check(false, 2);
+    rehydrateRequestLogsAfterLedgerReplacement(seed("replacement"));
+    await check(true, 2000);
+  });
+
+  test("a page of the newest rows follows new ones by the same rule, filtered or not", async () => {
+    const append = (...ids: string[]) => {
+      for (const requestId of ids) addRequestLog(baseEntry({ requestId, provider: requestId.startsWith("x") ? "openai" : "anthropic" }));
+    };
+    const ids = (poll: LogPollEnvelope) => poll.logs.map(row => row.requestId);
+    append("a", "x1", "b", "c");
+    const page = await readLogPoll("limit=3");
+    const filtered = await readLogPoll("provider=anthropic&limit=3");
+    append("x2", "d");
+    const nextPage = await readLogPoll("limit=3", page.cursor);
+    expect({ reset: nextPage.reset, ids: ids(nextPage) }).toEqual({ reset: false, ids: ["x2", "d"] });
+    const nextFiltered = await readLogPoll("provider=anthropic&limit=3", filtered.cursor);
+    expect({ reset: nextFiltered.reset, ids: ids(nextFiltered) }).toEqual({ reset: false, ids: ["d"] });
+    // The row that left the filtered page was edited afterwards, so what the client holds is unproven.
+    getRequestLogEntries()[0]!.status = 500;
+    expect((await readLogPoll("provider=anthropic&limit=3", filtered.cursor)).reset).toBe(true);
+    // A burst as large as the page keeps nothing the client already has.
+    append("e", "f", "g");
+    const burst = await readLogPoll("limit=3", nextPage.cursor);
+    expect({ reset: burst.reset, ids: ids(burst) }).toEqual({ reset: true, ids: ["e", "f", "g"] });
+  });
+
+  test("a cursor whose count disagrees with its fingerprint resets the window", async () => {
+    addRequestLog(baseEntry({ requestId: "first" }));
+    addRequestLog(baseEntry({ requestId: "second" }));
+    const initial = await readLogPoll("limit=2");
+    const payload = JSON.parse(Buffer.from(initial.cursor, "base64url").toString());
+    for (const n of [0, 3]) {
+      const stale = Buffer.from(JSON.stringify({ ...payload, n })).toString("base64url");
+      const poll = await readLogPoll("limit=2", stale);
+      expect(poll.reset).toBe(true);
+      expect(poll.logs).toEqual(initial.logs);
+    }
+  });
+
   test("legacy cursors reset; invalid cursors return generic errors without reflecting input", async () => {
     addRequestLog(baseEntry({ requestId: "private-row" }));
     const legacy = Buffer.from(JSON.stringify({ v: 1, t: 1, id: "private-row" })).toString("base64url");
@@ -432,6 +583,150 @@ describe("GET /api/logs snapshot polling", () => {
       expect(response?.status).toBe(400);
       expect(await response!.json()).toEqual({ error: { code: "invalid_cursor", message: "invalid cursor" } });
     }
+  });
+});
+
+/**
+ * #8452 — a credit-billed row was served as `{input:0,output:0,...,total:X}`, which the Logs
+ * detail panel rendered as four token component charges of $0.0000 beside a nonzero total.
+ * The DTO now names the billing basis so no client has to infer an allocation the proxy never had.
+ */
+describe("GET /api/logs credit-billed cost", () => {
+  const creditConfig = {
+    port: 0,
+    defaultProvider: "kiro",
+    providers: { kiro: { adapter: "kiro", baseUrl: "https://runtime.us-east-1.kiro.dev", authMode: "oauth", creditPriceUsd: 0.04 } },
+  } as unknown as OcxConfig;
+  const kiroUsage = { inputTokens: 600_000, outputTokens: 400, providerCredits: 1.95, estimated: true };
+
+  afterEach(() => refreshUserCostOverlays(config));
+
+  test("a credit row serves credits and price, never a fabricated token split", async () => {
+    refreshUserCostOverlays(creditConfig);
+    addRequestLog(baseEntry({ provider: "kiro", model: "claude-opus-5.5", usageStatus: "estimated", usage: kiroUsage }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toEqual({ source: "provider-credits", providerCredits: 1.95, creditPriceUsd: 0.04 });
+    expect(cost.estimate.cost.total).toBeCloseTo(1.95 * 0.04, 9);
+  });
+
+  test.each(["/api/logs", "/api/request-history", "/api/request-history/incomplete-credits", "/api/request-history/incomplete-credits/route-decision"])("%s omits incomplete credit readings", async path => {
+    refreshUserCostOverlays(creditConfig);
+    const incompleteUsage = { ...kiroUsage, providerCredits: -1 };
+    addRequestLog(baseEntry({
+      requestId: "incomplete-credits", provider: "kiro", model: "claude-opus-5.5",
+      usageStatus: "estimated", usage: incompleteUsage,
+      attempts: [
+        { ordinal: 1, provider: "kiro", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: incompleteUsage },
+        { ordinal: 2, provider: "kiro", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: { ...kiroUsage, providerCredits: 0 } },
+      ],
+    }));
+    const url = new URL(path, "http://localhost");
+    const response = await handleManagementAPI(new Request(url), url, config);
+    expect(response?.status).toBe(200);
+    const body = await response!.json();
+    if (path.endsWith("/route-decision")) {
+      expect(body.attemptSequence[0].usage).not.toHaveProperty("providerCredits");
+      expect(body.attemptSequence[1].usage.providerCredits).toBe(0);
+      return;
+    }
+    const dto = (body.logs ?? body.entries)?.find((row: Record<string, unknown>) => row.requestId === "incomplete-credits") ?? body;
+    expect(dto.usage.outputTokens).toBe(kiroUsage.outputTokens);
+    expect(dto.usage).not.toHaveProperty("providerCredits");
+    expect(dto.attempts[0].usage).not.toHaveProperty("providerCredits");
+    expect(dto.attempts[1].usage.providerCredits).toBe(0);
+    const unavailable = { kind: "unavailable", reason: "credit_cost_unrepresentable" };
+    expect(dto.displayMetrics.cost).toEqual(unavailable);
+    expect(dto.attempts[0].displayMetrics.cost).toEqual(unavailable);
+  });
+
+  test("a mixed combo serves its per-attempt basis and a mixed parent marker", async () => {
+    refreshUserCostOverlays(creditConfig);
+    addRequestLog(baseEntry({
+      provider: "combo", model: "combo/mixed", usage: { inputTokens: 601_000, outputTokens: 500 },
+      attempts: [
+        { ordinal: 1, provider: "kiro", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: kiroUsage },
+        { ordinal: 2, provider: "anthropic", model: "claude-3-haiku-20240307", adapter: "anthropic", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "reported", usage: { inputTokens: 1_000, outputTokens: 100 } },
+      ],
+    }));
+    const [dto] = await readLogs();
+    expect(dto!.displayMetrics.cost.kind).toBe("value");
+    expect(dto!.displayMetrics.cost.estimate.billing).toEqual({ source: "mixed" });
+    expect(dto!.attempts[0].displayMetrics.cost.estimate.billing).toEqual({ source: "provider-credits", providerCredits: 1.95, creditPriceUsd: 0.04 });
+    expect(dto!.attempts[1].displayMetrics.cost.estimate.billing).toBeUndefined();
+  });
+
+  test("an unrepresentable credit charge is unavailable, not a token estimate", async () => {
+    refreshUserCostOverlays(creditConfig);
+    addRequestLog(baseEntry({
+      provider: "kiro", model: "claude-opus-5.5", usageStatus: "estimated",
+      usage: { inputTokens: 1_000, outputTokens: 10, providerCredits: Number.MAX_VALUE, estimated: true },
+    }));
+    const [dto] = await readLogs();
+    expect(dto!.displayMetrics.cost).toEqual({ kind: "unavailable", reason: "credit_cost_unrepresentable" });
+  });
+
+  test("a corrupt token count on a token-priced row is unavailable, not null-bearing JSON", async () => {
+    addRequestLog(baseEntry({
+      provider: "anthropic", model: "claude-opus-5-5", usageStatus: "reported",
+      usage: { inputTokens: 1e308, outputTokens: 1e308 },
+    }));
+    const [dto] = await readLogs();
+    expect(dto!.displayMetrics.cost).toEqual({ kind: "unavailable", reason: "invalid_usage" });
+  });
+
+  test("a mixed-price combo names per-attempt credit charges and a mixed parent", async () => {
+    refreshUserCostOverlays({
+      port: 0,
+      defaultProvider: "kiro",
+      providers: {
+        kiro: { adapter: "kiro", baseUrl: "https://runtime.us-east-1.kiro.dev", authMode: "oauth", creditPriceUsd: 0.04 },
+        "kiro-alt": { adapter: "kiro", baseUrl: "https://runtime.us-east-1.kiro.dev", authMode: "oauth", creditPriceUsd: 0.02 },
+      },
+    } as unknown as OcxConfig);
+    addRequestLog(baseEntry({
+      provider: "combo", model: "combo/mixed", usage: { inputTokens: 1_200_000, outputTokens: 800 },
+      attempts: [
+        { ordinal: 1, provider: "kiro", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: kiroUsage },
+        { ordinal: 2, provider: "kiro-alt", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: kiroUsage },
+      ],
+    }));
+    const [dto] = await readLogs();
+    expect(dto!.displayMetrics.cost.kind).toBe("value");
+    expect(dto!.displayMetrics.cost.estimate.billing).toEqual({ source: "mixed" });
+    expect(dto!.attempts.map(attempt => attempt.displayMetrics.cost)).toEqual([
+      expect.objectContaining({ kind: "value", estimate: expect.objectContaining({ billing: { source: "provider-credits", providerCredits: 1.95, creditPriceUsd: 0.04 } }) }),
+      expect.objectContaining({ kind: "value", estimate: expect.objectContaining({ billing: { source: "provider-credits", providerCredits: 1.95, creditPriceUsd: 0.02 } }) }),
+    ]);
+  });
+
+  test("a combo parent names an unrepresentable credit attempt instead of a generic missing price", async () => {
+    refreshUserCostOverlays(creditConfig);
+    addRequestLog(baseEntry({
+      provider: "combo", model: "combo/oversized", usage: { inputTokens: 601_000, outputTokens: 500 },
+      attempts: [
+        { ordinal: 1, provider: "kiro", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: kiroUsage },
+        { ordinal: 2, provider: "kiro", model: "claude-opus-5.5", adapter: "kiro", status: 200, durationMs: 900, sendCount: 1, recoveryKinds: [], usageStatus: "estimated", usage: { inputTokens: 1_000, outputTokens: 10, providerCredits: Number.MAX_VALUE, estimated: true } },
+      ],
+    }));
+    const [dto] = await readLogs();
+    // The combo total is unavailable because one attempt is; the reason must point at the credit
+    // price the operator set rather than at an ordinary unmatched price.
+    expect(dto!.displayMetrics.cost).toEqual({ kind: "unavailable", reason: "credit_cost_unrepresentable" });
+    expect(dto!.attempts[1].displayMetrics.cost).toEqual({ kind: "unavailable", reason: "credit_cost_unrepresentable" });
+  });
+
+  test("an oversized configured price is rejected before it can price anything", async () => {
+    const { configSchema } = await import("../../src/config/schema/config-schema");
+    const provider = { adapter: "kiro", baseUrl: "https://runtime.us-east-1.kiro.dev", authMode: "oauth" };
+    const withPrice = (creditPriceUsd: number) => ({
+      port: 0, defaultProvider: "kiro",
+      providers: { kiro: { ...provider, creditPriceUsd } },
+    });
+    expect(configSchema.safeParse(withPrice(0.04)).success).toBe(true);
+    const parsed = configSchema.safeParse(withPrice(1e308));
+    expect(parsed.error?.issues.map(issue => issue.path)).toEqual([["providers", "kiro", "creditPriceUsd"]]);
   });
 });
 
@@ -640,5 +935,185 @@ describe("estimated decode rate (#4038)", () => {
     const calls = [...source.matchAll(/requestLogDto\(/g)];
     expect(calls.length).toBeGreaterThan(0);
     expect([...source.matchAll(/includeDecodeRate: false/g)]).toHaveLength(calls.length);
+  });
+});
+
+/**
+ * #8452 review — billing basis versus estimate provenance.
+ *
+ * `costResult` derived its `estimateReasons` from the row and from `estimate.price`, but a credit
+ * charge never used that price. The result was a credit total carrying `cache_detail_missing`,
+ * `expected_price_overlay` and `priority_lower_bound`, and the Logs detail panel printed
+ * `>= credits x price` for an amount that is exact. These cases drive the production DTO with
+ * `estimate.price` populated the way the estimator populates it, so the test fails on the reason
+ * list the panel actually renders rather than on a hand-built estimate.
+ */
+describe("GET /api/logs credit billing provenance", () => {
+  const xaiCreditConfig = {
+    port: 0,
+    defaultProvider: "xai",
+    providers: { xai: { adapter: "openai", baseUrl: "https://api.x.ai", authMode: "apiKey", creditPriceUsd: 0.04 } },
+  } as unknown as OcxConfig;
+  const tierOutcome = {
+    canonical: "priority", wireKind: "service-tier", wireValue: "priority",
+    fastOutcome: "applied", confirmation: "confirmed", responseServiceTier: "priority",
+  } as const;
+  // Over the 200k long-context threshold, which is what makes the token path a Priority floor.
+  const creditUsage = { inputTokens: 300_000, outputTokens: 1_000, providerCredits: 2, estimated: true };
+  const tokenUsage = { inputTokens: 300_000, outputTokens: 1_000 };
+
+  afterEach(() => refreshUserCostOverlays(config));
+
+  const attempt = (overrides: Record<string, unknown>) => ({
+    ordinal: 1, provider: "xai", model: "grok-4.7", adapter: "openai", status: 200, durationMs: 900,
+    sendCount: 1, recoveryKinds: [], usageStatus: "estimated", tierOutcome, ...overrides,
+  });
+
+  test("a pure credit row keeps no token-only provenance or lower bound", async () => {
+    refreshUserCostOverlays(xaiCreditConfig);
+    addRequestLog(baseEntry({
+      provider: "xai", model: "grok-4.7", usageStatus: "estimated", usage: creditUsage, tierOutcome,
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toEqual({ source: "provider-credits", providerCredits: 2, creditPriceUsd: 0.04 });
+    expect(cost.estimate.cost.total).toBeCloseTo(0.08, 9);
+    expect(cost.estimate.priorityLowerBound).toBeUndefined();
+    // `usage_estimated` is a statement about the row's own usage reading, and it is still true.
+    expect(cost.estimateReasons).toContain("usage_estimated");
+    // The rest were derived from a token price the charge never used.
+    expect(cost.estimateReasons).not.toContain("cache_detail_missing");
+    expect(cost.estimateReasons).not.toContain("expected_price_overlay");
+    expect(cost.estimateReasons).not.toContain("priority_lower_bound");
+  });
+
+  test("a token row keeps every reason its own price produced", async () => {
+    refreshUserCostOverlays(xaiCreditConfig);
+    addRequestLog(baseEntry({
+      provider: "xai", model: "grok-4.7", usageStatus: "reported", usage: tokenUsage, tierOutcome,
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toBeUndefined();
+    expect(cost.estimate.priorityLowerBound).toBe(true);
+    expect(cost.estimateReasons).toEqual(expect.arrayContaining([
+      "cache_detail_missing", "expected_price_overlay", "priority_lower_bound",
+    ]));
+  });
+
+  test("a mixed combo keeps the token leg's uncertainty and its floor, not the credit leg's phantom one", async () => {
+    refreshUserCostOverlays(xaiCreditConfig);
+    addRequestLog(baseEntry({
+      provider: "combo", model: "combo/mixed", usageStatus: "estimated",
+      usage: { inputTokens: 600_000, outputTokens: 2_000 },
+      attempts: [
+        attempt({ ordinal: 1, usage: creditUsage }),
+        attempt({ ordinal: 2, usageStatus: "reported", usage: tokenUsage }),
+      ],
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toEqual({ source: "mixed" });
+    // The credit attempt is exact and the token attempt is a floor, so `credits + >=token` is
+    // still `>=` the true total. An exact leg must not erase the floor a token leg earned.
+    expect(cost.estimate.priorityLowerBound).toBe(true);
+    expect(cost.estimateReasons).toContain("priority_lower_bound");
+    // Per-attempt provenance survives: the token leg still has its price and lower bound.
+    const attempts = dto!.attempts as Array<Record<string, any>>;
+    expect(attempts[0].displayMetrics.cost.estimate.billing).toEqual({ source: "provider-credits", providerCredits: 2, creditPriceUsd: 0.04 });
+    expect(attempts[0].displayMetrics.cost.estimate.priorityLowerBound).toBeUndefined();
+    expect(attempts[1].displayMetrics.cost.estimate.billing).toBeUndefined();
+    expect(attempts[1].displayMetrics.cost.estimate.priorityLowerBound).toBe(true);
+    // A token leg's cache reading is genuinely missing, so that reason still applies to the row.
+    expect(cost.estimateReasons).toContain("cache_detail_missing");
+    expect(cost.estimateReasons).toContain("expected_price_overlay");
+  });
+
+  test("a mixed combo whose token leg is exact reports no floor", async () => {
+    refreshUserCostOverlays(xaiCreditConfig);
+    addRequestLog(baseEntry({
+      provider: "combo", model: "combo/mixed-exact", usageStatus: "estimated",
+      usage: { inputTokens: 700_000, outputTokens: 2_000 },
+      attempts: [
+        attempt({ ordinal: 1, usage: creditUsage }),
+        // Under the long-context band and with no Priority outcome: this leg resolved its
+        // standard rate, so nothing in the sum is a floor.
+        attempt({ ordinal: 2, usageStatus: "reported", usage: { inputTokens: 100_000, outputTokens: 1_000 } }),
+      ],
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toEqual({ source: "mixed" });
+    expect(cost.estimate.priorityLowerBound).toBeUndefined();
+    expect(cost.estimateReasons).not.toContain("priority_lower_bound");
+  });
+
+  test("a token row under the same overlay does name it", async () => {
+    // The mirror of the case below: suppression must be about the billing basis, not about the
+    // reason. A token-priced row really was priced by that overlay.
+    refreshUserCostOverlays({
+      port: 0,
+      providers: {
+        xai: {
+          adapter: "openai", baseUrl: "https://api.x.ai", authMode: "apiKey", creditPriceUsd: 0.04,
+          modelCosts: { "grok-4.7": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+        },
+      },
+    } as unknown as OcxConfig);
+    addRequestLog(baseEntry({
+      provider: "xai", model: "grok-4.7", usageStatus: "reported", usage: tokenUsage, tierOutcome,
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toBeUndefined();
+    expect(cost.estimateReasons).toContain("provider_cost_overlay");
+    expect(cost.estimateReasons).toContain("priority_lower_bound");
+  });
+
+  test("a provider price overlay is token provenance, so a credit charge does not claim it", async () => {
+    // `provider_cost_overlay` says the amount came from `providers.<name>.modelCosts`. A credit
+    // charge resolved those rates on the way in and then billed `credits x price` instead, so
+    // naming the overlay would point an operator at a setting that did not produce the total.
+    refreshUserCostOverlays({
+      port: 0,
+      providers: {
+        xai: {
+          adapter: "openai", baseUrl: "https://api.x.ai", authMode: "apiKey", creditPriceUsd: 0.04,
+          modelCosts: { "grok-4.7": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } },
+        },
+      },
+    } as unknown as OcxConfig);
+    addRequestLog(baseEntry({
+      provider: "xai", model: "grok-4.7", usageStatus: "estimated", usage: creditUsage, tierOutcome,
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toEqual({ source: "provider-credits", providerCredits: 2, creditPriceUsd: 0.04 });
+    expect(cost.estimateReasons).not.toContain("provider_cost_overlay");
+  });
+
+  test("an all-credit combo keeps no lower bound even though every attempt was Priority", async () => {
+    refreshUserCostOverlays(xaiCreditConfig);
+    addRequestLog(baseEntry({
+      provider: "combo", model: "combo/credit", usageStatus: "estimated",
+      usage: { inputTokens: 600_000, outputTokens: 2_000, providerCredits: 3 },
+      attempts: [
+        attempt({ ordinal: 1, usage: creditUsage }),
+        attempt({ ordinal: 2, usage: { ...creditUsage, providerCredits: 1 } }),
+      ],
+    }));
+    const [dto] = await readLogs();
+    const cost = dto!.displayMetrics.cost;
+    expect(cost.kind).toBe("value");
+    expect(cost.estimate.billing).toEqual({ source: "provider-credits", providerCredits: 3, creditPriceUsd: 0.04 });
+    expect(cost.estimate.priorityLowerBound).toBeUndefined();
+    expect(cost.estimateReasons).not.toContain("priority_lower_bound");
+    expect(cost.estimateReasons).not.toContain("cache_detail_missing");
   });
 });

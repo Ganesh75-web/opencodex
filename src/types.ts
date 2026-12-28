@@ -11,6 +11,7 @@ export {
   isCodeModeMcpDirectName,
   toolChoiceAliases,
   createToolChoiceResolver,
+  isQualifiedToolChoiceName,
   toolChoiceCandidates,
   toolAllowedByChoice,
   resolveToolChoiceWireName,
@@ -19,6 +20,7 @@ export {
   requiresToolCall,
   toolChoiceToolPredicate,
   declaresCodeModeExec,
+  codeModeGoalHelperBase,
   toolRestrictsCallers,
   NAMESPACED_BARE_ALIAS_EXCLUDED_NAMES,
 } from "./types/tools";
@@ -29,6 +31,7 @@ export type { AnthropicInstanceId } from "./providers/anthropic-instance-id";
 export { ANTHROPIC_INSTANCE_IDS, ANTHROPIC_PRIMARY_INSTANCE, ANTHROPIC_POOL2_INSTANCE, isAnthropicInstanceId } from "./providers/anthropic-instance-id";
 export type { AnthropicAccountPoolConfig, AnthropicModelRoute } from "./types/anthropic-account-pool";
 export type { OcxComboJevEffortMode } from "./types/combo-jev-effort-mode";
+export type { OcxComboCapabilityPolicy, OcxComboContextWindowPolicy, OcxComboOnUnservable } from "./types/combo-capability-policy";
 export {
   UPSTREAM_HTTP_VERSION_VALUES,
   REASONING_SUMMARY_DELIVERY_VALUES,
@@ -69,17 +72,21 @@ export type {
   AnthropicServerBlocks,
   OcxUrlCitation,
   OcxUsage,
+  PerMessageEffortTurn,
 } from "./types/request";
 
 export type {
   OcxApiSurfacesConfig,
   OcxProtocolsConfig,
+  OcxClaudeClassifierEffort,
   OcxClaudeCodeConfig,
+  OcxClaudeRemoteHostConfig,
   OcxClaudeDesktopFamily,
   OcxClaudeDesktopAssignment,
   OcxClaudeDesktopLineFollow,
   OcxClaudeDesktopModelVisibility,
   OcxClaudeDesktopProfile,
+  OcxClientModelVisibility,
   StorageCleanupPolicy,
   OcxCustomModel,
   OcxApiKeyEntry,
@@ -101,6 +108,7 @@ export type {
   OcxComboDefaultEffort,
   OcxComboDefaultEffortMode,
   OcxComboReasoningEffortMode,
+  OcxComboSpeedTier,
   OcxComboTarget,
   OcxComboConfig,
   OcxTeamConfig,
@@ -126,6 +134,10 @@ export type {
 
 export type {
   RefreshPolicy,
+  CacheAffinityMode,
+  OcxVideoApi,
+  CacheAffinityOutcome,
+  CacheAffinityLogReason,
   OpenRouterProviderRouting,
   VercelGatewayRouting,
   ResponsesItemIdRepairConfig,
@@ -135,6 +147,7 @@ export type {
   ProviderWebSearchBridgeBackend,
   ProviderWebSearchBridgeConfig,
   ProviderCostOverlay,
+  ProviderModelPriceReference,
   PromptLengthPricing,
   RequestPacingRule,
   ProviderRequestPacingConfig,
@@ -144,15 +157,19 @@ export type {
   TierDecision,
   OcxProviderConfig,
   ModelCapabilities,
+  ModelCapabilityProbeRecord,
   ReasoningCapabilities,
 } from "./types/provider";
 
-export { PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS } from "./types/provider";
+export { OCX_VIDEO_APIS, PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS } from "./types/provider";
 
 export type {
   CodexAccount,
   CodexAccountCredentials,
   CodexAccountCredentialRecord,
+  CodexAccountLoginConfig,
+  CodexAuthMethod,
 } from "./types/accounts";
 
 export type { OcxTelemetryConfig, OcxTelemetryDecision } from "./types/telemetry";
+export type { OcxApiKeyBudget } from "./types/api-key-policy";

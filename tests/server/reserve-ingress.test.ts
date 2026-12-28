@@ -44,11 +44,14 @@ describe("Reserve eligibility trusts receiving-listener admission", () => {
             const before = snapshot(fixture.counters);
             const result = await fixture.request("public", transport, model, headers(credential));
             const observed = delta(fixture.counters, before);
-            // Search's pre-existing bearer-forwarding guard fires before compatibility.
-            const searchAdmissionBearer = transport === "search" && credential === "bearer";
-            expect(result.status).toBe(searchAdmissionBearer ? 401 : 200);
+            // Bare Direct search still needs caller ChatGPT auth; exact-account search uses stored auth.
+            const searchDirectBearer = transport === "search" && credential === "bearer" && model === "gpt-reserve";
+            expect(result.status).toBe(searchDirectBearer ? 401 : 200);
             expect(observed.wham).toBe(0);
-            expect(observed.inference).toBe(searchAdmissionBearer ? 0 : 1);
+            expect(observed.inference).toBe(searchDirectBearer ? 0 : 1);
+            if (credential === "bearer" && !searchDirectBearer) {
+              expect(fixture.counters.inference.at(-1)?.authorization).toBe(`Bearer ${ACCESS}`);
+            }
             if (transport === "ws") expect(result.opened).toBe(true);
             if (model === "gpt-reserve" && credential !== "bearer") {
               expect(observed.credential).toBe(0);
@@ -267,7 +270,8 @@ describe("terminal routed vision helpers cannot spend Reserve", () => {
 
   test("off-to-on during owned auth refuses a helper even after positive Reserve authorization", async () => {
     const fixture = await reserveIngressFixture({ primaryLoopback: true, configure: config => {
-      config.codexDesktopAuthless = false;
+      // Reserve has its own switch (#4961); authless stays on to show it no longer decides Reserve.
+      config.codexReserveEnabled = false;
     } });
     fixture.allow();
     const gate = fixture.holdCredential();
@@ -280,7 +284,7 @@ describe("terminal routed vision helpers cannot spend Reserve", () => {
       await Promise.race([gate.started, observed.then(() => { throw new Error("Request skipped awaited owned auth"); })]);
       expect(fixture.counters.credential).toBe(1);
       expect(fixture.counters.wham).toBe(0);
-      fixture.setAuthless(true);
+      fixture.setReserve(true);
       gate.release();
       const outcome = await observed;
       if (outcome.status !== "fulfilled") throw outcome.error;
@@ -302,7 +306,7 @@ describe("terminal routed vision helpers cannot spend Reserve", () => {
   for (const transport of ["chat", "responses"] as const) {
     test.each(["still-off", "conversation", "keyed"] as const)(`${transport} %s control retains inference`, async control => {
       const fixture = await reserveIngressFixture({ primaryLoopback: true, configure: config => {
-        if (control === "still-off") config.codexDesktopAuthless = false;
+        if (control === "still-off") config.codexReserveEnabled = false;
       } });
       try {
         fixture.allow();

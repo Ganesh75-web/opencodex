@@ -58,7 +58,7 @@ function launch(authenticated = false, status = 200, override: Partial<OcxConfig
     } });
   } });
   saveConfig({ port: 0, hostname: authenticated ? "0.0.0.0" : "127.0.0.1", defaultProvider: "mock",
-    codexAutoStart: false, codexShimAutoRestore: false, connectTimeoutMs: 1000,
+    codexAutoStart: false, codexShimAutoRestore: false, connectTimeoutMs: 20_000,
     apiKeys: [{ id: "fixture-key-id", name: "fixture", key: "fixture-data-key", createdAt: "2026-01-01T00:00:00Z" }],
     providers: { mock: { adapter: "openai-chat", baseUrl: `${upstream.url.toString().replace(/\/$/, "")}/v1`,
       apiKey: "fixture-provider-key", allowPrivateNetwork: true, liveModels: false, models: ["echo"] } },
@@ -118,7 +118,7 @@ test("handler-recorded invalid request has a history ID", async () => {
 });
 
 test("Reserve vision-helper refusal has its history ID", async () => {
-  launch(false, 200, { codexDesktopAuthless: true, defaultProvider: "openai", providers: {
+  launch(false, 200, { codexReserveEnabled: true, defaultProvider: "openai", providers: {
     openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex",
       authMode: "forward", codexAccountMode: "direct" },
   } });

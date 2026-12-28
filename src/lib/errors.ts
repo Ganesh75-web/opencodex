@@ -1,3 +1,6 @@
+import { replayRefusalVerdict } from "./upstream-retry";
+import { recognizedUpstreamError } from "./recognized-upstream-error";
+export { recognizedUpstreamError } from "./recognized-upstream-error";
 import { formatRetryAfterAdvice, parseRetryAfterFromMessage } from "./retry-delay";
 import { isMetaMusePlanFailure, META_MUSE_PLAN_REFUSAL_MESSAGE } from "../providers/meta-muse-plan-refusal";
 
@@ -28,6 +31,8 @@ export const SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE = "spend_ledger_storage_unava
 export const UNDECLARED_TOOL_CALL_ERROR_CODE = "undeclared_tool_call";
 /** A buffered combo child completed without the call explicitly required by tool_choice. */
 export const REQUIRED_TOOL_CONTRACT_CODE = "required_tool_contract_unsatisfied";
+/** A combo child ended its turn carrying only reasoning/commentary prelude — no tool call or final answer. */
+export const COMBO_DEGENERATE_COMPLETION_CODE = "degenerate_completion";
 
 /**
  * Wire code for a provider's model-scoped plan refusal (#7684): the account's plan does not
@@ -62,6 +67,22 @@ export function isVerifiedModelNotInPlanResponse(response: Response): boolean {
   return verifiedPlanRefusalResponses.has(response);
 }
 
+/**
+ * Request contexts whose undeclared-tool guard refused the turn (#9163). The guard records its
+ * own trip on the context of the attempt it rewrote, so a combo reads the refusal's provenance
+ * from the guard rather than from the words: an upstream body that merely repeats the code or
+ * message never sets it, and a wire on which the guard stands down never trips it.
+ */
+const undeclaredToolGuardRefusals = new WeakSet<object>();
+
+export function markUndeclaredToolGuardRefusal(context: object): void {
+  undeclaredToolGuardRefusals.add(context);
+}
+
+export function undeclaredToolGuardRefused(context: object | undefined): boolean {
+  return context !== undefined && undeclaredToolGuardRefusals.has(context);
+}
+
 /** True for a verified plan refusal that still carries the canonical code in its 400 body. */
 export function isModelNotInPlanRefusal(response: Response, bodyCode: string | null | undefined): boolean {
   return response.status === 400 && bodyCode === MODEL_NOT_IN_PLAN_CODE && verifiedPlanRefusalResponses.has(response);
@@ -89,6 +110,40 @@ export function namesModelNotInPlanCode(code: string | null | undefined): boolea
   return typeof code === "string" && code.trim().toLowerCase().replaceAll("-", "_") === MODEL_NOT_IN_PLAN_CODE;
 }
 
+type CompletionError = { type?: string; code?: string; message?: string };
+
+/** Meaningful error evidence on either carrier overrides an SSE completion. */
+export function responsesCompletionError(
+  payload: unknown,
+  terminalType: "response.completed" | "response.incomplete" = "response.completed",
+): CompletionError | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const event = payload as {
+    type?: unknown;
+    error?: unknown;
+    last_error?: unknown;
+    response?: { error?: unknown; last_error?: unknown };
+  };
+  if (event.type !== terminalType) return undefined;
+  const { refusalCode } = replayRefusalVerdict(event);
+  if (refusalCode !== undefined) return { code: refusalCode };
+  const nonblank = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim() ? value : undefined;
+  let firstError: CompletionError | undefined;
+  for (const candidate of [event.error, event.last_error, event.response?.error, event.response?.last_error]) {
+    if (typeof candidate === "string") {
+      if (nonblank(candidate)) firstError ??= { message: candidate };
+    } else if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      const record = candidate as Record<string, unknown>;
+      const type = nonblank(record.type);
+      const code = nonblank(record.code);
+      const message = nonblank(record.message);
+      if (type || code || message) firstError ??= { type, code, message };
+    }
+  }
+  return firstError;
+}
+
 /** First nonblank string across the canonical upstream error paths, in priority order. */
 export function upstreamErrorMessageFromPayload(payload: unknown): string | undefined {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
@@ -99,12 +154,14 @@ export function upstreamErrorMessageFromPayload(payload: unknown): string | unde
     last_error?: { message?: unknown };
     response?: {
       error?: { message?: unknown };
+      last_error?: { message?: unknown };
       incomplete_details?: { message?: unknown };
     };
   };
   const messages = [json.error?.message,
     json.last_error?.message,
     json.response?.error?.message,
+    json.response?.last_error?.message,
     json.response?.incomplete_details?.message,
     // The Responses stream error event carries a flat message (type/code/message),
     // unlike the response.failed envelope the branches above already cover.
@@ -214,7 +271,7 @@ export function safetyRefusalCodeFromMessage(text: string): string | undefined {
   return undefined;
 }
 
-function isSubscriptionGateMessage(text: string): boolean {
+export function isSubscriptionGateMessage(text: string): boolean {
   return (
     text.includes("requires a subscription") ||
     text.includes("requires subscription") ||
@@ -725,36 +782,6 @@ export function adapterFailureFromMessage(message: string): { httpStatus: number
   return { httpStatus, error };
 }
 
-/** A declared client refusal: retrying the identical request cannot change the verdict. */
-const CLIENT_ERROR_STATUS: Record<string, 400 | 401 | 403 | 404> = {
-  invalid_request_error: 400,
-  authentication_error: 401,
-  permission_error: 403,
-  not_found_error: 404,
-};
-
-/** Narrow structured classes carried through a synthesized bare-error terminal. */
-export function recognizedUpstreamError(error: { type?: unknown; code?: unknown }):
-  { type: string; code: string; httpStatus: 400 | 401 | 403 | 404 | 429 | 503 } | undefined {
-  const code = typeof error.code === "string" ? error.code : undefined;
-  const clientClass = code ?? (typeof error.type === "string" ? error.type : undefined);
-  if (clientClass !== undefined && Object.hasOwn(CLIENT_ERROR_STATUS, clientClass)) {
-    return { type: clientClass, code: clientClass, httpStatus: CLIENT_ERROR_STATUS[clientClass] };
-  }
-  // An explicit unknown code must not gain a recognized class from its type or copy.
-  if (code !== undefined && !["rate_limit_exceeded", "rate_limit_error", "server_is_overloaded", "overloaded_error"].includes(code)) return undefined;
-  if (code === "rate_limit_exceeded" || code === "rate_limit_error"
-    || (code === undefined && error.type === "rate_limit_error")) {
-    return { type: "rate_limit_error", code: code ?? "rate_limit_exceeded", httpStatus: 429 };
-  }
-  if (code === "server_is_overloaded" || code === "overloaded_error"
-    || (code === undefined && error.type === "overloaded_error")) {
-    return { type: error.type === "overloaded_error" ? "overloaded_error" : "server_error",
-      code: code ?? "server_is_overloaded", httpStatus: 503 };
-  }
-  return undefined;
-}
-
 /** Map a terminal Responses error object to the HTTP status we record in /api/logs. */
 export function httpStatusFromTerminalError(error: {
   type?: string;
@@ -764,6 +791,8 @@ export function httpStatusFromTerminalError(error: {
   if (!error) return 502;
   if (error.code === SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE) return 503;
   if (error.code === "client_closed_request" || error.code === "client_cancelled") return 499;
+  // These fixed replay refusals retain their client HTTP policy across terminal-event decoding.
+  if (error.code === "upstream_response_refused" || error.code === "upstream_reset_replay_refused") return 429;
   if (isCyberPolicyCode(error.code) || (error.message ? isCyberPolicyMessage(error.message) : false)) {
     return 400;
   }
@@ -775,6 +804,11 @@ export function httpStatusFromTerminalError(error: {
     return recognized.httpStatus;
   }
   if (error.type === "rate_limit_error" || error.code === "rate_limit_exceeded") return 429;
+  if (
+    error.code === "usage_limit_reached"
+    || error.code === "usage_limit_exceeded"
+    || (error.code == null && (error.type === "usage_limit_reached" || error.type === "usage_limit_exceeded"))
+  ) return 429;
   if (error.type === "authentication_error" || error.code === "invalid_api_key") return 401;
   if (
     error.type === "permission_error" ||

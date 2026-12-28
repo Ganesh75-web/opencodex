@@ -15,6 +15,7 @@ import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/iso
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { chatStream } from "../helpers/combo-failover-upstream";
 import { sendResponseToWebSocket, type WsData } from "../../src/server/ws-bridge";
+import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import type { ServerWebSocket } from "bun";
 
 const originalFetch = globalThis.fetch;
@@ -40,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  setRelayPlatformForTests(undefined);
   socket?.close();
   await proxy?.stop(true);
   await upstream?.stop(true);
@@ -145,7 +147,7 @@ for (const enforced of [false, true]) {
 
 test("an upstream error header cannot claim a local WebSocket workflow refusal", async () => {
   const frames: Array<{ status: number; headers: Record<string, string> }> = [];
-  const client = { readyState: 1, send(payload: string) { frames.push(JSON.parse(payload)); return 1; } } as unknown as ServerWebSocket<WsData>;
+  const client = { data: {} as WsData, readyState: 1, send(payload: string) { frames.push(JSON.parse(payload)); return 1; } } as unknown as ServerWebSocket<WsData>;
   const response = Response.json({ error: { type: "rate_limit_error", message: "synthetic upstream quota" } }, {
     status: 429, headers: { "x-opencodex-local-refusal": "workflow_sends_exhausted" },
   });
@@ -153,3 +155,32 @@ test("an upstream error header cannot claim a local WebSocket workflow refusal",
   expect(frames[0]?.status).toBe(429);
   expect(frames[0]?.headers["x-opencodex-local-refusal"]).toBeUndefined();
 });
+
+// win32 sends every rewritten turn through the eager single-reader relay (#864). Naming it here runs
+// that relay on every shard, so its client output cannot drift from the tee relay's unnoticed.
+test.each([["host", undefined], ["win32", "win32"]] as const)("a real WebSocket turn masks the selected credential in an untyped upstream refusal (%s relay)", async (_name, relayPlatform) => {
+  setRelayPlatformForTests(relayPlatform);
+  const credential = "fixture_selected_credential_8299";
+  upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return new Response(`data: ${JSON.stringify({ error: { code: "cyber_policy", message: `blocked ${credential}` } })}\n\ndata: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } });
+  } });
+  saveConfig({
+    port: 0, hostname: "127.0.0.1", codexAutoStart: false, websockets: true,
+    clientIntegrations: { codex: false }, defaultProvider: "fixture",
+    providers: { fixture: { adapter: "openai-responses", baseUrl: new URL("/v1", upstream.url).href,
+      apiKey: credential, allowPrivateNetwork: true, liveModels: false, models: ["m"] } },
+  } as OcxConfig);
+  proxy = startServer(0);
+  const url = new URL("/v1/responses", proxy.url); url.protocol = "ws:";
+  const frames: Array<{ type: string; response?: { error?: { code?: string; message?: string } } }> = [];
+  socket = new WebSocket(url);
+  socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+  await until(() => socket!.readyState === WebSocket.OPEN);
+  socket.send(JSON.stringify({ type: "response.create", model: "fixture/m", input: "synthetic task" }));
+  await until(() => frames.some(frame => frame.type === "response.failed"));
+  const terminal = frames.find(frame => frame.type === "response.failed")!;
+  expect(terminal.response?.error?.code).toBe("cyber_policy");
+  expect(terminal.response?.error?.message).toContain("[REDACTED]");
+  expect(JSON.stringify(frames)).not.toContain(credential);
+}, 10_000);

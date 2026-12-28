@@ -22,8 +22,11 @@ export {
 export {
   advanceComboAfterFailure,
   clearComboSelectionState,
+  comboExclusion,
   comboExclusionReasons,
+  comboTargetUnavailableCause,
   comboTargetSkipTrigger,
+  comboUnavailableDiagnostics,
   NoAvailableComboTargetsError,
   noteComboFailure,
   noteComboSuccess,
@@ -34,7 +37,9 @@ export {
   snapshotComboQuotaCooldowns,
   tryPickComboModel,
   UnknownComboError,
+  type ComboExclusion,
   type ComboPick,
+  type ComboUnavailableDiagnostics,
   type QuotaInactiveReason,
 } from "./resolve";
 export {
@@ -42,6 +47,7 @@ export {
   comboCooldownRetryAfterSeconds,
   COMBO_REQUEST_RATE_COOLDOWN_MS,
   coolComboTarget,
+  coolComboTargetForCommittedTerminal,
   earliestComboCooldown,
   earliestComboCooldownExpiry,
   isComboTargetInCooldown,
@@ -52,6 +58,8 @@ export {
   comboFailureCooldownScope,
   type ComboFailureDecision,
   type ComboFailureCooldownScope,
+  type CommittedTerminalCooldownFacts,
+  type CommittedTerminalServingAttempt,
 } from "./failover";
 export {
   comboIdFromRawBody,
@@ -61,16 +69,29 @@ export {
 } from "./request";
 export { earliestQuotaResetAt, quotaResetRemainingMs } from "./reset-window";
 export {
+  comboAdvertisesEffortUnion,
+  comboAdvertisesMaxContextWindow,
+  comboContextWindowPolicy,
+  normalizeComboContextWindowPolicy,
+  unionEfforts,
+  unionStrings,
+} from "./capability-policy";
+export {
   buildJevRouteQuestion,
   buildJevState,
   JEV_API_URL,
+  JEV_COST_INSTRUCTION,
   JEV_MODEL,
   JEV_PROVIDER_ID,
+  jevCostClause,
   jevDecisionBackendFor,
   jevDecisionTimeoutMs,
+  jevModelProfiles,
+  jevResolvedModelProfile,
   jevRouteOptions,
   parseJevDecision,
   resolveJevDecision,
+  type BuildJevStateOptions,
   type JevCandidate,
   type JevDecision,
   type JevDecisionBackend,
@@ -121,3 +142,4 @@ export {
   type TeamWorkerRouteSelector,
   type TeamWorkerAgent,
 } from "./team-agents";
+export { assertComboCodexAccountBinding } from "./target-provider";

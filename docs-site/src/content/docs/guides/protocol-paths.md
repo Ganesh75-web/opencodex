@@ -9,8 +9,7 @@ wire, decided by its adapter. When the client API and the upstream wire differ, 
 converted on the way in and the answer is converted on the way back. This page explains how that
 path is named, how to see it before and after a request, and which settings change it.
 
-Every setting on this page is off by default. With the defaults, requests travel exactly as they
-did before these settings existed.
+The settings on this page are off by default except `antigravityDirect`, which is on, and the two managed-Messages switches on a recognized Anthropic instance whose account pool is enabled. `antigravityDirect` enables the direct Antigravity path when applicable, and a pooled instance derives `managedMessagesNative` and `managedMessagesNativeOAuth` unless its `anthropicAccountPool.nativeMessages` is `false`. Every other switch requires explicit activation, and an explicit rollout `false` disables either pooled default.
 
 ## Delivery modes
 
@@ -92,9 +91,50 @@ Under `reject`, a direct route is judged at the ingress once its provider and wi
 Combos and policies are not judged at the ingress; with `nativeChatCombos` on, a Chat combo judges
 each candidate and skips one that cannot carry the request.
 
+## Forced tool choice on Claude models
+
+Claude Opus 5.5 and later, Sonnet 5.5 and later, and Fable 5.1 and later answer HTTP 400 when a request
+forces a tool. That covers a named tool, Messages `any`, `"required"`, and allowed tools in required mode.
+This section is about tools the client runs. A forced hosted tool, such as web search, is handled as before.
+OpenCodex refuses such a request before anything is sent, with HTTP 400 `invalid_request_error` in the
+client's own format. The message names the model and this setting. The refusal does not affect the
+provider's health, cooldown or spend. In a combo or a routing policy, a member that can honor the
+choice is still tried, and the request is refused only when none can.
+
+`protocols.forcedToolChoice` changes this:
+
+| Value | Effect |
+| --- | --- |
+| not set | Refuse, except for OpenCode 1.x, which gets `auto`. |
+| `refuse` | Refuse for every client, OpenCode 1.x included. |
+| `auto` | Send `auto` instead for every client. A named tool is then the only tool offered, but the model may still answer without calling it. |
+
+When a Messages thread continues, Anthropic may hold earlier tool definitions. Replacing a named choice
+with `auto` requires a full conversation, so OpenCodex returns HTTP 400 with `thread_unsupported_request`
+before forwarding. When a thread starts, the same response is needed only if the conversion would remove
+a tool or an inline tool change that later turns may need.
+Resend the full conversation and tool definitions without `thread` so OpenCodex can offer only the named tool.
+If the client cannot retry a 400, send that full request without `thread` on the first attempt.
+
+OpenCode 1.x forces a tool for structured output and does not retry after a 400, so tools built on it
+keep the earlier behavior. OpenCode 2.x retries by itself. The exception is recognized by a User-Agent
+that starts with `opencode/1`, and that header decides nothing else.
+
+Other clients that force a tool and do not retry now receive the 400. Send `auto` and ask for the tool in
+the prompt, or restore the earlier behavior:
+
+```bash
+ocx api policy --forced-tool-choice auto      # default returns to the behavior without a setting
+```
+
+When `auto` replaces a forced choice, the request's protocol path in **Logs** gives the reason:
+`forced-tool-choice-auto-by-setting` or `forced-tool-choice-auto-for-opencode-1`. A refusal shows
+`forced-tool-choice`. Requests that OpenCodex makes itself, such as compaction and web search, are not
+affected.
+
 ## Rollout switches
 
-These switches stage the new paths. Each defaults to off except `antigravityDirect`, and a switch that is off changes nothing.
+These switches stage the new paths. Each defaults to off except `antigravityDirect` and, on a recognized Anthropic instance with its account pool enabled, the two managed-Messages switches. A pooled instance enables `managedMessagesNative` and `managedMessagesNativeOAuth` unless `anthropicAccountPool.nativeMessages` is `false`; an explicit rollout `false` still turns either off. A switch that is off changes nothing.
 
 | Switch | When on |
 | --- | --- |
@@ -152,14 +192,24 @@ These paths still use the internal Responses bridge or are not covered:
 - `previous_response_id`, `store`, `background`, and compaction stay Responses features.
 - Adapters whose wire is none of the three APIs (Gemini, Kiro, Cursor, and others) are translated
   through the IR with no feature claims.
+- Managed native Messages streams echo the requested selector in `message_start.message.model`
+  when the frame is found in the scan window. The complete event is delivered as soon as its
+  blank line ends, including when the upstream uses a bare carriage return.
 - Managed native Messages to first-party Anthropic preserve a coherent observed Claude Code CLI
   user agent, session UUID and allowlisted SDK headers across token refresh and account selection,
   for foreground (`X-App: cli`) and background (`claude --bg`, `X-App: cli-bg`) sessions alike.
+  The required bundle includes a recognized `User-Agent`, `X-App: cli` or `X-App: cli-bg`, a UUID
+  `X-Claude-Code-Session-Id`, `X-Stainless-Lang: js`, and `X-Stainless-Runtime: node`.
+  Optional SDK fields are preserved only from the identity allowlist; operator-configured headers
+  retain precedence.
   Credential placement remains proxy-owned and beta allowlisting still applies. Missing or invalid
   identity uses the existing compatibility headers; compatible hosts and generated Responses retain
   their current behavior. Headers alone do not authorize requests or establish official support.
   The TypeScript Agent SDK's `sdk-ts` and T3 Code's `t3-code` user-agent entrypoints are recognized with the same required
   identity headers, preserving its allowlisted native feature betas on first-party Anthropic requests.
+  Claude cloud project children that send the exact `local_projects` user-agent entrypoint with the
+  same required headers retain their observed identity and allowlisted native feature betas.
+  These requests follow the existing ingress routing rules.
 - Native Chat over OAuth is not planned. Native Messages over Anthropic OAuth includes pooled
   accounts under the same native eligibility and credential-binding rules.
 - The managed native Messages path forwards a caller's `anthropic-beta` values only from a short
@@ -180,6 +230,23 @@ These paths still use the internal Responses bridge or are not covered:
   on adaptive or enabled thinking. The proxy strips that nested field when the beta is absent or
   the destination does not support it, preserving the rest of the thinking configuration. Cloud
   vendor endpoints and third-party compatible providers do not inherit first-party beta support.
+  An `output_config` on a single message is sent only with `per-turn-control-2026-07-01` or
+  `mid-conversation-output-config-2026-07-01`. When neither is forwarded, the proxy removes that
+  field, so the message uses the request's top-level `output_config`.
   Pairing uses the final header, including operator-configured betas; a beta alone is valid for
   [thinking transformation diagnostics](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
   Dropped beta names appear once in the proxy log as `anthropic-beta-dropped=<names>`.
+- Every other route sends neither `dangerous-tool-use-2026-09-03` nor `safeguards`: translated
+  routes (OpenAI, Gemini and other non-Anthropic providers), native routes to an
+  Anthropic-compatible host, and managed first-party requests from a client OpenCodex does not
+  recognize as Claude Code. No review verdict can come back, so Claude Desktop reports
+  `no_verdict` with reason `server_no_result`. OpenCodex never invents a verdict. It records
+  `auto-mode-review-unavailable` in the request's protocol trace, sets
+  `x-opencodex-auto-mode-review: unavailable` on the response, and logs one
+  `auto-mode-review=unavailable` line per lane. When OpenCodex preserves the original Messages request
+  for a combo, the route that serves the response determines the warning. Discarded attempts
+  do not trigger it. With an effort override, OpenCodex reports the warning before choosing a
+  provider, even if a first-party Anthropic route serves the response. For server review,
+  select a direct first-party Anthropic route without an effort override. Alternatively, set `inferenceGatewayAutoModeServerChecks` to `false` in the Claude Desktop gateway
+  profile and restart Claude Desktop so Claude Code uses its built-in check
+  ([gateway requirements](https://claude.com/docs/third-party/claude-desktop/gateway#gateway-requirements-for-auto-mode-checks)).

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useI18n, LOCALES, type TFn } from "../i18n/shared";
 import { formatProviderDisplayName } from "../provider-icons";
@@ -22,17 +22,23 @@ import { LogsFilterBar } from "./logs-filter-bar";
 import { LogsClientChip } from "./logs-client-chip";
 import { ProtocolBadge } from "../components/protocols/ProtocolBadge";
 import { ProtocolTracePanel } from "../components/protocols/ProtocolTracePanel";
+import { ClientDeliveryPanel } from "../components/protocols/ClientDeliveryPanel";
+import { ActiveRequestDetailDialog, ActiveRequestsPanel } from "../components/protocols/ActiveRequestProgress";
+import { parseProtocolTraceV1 } from "../../../src/protocols/dto";
+import { normalizeClientDeliveryLiveSnapshot, type ClientDeliveryLiveSnapshot } from "../../../src/usage/client-delivery-live";
 import { logsClockAnchor, logsClockNow, type LogsClockAnchor } from "./logs-clock";
 import { DEFAULT_LOG_FILTER_STATE, extractLogFilterOptions, filterLogs, hasActiveLogFilters, type LogFilterState } from "./logs-filter";
 
 import type { LogsTab } from "./logs-tab-keydown";
 import { logsTabKeyDown, readTabFromHash, selectLogsTab } from "./logs-tab-keydown";
-import { isModelRerouted, modelTitle, type ModelTitleTierOutcome } from "./logs-model-title";
-import { speedLabel } from "./logs-speed-label";
+import { isModelRerouted, modelTitle, quotaPacingLabel, type ModelTitleTierOutcome } from "./logs-model-title";
+import { attemptWireSummary, requestTimingRows, type LogAttemptWire } from "./logs-attempt-wire";
+import { autoSpeedName, speedLabel } from "./logs-speed-label";
+import { reasoningEffortDisplay } from "./logs-effort-label";
 import { decodeRateLabelKeys } from "./logs-decode-rate";
-import { failureAttributionLabels, failureDetailLabel, failureSummary, upstreamConditionLabel } from "./logs-failure-summary";
+import { failureAttributionLabels, failureDetailLabel, failureSummary, isInterruptedWebSocketDelivery, upstreamConditionLabel } from "./logs-failure-summary";
 import "./logs-decode-rate.css";
-import { formatEstimatedUsd, formatEstimatedUsdValue, summarizeEstimatedCosts } from "./logs-cost-format";
+import { effectivePriorityLowerBound, estimateReasonsForBilling, formatCredits, formatEstimatedUsd, formatEstimatedUsdValue, formatUsdPrecise, summarizeEstimatedCosts, type CostBilling, type PartialCostResult, type CostEstimateReason as BillingEstimateReason } from "./logs-cost-format";
 import { cacheSplit, isCursorUsageProvider, tokensTitle } from "./logs-token-title";
 import {
   sanitizeLogEntryRouteDecision,
@@ -46,6 +52,7 @@ import type {
   RequestSpendTotals,
   ResendPermission,
 } from "../../../src/usage/telemetry-contract";
+import { ACCOUNT_LOG_LABEL_RE } from "../../../src/usage/telemetry-contract";
 import {
   classifyRequestOutcome,
   type RequestOutcomeClass,
@@ -74,16 +81,13 @@ type LogUsageStatus = "reported" | "unreported" | "unsupported" | "estimated";
 
 type MetricUnavailableReason =
   | "usage_missing" | "usage_unsupported" | "output_missing" | "invalid_duration"
-  | "price_unmatched" | "invalid_cache_breakdown"
+  | "price_unmatched" | "pricing_inputs_missing" | "invalid_cache_breakdown"
   | "invalid_usage" | "combo_attempt_unavailable"
-  | "ttft_missing" | "decode_window_too_short";
+  | "ttft_missing" | "decode_window_missing" | "decode_window_too_short"
+  | "credit_cost_unrepresentable";
 
-type CostEstimateReason =
-  | "usage_estimated"
-  | "cache_detail_missing"
-  | "expected_price_overlay"
-  | "provider_cost_overlay"
-  | "priority_lower_bound";
+/** The proxy's reason vocabulary; the shared formatter owns the billing-basis filter. */
+type CostEstimateReason = BillingEstimateReason;
 
 type TokPerSecondResult =
   | { kind: "value"; value: number; estimated: boolean }
@@ -97,7 +101,7 @@ interface MatchedPriceInfo {
   provider: string;
   modelId: string;
   jawcodeProvider?: string;
-  source: "jawcode" | "expected" | "user";
+  source: "jawcode" | "expected" | "user" | "models-dev" | "openrouter";
   sourceRef?: string;
   verifiedAt?: string;
   status: "verified" | "verified-derived";
@@ -111,10 +115,12 @@ type CostResult =
       estimated: boolean;
       priorityLowerBound?: boolean;
       price?: MatchedPriceInfo;
-      attempts?: Array<{ ordinal: number; price: MatchedPriceInfo }>;
+      billing?: CostBilling;
+      attempts?: Array<{ ordinal: number; price: MatchedPriceInfo; billing?: CostBilling }>;
     };
     estimateReasons: CostEstimateReason[];
   }
+  | PartialCostResult
   | { kind: "unavailable"; reason: MetricUnavailableReason };
 
 interface LogDisplayMetrics {
@@ -142,10 +148,21 @@ interface LogFailureAttribution {
 }
 
 interface LogAttempt extends LogFailureAttribution {
+  tierOutcome?: ModelTitleTierOutcome;
+  codexWsStage?: {
+    sent: boolean;
+    closeCode: number | null;
+    relayedEvents: number;
+    terminalEvent: string | null;
+  };
+  /** #9434: transport, pacing wait, time to headers or first event, and bytes of the send that served it. */
+  wire?: LogAttemptWire;
   ordinal: number;
   provider: string;
   model: string;
   adapter: string;
+  accountLogLabel?: string;
+  inferenceProvider?: string;
   status: number;
   durationMs: number;
   sendCount: number;
@@ -164,6 +181,7 @@ interface LogAttempt extends LogFailureAttribution {
 }
 
 export interface LogEntry extends LogFailureAttribution {
+  classifierStage?: "stage1" | "stage2";
   requestId?: string;
   timestamp: number;
   model: string;
@@ -194,7 +212,11 @@ export interface LogEntry extends LogFailureAttribution {
   tierOutcome?: ModelTitleTierOutcome;
   resolvedModel?: string;
   servedModel?: string;
+  /** Inference provider the gateway (OpenRouter) named in its response. */
+  inferenceProvider?: string;
   wireModel?: string;
+  daybreakProgramOutcome?: "unconfirmed" | "confirmed_blue" | "reported_standard" | "conflicting";
+  daybreakProgramReason?: "not_requested" | "standard_requested" | "no_eligible_account" | "not_dispatched" | "not_forwarded";
   modelSupportsServiceTier?: boolean;
   status: number;
   durationMs: number;
@@ -208,6 +230,8 @@ export interface LogEntry extends LogFailureAttribution {
    * numeric HTTP status alone and reported an incomplete 200 as a plain success.
    */
   terminalStatus?: string;
+  terminalSource?: string;
+  transportPhase?: string;
   closeReason?: "terminal" | "client_cancel" | "non_stream" | "body_stall" | "body_overflow";
   /** Upstream spend for the whole logical request, aggregated across attempts and combo children. */
   spend?: RequestSpendTotals;
@@ -215,6 +239,8 @@ export interface LogEntry extends LogFailureAttribution {
   usage?: UsageBreakdown;
   totalTokens?: number;
   firstOutputMs?: number;
+  /** #9434: request body read, decode and parse time; the byte facts are not shown here. */
+  requestBody?: { receiveMs?: number };
   attempts?: LogAttempt[];
   attemptNormalizationDropped?: boolean;
   displayMetrics?: LogDisplayMetrics;
@@ -227,6 +253,8 @@ export interface LogEntry extends LogFailureAttribution {
   };
   /** Observed protocol path (PF-02). Untrusted JSON; rendered only after `parseProtocolTraceV1`. */
   protocolTrace?: unknown;
+  /** How a Claude Messages response reached the client (#9692). Untrusted JSON; validated before rendering. */
+  clientDelivery?: unknown;
 }
 
 function validCachedLogs(cached: LogEntry[] | null): LogEntry[] | null {
@@ -275,28 +303,6 @@ function displayContextTokenTotal(log: LogEntry): number | undefined {
   return Math.max(base ?? 0, contextTotal) || undefined;
 }
 
-interface ReasoningLogFields {
-  requestedEffort?: string;
-  effectiveEffort?: string;
-  reasoningWireField?: string;
-  reasoningWireValue?: string | number | boolean;
-}
-
-function effortLabel(log: ReasoningLogFields): string {
-  const requested = log.requestedEffort?.replace(/\s*->\s*/g, " → ");
-  const effective = log.effectiveEffort;
-  if (!requested) return effective ?? "-";
-  // requestedEffort may already contain a cap/clamp chain (for example max->high).
-  // Only append the adapter result when it differs from that chain's terminal value.
-  if (!effective || requested === effective || requested.split(" → ").at(-1) === effective) return requested;
-  return `${requested} → ${effective}`;
-}
-
-function reasoningWireLabel(log: ReasoningLogFields): string | undefined {
-  if (!log.reasoningWireField || log.reasoningWireValue === undefined) return undefined;
-  return `${log.reasoningWireField}=${log.reasoningWireValue}`;
-}
-
 function servedModelLabel(log: { model: string; resolvedModel?: string; servedModel?: string; wireModel?: string }): ReactNode {
   if (isModelRerouted(log)) {
     return <>{modelLabel(log.wireModel ?? log.model)}{" → "}{modelLabel(log.servedModel!)}</>;
@@ -329,11 +335,14 @@ const METRIC_REASON_KEYS = {
   output_missing: "logs.detail.reason.output_missing",
   invalid_duration: "logs.detail.reason.invalid_duration",
   price_unmatched: "logs.detail.reason.price_unmatched",
+  pricing_inputs_missing: "logsV2.pricingInputsMissing",
   invalid_cache_breakdown: "logs.detail.reason.invalid_cache_breakdown",
   invalid_usage: "logs.detail.reason.invalid_usage",
   combo_attempt_unavailable: "logs.detail.reason.combo_attempt_unavailable",
   ttft_missing: "logs.detail.reason.ttft_missing",
+  decode_window_missing: "logs.detail.reason.decode_window_missing",
   decode_window_too_short: "logs.detail.reason.decode_window_too_short",
+  credit_cost_unrepresentable: "logs.detail.reason.credit_cost_unrepresentable",
 } as const satisfies Record<MetricUnavailableReason, string>;
 
 const ESTIMATE_REASON_KEYS = {
@@ -342,6 +351,10 @@ const ESTIMATE_REASON_KEYS = {
   expected_price_overlay: "logs.detail.estimate.expected_price_overlay",
   provider_cost_overlay: "logs.detail.estimate.provider_cost_overlay",
   priority_lower_bound: "logs.detail.estimate.priority_lower_bound",
+  online_price_catalog: "logs.detail.estimate.online_price_catalog",
+  relay_price_multiplier: "logs.detail.estimate.relay_price_multiplier",
+  subscription_api_equivalent: "logs.detail.estimate.subscription_api_equivalent",
+  service_tier_transmitted: "logs.detail.estimate.service_tier_transmitted",
 } as const satisfies Record<CostEstimateReason, string>;
 
 /**
@@ -357,6 +370,7 @@ const ESTIMATE_REASON_KEYS = {
 const RECOVERY_KIND_KEYS = {
   "transient-5xx": "logs.detail.attempt.recovery.transient5xx",
   "connection-reset": "logs.detail.attempt.recovery.connectionReset",
+  "offline-resend": "logs.detail.attempt.recovery.offlineResend",
   "oauth-401": "logs.detail.attempt.recovery.oauth401",
   "oauth-account-403": "logs.detail.attempt.recovery.oauthAccount403",
   "key-401": "logs.detail.attempt.recovery.key401",
@@ -459,6 +473,8 @@ function summarizeFilteredLogs(entries: LogEntry[]): {
 }
 
 /** The Logs / Debug tab buttons: a raised plate on the selected one. */
+class ClassifierStageUnavailableError extends Error {}
+
 function tabClass(selected: boolean): string {
   return cn(
     "ui-v2 inline-flex h-7 cursor-pointer items-center rounded-[8px] px-3 text-[13px] font-medium transition-colors duration-200",
@@ -469,14 +485,16 @@ function tabClass(selected: boolean): string {
 
 export default function Logs({ apiBase }: { apiBase: string }) {
   const { t, locale } = useI18n();
-  const resourceKey = logsCacheKey(apiBase);
+  const [filters, setFilters] = useState<LogFilterState>(DEFAULT_LOG_FILTER_STATE);
+  const resourceKey = filters.classifierStage ? JSON.stringify([logsCacheKey(apiBase), filters.classifierStage]) : logsCacheKey(apiBase);
   const cachedLogs = validCachedLogs(readSessionListCache<LogEntry[]>(resourceKey));
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [failureStreak, setFailureStreak] = useState<{ error: unknown; count: number }>(
     { error: null, count: 0 },
   );
   const [detail, setDetail] = useState<LogEntry | null>(null);
-  const [filters, setFilters] = useState<LogFilterState>(DEFAULT_LOG_FILTER_STATE);
+  const [activeRequests, setActiveRequests] = useState<ClientDeliveryLiveSnapshot[]>([]);
+  const [liveDetail, setLiveDetail] = useState<ClientDeliveryLiveSnapshot | null>(null);
   const [filterClockNow, setFilterClockNow] = useState(() => Date.now());
   const filterClockRef = useRef<{
     key: string; anchor?: LogsClockAnchor; active: boolean; request: number;
@@ -491,6 +509,8 @@ export default function Logs({ apiBase }: { apiBase: string }) {
     filterClockRef.current = clock;
     // Cached display rows never establish a cursor, including A -> B -> A.
     logPollRef.current = { key: resourceKey, cursor: null, rows: [] };
+    setActiveRequests([]);
+    setLiveDetail(null);
     setFilterClockNow(Date.now());
     return () => { clock.active = false; };
   }, [resourceKey]);
@@ -565,11 +585,13 @@ export default function Logs({ apiBase }: { apiBase: string }) {
     if (retry.failures > 0 && Date.now() < retry.nextAttemptAt) throw retry.error;
     const poll = logPollRef.current;
     const cursor = poll.key === resourceKey ? poll.cursor : null;
-    const url = `${apiBase}/api/logs?limit=2000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+    const url = `${apiBase}/api/logs?limit=2000${filters.classifierStage ? `&classifierStage=${filters.classifierStage}` : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     try {
       const res = await fetch(url, { signal });
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
       const body: unknown = await res.json();
+      if (filters.classifierStage && (!body || typeof body !== "object" || Array.isArray(body)
+        || (body as Record<string, unknown>).classifierStage !== filters.classifierStage)) throw new ClassifierStageUnavailableError();
       const receivedAt = performance.now();
       const parsed = parseLogPollResponse<LogEntry>(body);
       const incoming = parsed.rows.map(sanitizeLogEntryRouteDecision);
@@ -579,6 +601,10 @@ export default function Logs({ apiBase }: { apiBase: string }) {
       // Guard these local side effects here as fetch/body readers may ignore abort.
       if (!isCurrent()) throw signal.reason ?? new DOMException("Obsolete log request", "AbortError");
       logPollRef.current = { key: resourceKey, cursor: parsed.cursor, rows: next };
+      const live = (parsed.active ?? [])
+        .map(normalizeClientDeliveryLiveSnapshot)
+        .filter((item): item is ClientDeliveryLiveSnapshot => item !== undefined);
+      setActiveRequests(previous => live.length === 0 && previous.length === 0 ? previous : live);
       // Reconcile when the accepted snapshot changes, using the latest user state
       // rather than filters captured when the request started. Persist disappearance
       // as All so a later ring cannot resurrect a cleared selection.
@@ -612,7 +638,7 @@ export default function Logs({ apiBase }: { apiBase: string }) {
       logRetryRef.current = { key: resourceKey, failures, nextAttemptAt: Date.now() + backoffMs, error: normalized };
       throw normalized;
     }
-  }, [apiBase, resourceKey]);
+  }, [apiBase, resourceKey, filters.classifierStage]);
 
   // The resource layer owns the request and the 2s base poll. loadLogs backs off actual network
   // attempts after failures while preserving those shared scheduler ticks and held rows.
@@ -652,7 +678,8 @@ export default function Logs({ apiBase }: { apiBase: string }) {
   }
   // Auto-refresh off: one settled failure is enough — there is no next poll to recover quietly.
   const pollFailing =
-    failureStreak.count >= STALE_POLL_FAILURE_LIMIT
+    logsState.error instanceof ClassifierStageUnavailableError && settledFailure
+    || failureStreak.count >= STALE_POLL_FAILURE_LIMIT
     || (!autoRefresh && settledFailure);
 
   const detailInfo = detail ? statusCodeInfo(detail.status, locale) : null;
@@ -684,6 +711,10 @@ export default function Logs({ apiBase }: { apiBase: string }) {
   const activeFilters = hasActiveLogFilters(filters);
   const filteredLogs = useMemo(() => filterLogs(logs, filters, filterClockNow), [logs, filters, filterClockNow]);
   const conversationTotals = conversationQuery ? summarizeFilteredLogs(filteredLogs) : null;
+  // A pasted thread link or metadata string can match multiple digests. Only navigate
+  // to a unique stored id, and never put the raw search text into the URL.
+  const firstId = conversationQuery ? filteredLogs[0]?.conversationId : undefined;
+  const inspectorId = firstId && filteredLogs.every(log => log.conversationId === firstId) ? firstId : undefined;
   const failedInView = useMemo(
     () => filteredLogs.reduce((count, log) => count + (classifyRequestOutcome(log) === "failed" ? 1 : 0), 0),
     [filteredLogs],
@@ -796,7 +827,8 @@ export default function Logs({ apiBase }: { apiBase: string }) {
             filteredCount={filteredLogs.length}
             totalCount={logs.length}
             t={t}
-            onFilterChange={setFilters}
+            onFilterChange={next => setFilters(prev => next.conversationId === prev.conversationId
+              ? next : { ...next, conversationQueryHash: undefined })}
             onResetFilters={() => setFilters(DEFAULT_LOG_FILTER_STATE)}
             trailing={(
               <ColumnsMenu
@@ -809,29 +841,46 @@ export default function Logs({ apiBase }: { apiBase: string }) {
             )}
           />
 
+          <ActiveRequestsPanel snapshots={activeRequests} t={t} onOpen={setLiveDetail} />
+
           {conversationTotals && (
             <div className="logs-conversation-totals m-0">
               <Notice tone="ok">
-                {t("logs.conversation.totals", {
-                  requests: conversationTotals.requests,
-                  tokens: formatTokens(conversationTotals.totalTokens, localeTag ?? locale),
-                  cost: formatEstimatedUsdValue(
-                    conversationTotals.estimatedCostUsd,
-                    t,
-                    localeTag,
-                    conversationTotals.priorityLowerBound,
-                  ),
-                })}
-                {" "}
-                <span className="muted">
-                  {t("logs.conversation.scope")}
-                  {(conversationTotals.unpricedRequests + conversationTotals.unmeteredRequests) > 0
-                    ? ` ${t("logs.conversation.excluded", {
-                      unpriced: conversationTotals.unpricedRequests,
-                      unmetered: conversationTotals.unmeteredRequests,
-                    })}`
-                    : ""}
-                </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {t("logs.conversation.totals", {
+                      requests: conversationTotals.requests,
+                      tokens: formatTokens(conversationTotals.totalTokens, localeTag ?? locale),
+                      cost: formatEstimatedUsdValue(
+                        conversationTotals.estimatedCostUsd,
+                        t,
+                        localeTag,
+                        conversationTotals.priorityLowerBound,
+                      ),
+                    })}
+                    {" "}
+                    <span className="muted">
+                      {t("logs.conversation.scope")}
+                      {(conversationTotals.unpricedRequests + conversationTotals.unmeteredRequests) > 0
+                        ? ` ${t("logs.conversation.excluded", {
+                          unpriced: conversationTotals.unpricedRequests,
+                          unmetered: conversationTotals.unmeteredRequests,
+                        })}`
+                        : ""}
+                    </span>
+                  </span>
+                  {inspectorId && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm shrink-0"
+                      onClick={() => {
+                        window.location.hash = `#sessions?session=${encodeURIComponent(inspectorId)}`;
+                      }}
+                    >
+                      {t("logs.detail.openInSessionInspector")}
+                    </button>
+                  )}
+                </div>
               </Notice>
             </div>
           )}
@@ -844,7 +893,7 @@ export default function Logs({ apiBase }: { apiBase: string }) {
           */}
           {logsState.kind === "failed-cold" && (
             <Notice tone="err">
-              {logsState.error instanceof Error ? `${t("logs.loadError")} ${logsState.error.message}` : t("logs.loadError")}{" "}
+              {logsState.error instanceof ClassifierStageUnavailableError ? t("logs.classifierUnavailable") : logsState.error instanceof Error ? `${t("logs.loadError")} ${logsState.error.message}` : t("logs.loadError")}{" "}
               <button type="button" className="btn btn-ghost btn-sm" onClick={retryLogs} disabled={logsState.refreshing}>
                 {t("common.retry")}
               </button>
@@ -852,9 +901,9 @@ export default function Logs({ apiBase }: { apiBase: string }) {
           )}
           {/* Stale rows after a sustained poll outage, or any settled failure while auto-refresh is
               off (no next tick will recover). Cleared by the first successful fetch. */}
-          {pollFailing && logs.length > 0 && (
+          {pollFailing && logsState.kind !== "failed-cold" && (logs.length > 0 || activeRequests.length > 0 || logsState.error instanceof ClassifierStageUnavailableError) && (
             <Notice tone="err">
-              {t("logs.loadError")}{" "}
+              {logsState.error instanceof ClassifierStageUnavailableError ? t("logs.classifierUnavailable") : t("logs.loadError")}{" "}
               <button type="button" className="btn btn-ghost btn-sm" onClick={retryLogs} disabled={logsResource.refreshing}>
                 {t("common.retry")}
               </button>
@@ -864,17 +913,19 @@ export default function Logs({ apiBase }: { apiBase: string }) {
 
       {/* A cold failure must not also render the empty state: "nothing came back" and "there is
           nothing to show" are different answers, and showing both at once tells the user neither. */}
-      {logsState.kind === "failed-cold" ? null : logsState.showSkeleton && logs.length === 0 ? (
+      {logsState.kind === "failed-cold" ? null : logsState.showSkeleton && logs.length === 0 && activeRequests.length === 0 ? (
         <div className={cn(panelBody, "p-3")}>
           <DataSurfaceSkeleton label={t("common.loading")} rows={6} />
         </div>
       ) : filteredLogs.length === 0 ? (
-        <div className={panelBody}>
-          <EmptyState title={logs.length > 0 && activeFilters ? t("logs.noMatchingRequests") : t("logs.noRequests")} />
-        </div>
+        activeRequests.length > 0 ? null : (
+          <div className={panelBody}>
+            <EmptyState title={logs.length > 0 && activeFilters ? t("logs.noMatchingRequests") : t("logs.noRequests")} />
+          </div>
+        )
       ) : (
         <div className={panelBody}>
-        <div ref={scrollContainerRef} className="logs-table-wrap max-h-[calc(100dvh-300px)] overflow-auto [overflow-anchor:none]">
+        <div ref={scrollContainerRef} className="logs-table-wrap relative max-h-[calc(100dvh-304px)] overflow-auto [overflow-anchor:none]">
           <table
             className={cn(
               "logs-table ui-v2 w-full min-w-[1020px] table-fixed border-collapse text-[13px] font-normal text-fg",
@@ -917,10 +968,11 @@ export default function Logs({ apiBase }: { apiBase: string }) {
               )}
               {virtualRows.map(virtualRow => {
                 const log = filteredLogs[filteredLogs.length - 1 - virtualRow.index];
-                const reasoningWire = reasoningWireLabel(log);
+                const reasoningDisplay = reasoningEffortDisplay(log, t);
                 const decodeRate = log.displayMetrics?.decodeTokPerSecond;
                 const decodeRateLabels = decodeRateLabelKeys(decodeRate?.kind === "value" ? decodeRate : {});
                 const when = formatLogDateParts(log.timestamp, localeTag, serverTimeZone);
+                const speed = speedLabel(log, t);
                 const detailLabel = `${t("logs.details")}: ${log.requestId ?? log.status}`;
                 return (
                <tr
@@ -951,21 +1003,30 @@ export default function Logs({ apiBase }: { apiBase: string }) {
                        <span className="text-fg-muted">{formatProviderDisplayName(log.provider, t)}</span>
                        <span aria-hidden className="text-fg-subtle">·</span>
                        <span className="min-w-0 font-mono text-[12.5px] break-words text-fg">{servedModelLabel(log)}</span>
+                       {log.inferenceProvider && (
+                         <span className="badge badge-muted whitespace-nowrap" title={t("logs.col.inferenceProvider")}>
+                           {t("logs.badge.inferenceProvider", { provider: log.inferenceProvider })}
+                         </span>
+                       )}
                        {log.shadowCallRewrittenFrom && (
                          <span className="badge badge-muted whitespace-nowrap" title={t("logs.badge.interceptedHelperTitle")}>
                            {t("logs.badge.interceptedHelper", { model: log.shadowCallRewrittenFrom })}
                          </span>
                        )}
-                       {speedLabel(log) && <span className="badge badge-amber">{speedLabel(log)}</span>}
+                       {(log.classifierStage === "stage1" || log.classifierStage === "stage2") && <span className="badge badge-muted">{t(`logs.filter.classifier.${log.classifierStage}`)}</span>}
+                       {speed && <span className="badge badge-amber">{speed}</span>}
                        <ProtocolBadge trace={log.protocolTrace} t={t} />
                      </span>
+                     {isInterruptedWebSocketDelivery(log) && (
+                       <span className="text-[12px] text-danger">{t("logs.status.streamInterrupted")}</span>
+                     )}
                      <span className="log-reqid block max-w-full truncate font-mono text-[11.5px] text-fg-subtle" title={log.requestId}>{log.requestId ?? "-"}</span>
                    </span>
                  </td>
                   {/* The wire field (reasoning_effort=high) stays in the title and the detail
                       dialog; as a second line it repeated the label and, in mono, outgrew the
                       column and painted over the next cell. */}
-                  {columns.effort && <td className="mono log-reasoning-cell" title={reasoningWire}>{effortLabel(log)}</td>}
+                  {columns.effort && <td className="mono log-reasoning-cell" title={reasoningDisplay.title}>{reasoningDisplay.label}</td>}
                   {columns.tokens && (
                   <td className="text-right font-mono tabular-nums" title={tokensTitle(log, t)}>
                     {(() => {
@@ -1013,7 +1074,12 @@ export default function Logs({ apiBase }: { apiBase: string }) {
                   </td>
                   )}
                   {columns.cost && (
-                  <td className={cn("text-right tabular-nums", log.displayMetrics?.cost?.kind === "value" ? "font-mono" : "font-sans text-fg-subtle")}>
+                  <td
+                    className={cn("text-right tabular-nums", log.displayMetrics?.cost?.kind === "value" ? "font-mono" : "font-sans text-fg-subtle")}
+                    title={log.displayMetrics?.cost?.kind === "partial"
+                      ? t("logs.cost.partialMissing", { count: log.displayMetrics.cost.unpricedAttempts })
+                      : undefined}
+                  >
                     {formatEstimatedUsd(log.displayMetrics?.cost, t, localeTag)}
                   </td>
                   )}
@@ -1044,6 +1110,15 @@ export default function Logs({ apiBase }: { apiBase: string }) {
       )}
       </section>
 
+      {liveDetail && (
+        <ActiveRequestDetailDialog
+          key={liveDetail.requestId}
+          apiBase={apiBase}
+          snapshot={liveDetail}
+          t={t}
+          onClose={() => setLiveDetail(null)}
+        />
+      )}
       {detail && (
         <LogDetailDialog
           detail={detail}
@@ -1054,8 +1129,12 @@ export default function Logs({ apiBase }: { apiBase: string }) {
           t={t}
           onClose={() => setDetail(null)}
           onFilterConversation={id => {
-            setFilters(prev => ({ ...prev, conversationId: id }));
+            setFilters(prev => ({ ...prev, conversationId: id, conversationQueryHash: undefined }));
             setDetail(null);
+          }}
+          onOpenInSessionInspector={id => {
+            setDetail(null);
+            window.location.hash = `#sessions?session=${encodeURIComponent(id)}`;
           }}
         />
       )}
@@ -1076,7 +1155,7 @@ function useModalDialog(open: boolean) {
 }
 
 function LogDetailDialog({
-  detail, detailInfo, localeCode, localeTag, serverTimeZone, t, onClose, onFilterConversation,
+  detail, detailInfo, localeCode, localeTag, serverTimeZone, t, onClose, onFilterConversation, onOpenInSessionInspector,
 }: {
   detail: LogEntry;
   detailInfo: ReturnType<typeof statusCodeInfo> | null;
@@ -1086,16 +1165,31 @@ function LogDetailDialog({
   t: TFn;
   onClose: () => void;
   onFilterConversation?: (conversationId: string) => void;
+  onOpenInSessionInspector?: (conversationId: string) => void;
 }) {
   const dialogRef = useModalDialog(true);
   const [copied, setCopied] = useState(false);
   const tokenSplit = cacheSplit(detail);
   const cost = detail.displayMetrics?.cost;
+  const unavailableCredit = cost?.kind === "unavailable" && cost.reason === "credit_cost_unrepresentable";
   const decodeRate = detail.displayMetrics?.decodeTokPerSecond;
   const decodeRateLabels = decodeRateLabelKeys(decodeRate?.kind === "value" ? decodeRate : {});
-  const reasoningWire = reasoningWireLabel(detail);
+  const reasoningDisplay = reasoningEffortDisplay(detail, t);
   const detailFailure = failureAttributionLabels(detail, t);
+  const daybreak = detail.daybreakProgramOutcome ?? detail.daybreakProgramReason;
   const summary = failureSummary(detail, detailInfo, t);
+  const timingRows = requestTimingRows(detail, t);
+  const modelDetailGrid = cn(
+    "log-detail-grid",
+    detail.tierOutcome?.jevQuotaPacing &&
+      "grid-cols-[fit-content(40%)_minmax(0,1fr)] [overflow-wrap:anywhere] [&_button]:max-w-full [&_button]:whitespace-normal",
+  );
+  // A row seeded by an older build or served by an older proxy can still carry token-price
+  // reasons beside a credit basis. Filter them at the one place that renders them, so the list
+  // never contradicts the basis printed above it.
+  const billedReasons = cost?.kind === "value"
+    ? estimateReasonsForBilling(cost.estimateReasons, cost.estimate)
+    : [];
 
   const copyRequestId = async () => {
     if (!detail.requestId) return;
@@ -1124,14 +1218,20 @@ function LogDetailDialog({
           </h3>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label={t("common.cancel")}><IconX /></button>
         </div>
-        {summary.description && <p className="modal-desc">{summary.description}</p>}
+        {isInterruptedWebSocketDelivery(detail)
+          ? <p className="modal-desc">{t("logs.detail.streamInterrupted1006")}</p>
+          : summary.description && <p className="modal-desc">{summary.description}</p>}
 
         <section className="log-detail-section" aria-labelledby="log-detail-basic">
           <h4 id="log-detail-basic" className="log-detail-section-title">{t("logs.detail.section.basic")}</h4>
-          <div className="log-detail-grid">
+          <div className={modelDetailGrid}>
             <span className="muted">{t("logs.col.time")}</span><span className="mono">{formatLogDateTime(detail.timestamp, localeTag, serverTimeZone)}</span>
             <span className="muted">{t("logs.detail.outcome.label")}</span>
             <span>{t(outcomeKey(detail))}</span>
+            {daybreak && <>
+              <span className="muted">{t("logs.detail.daybreak.label")}</span>
+              <span>{t(`logs.detail.daybreak.${daybreak}`)}</span>
+            </>}
             {detailFailure.cause && (
               <>
                 <span className="muted">{t("logs.detail.cause.label")}</span>
@@ -1171,22 +1271,59 @@ function LogDetailDialog({
                 <span className="muted">{t("logs.detail.conversation")}</span>
                 <span className="log-detail-request-row">
                   <span className="mono log-detail-break">{detail.conversationId}</span>
-                  {onFilterConversation && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => onFilterConversation(detail.conversationId!)}
-                    >
-                      {t("logs.filter.conversation.apply")}
-                    </button>
+                  {(onFilterConversation || onOpenInSessionInspector) && (
+                    <span className="flex shrink-0 flex-col items-end gap-1">
+                      {onFilterConversation && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => onFilterConversation(detail.conversationId!)}
+                        >
+                          {t("logs.filter.conversation.apply")}
+                        </button>
+                      )}
+                      {onOpenInSessionInspector && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => onOpenInSessionInspector(detail.conversationId!)}
+                        >
+                          {t("logs.detail.openInSessionInspector")}
+                        </button>
+                      )}
+                    </span>
                   )}
                 </span>
               </>
             )}
             <span className="muted">{t("logs.col.model")}</span><span className="mono">{servedModelLabel(detail)}</span>
             <span className="muted">{t("logs.col.provider")}</span><span>{formatProviderDisplayName(detail.provider, t)}</span>
+            {detail.inferenceProvider && (<><span className="muted">{t("logs.col.inferenceProvider")}</span><span>{detail.inferenceProvider}</span></>)}
+            {detail.tierOutcome?.jevQuotaPacing && (
+              <>
+                <span className="muted">{t("cws.jev.quotaPacing")}</span>
+                <span>{quotaPacingLabel(detail.tierOutcome.jevQuotaPacing, t)}</span>
+                {detail.tierOutcome.jevQuotaPacing.plannedTier && <>
+                  <span className="muted">{t("models.autoSpeed.picked")}</span>
+                  <span>{autoSpeedName(detail.tierOutcome.jevQuotaPacing.plannedTier, t)}
+                    {detail.responseServiceTier && <> · {t("logs.modelTooltip.responseTier")} {detail.responseServiceTier}</>}
+                  </span>
+                </>}
+                {detail.tierOutcome.jevQuotaPacing.forecast && <>
+                  <span className="muted">{t("models.autoSpeed.forecast", { limit: detail.tierOutcome.jevQuotaPacing.forecast.ceiling })}</span>
+                  <div>{detail.tierOutcome.jevQuotaPacing.forecast.windows.map(row => (
+                    <div key={row.window}>
+                      <strong>{t(row.window === "5h" ? "codexAuth.fiveHour" : row.window === "weekly" ? "hardLockBanner.weekly" : "hardLockBanner.monthly")}</strong>
+                      {" "}{row.used}% → {autoSpeedName("standard", t)} {row.standard}%
+                      {row.fast !== undefined && <> · {autoSpeedName("fast", t)} {row.fast}%</>}
+                      {row.ultrafast !== undefined && <> · {autoSpeedName("ultrafast", t)} {row.ultrafast}%</>}
+                    </div>
+                  ))}</div>
+                </>}
+              </>
+            )}
             {(detail.requestedEffort || detail.effectiveEffort) && (
-              <><span className="muted">{t("logs.col.effort")}</span><span className="mono">{effortLabel(detail)}{reasoningWire ? ` (${reasoningWire})` : ""}</span></>
+              <><span className="muted">{t("logs.col.effort")}</span><span className="mono" title={reasoningDisplay.title}>{reasoningDisplay.label}{reasoningDisplay.wire ? ` (${reasoningDisplay.wire})` : ""}</span></>
             )}
             {detail.errorCode && (<><span className="muted">{t("logs.col.error")}</span><span className="mono">{detail.errorCode}</span></>)}
             {upstreamConditionLabel(detail.upstreamCondition, t) && (<><span className="muted">{t("logs.col.upstreamReason")}</span><span>{upstreamConditionLabel(detail.upstreamCondition, t)}</span></>)}
@@ -1197,7 +1334,7 @@ function LogDetailDialog({
         <section className="log-detail-section" aria-labelledby="log-detail-route">
           <h4 id="log-detail-route" className="log-detail-section-title">{t("logs.detail.route.section")}</h4>
           {detail.routeDecision ? (
-            <div className="log-detail-grid">
+            <div className={modelDetailGrid}>
               <span className="muted">{t("logs.detail.route.kind")}</span><span className="mono">{detail.routeDecision.routeKind ?? "–"}</span>
               {detail.routeDecision.profile?.id && (
                 <><span className="muted">{t("logs.detail.route.profile")}</span>
@@ -1234,6 +1371,11 @@ function LogDetailDialog({
         </section>
 
         <ProtocolTracePanel trace={detail.protocolTrace} t={t} />
+        <ClientDeliveryPanel
+          delivery={detail.clientDelivery}
+          messages={parseProtocolTraceV1(detail.protocolTrace)?.inbound === "messages"}
+          t={t}
+        />
 
         <section className="log-detail-section" aria-labelledby="log-detail-performance">
           <h4 id="log-detail-performance" className="log-detail-section-title">{t("logs.detail.section.performance")}</h4>
@@ -1249,7 +1391,11 @@ function LogDetailDialog({
             {detail.firstOutputMs !== undefined && (
               <><span className="muted">{t("logs.detail.ttft")}</span><span className="mono">{detail.firstOutputMs}ms</span></>
             )}
+            {timingRows.map(row => (
+              <Fragment key={row.key}><span className="muted">{row.label}</span><span className="mono">{row.value}</span></Fragment>
+            ))}
           </div>
+          {timingRows.length > 0 && <p className="log-detail-notes-line muted">{t("logs.detail.wire.note")}</p>}
           {detail.displayMetrics?.tokPerSecond.kind === "unavailable" && (
             <p className="log-detail-notes-line muted">{t(metricReasonKey(detail.displayMetrics.tokPerSecond.reason))}</p>
           )}
@@ -1261,17 +1407,54 @@ function LogDetailDialog({
         </section>
 
         <section className="log-detail-section" aria-labelledby="log-detail-cost">
-          <h4 id="log-detail-cost" className="log-detail-section-title">{t("logs.detail.section.cost")}</h4>
+          <h4 id="log-detail-cost" className="log-detail-section-title">{
+            // A credit-priced or mixed total is not a list-price equivalent, and a heading that
+            // says it is would contradict the basis printed under it.
+            (cost?.kind === "value" && cost.estimate.billing) || unavailableCredit
+              ? t("logs.detail.section.costBilled")
+              : t("logs.detail.section.cost")
+          }</h4>
           <p className="log-detail-notes-line muted">{t("usage.cost.disclaimer")}</p>
           {cost?.kind === "value" ? (
             <>
               <div className="log-detail-grid">
-                <span className="muted">{t("logs.detail.costTotal")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.total, t, localeTag, cost.estimate.priorityLowerBound)}</span>
-                <span className="muted">{t("logs.tokens.input")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.input, t, localeTag, cost.estimate.priorityLowerBound)}</span>
-                <span className="muted">{t("logs.tokens.cacheRead")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.cacheRead, t, localeTag, cost.estimate.priorityLowerBound)}</span>
-                <span className="muted">{t("logs.tokens.cacheWrite")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.cacheWrite, t, localeTag, cost.estimate.priorityLowerBound)}</span>
-                <span className="muted">{t("logs.tokens.output")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.output, t, localeTag, cost.estimate.priorityLowerBound)}</span>
-                {cost.estimate.price && (
+                <span className="muted">
+                  {cost.estimate.billing?.source === "provider-credits"
+                    ? t("logs.detail.creditTotal")
+                    : cost.estimate.billing?.source === "mixed"
+                      ? t("logs.detail.mixedTotal")
+                      : t("logs.detail.costTotal")}
+                </span>
+                <span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.total, t, localeTag, effectivePriorityLowerBound(cost.estimate))}</span>
+                {cost.estimate.billing?.source === "provider-credits" ? (
+                  <>
+                    <span className="muted">{t("logs.detail.creditBasis")}</span>
+                    <span className="log-detail-credit-billing">
+                      {t("logs.detail.creditCharge", {
+                        credits: formatCredits(cost.estimate.billing.providerCredits, localeCode),
+                        price: formatUsdPrecise(cost.estimate.billing.creditPriceUsd),
+                      })}
+                    </span>
+                  </>
+                ) : cost.estimate.billing?.source === "mixed" ? (
+                  <>
+                    <span className="muted">{t("logs.detail.creditBasis")}</span>
+                    <span className="log-detail-credit-billing">{t("logs.detail.creditMixed")}</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="muted">{t("logs.tokens.input")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.input, t, localeTag, effectivePriorityLowerBound(cost.estimate))}</span>
+                    <span className="muted">{t("logs.tokens.cacheRead")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.cacheRead, t, localeTag, effectivePriorityLowerBound(cost.estimate))}</span>
+                    <span className="muted">{t("logs.tokens.cacheWrite")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.cacheWrite, t, localeTag, effectivePriorityLowerBound(cost.estimate))}</span>
+                    <span className="muted">{t("logs.tokens.output")}</span><span className="mono">{formatEstimatedUsdValue(cost.estimate.cost.output, t, localeTag, effectivePriorityLowerBound(cost.estimate))}</span>
+                  </>
+                )}
+                {/* Token price provenance belongs to the amount that price produced. A credit
+                    charge is `credits x price`, and the token key is still resolved on the way
+                    in only to decide whether the row falls back to it — printing it here named a
+                    rate the total never used. The per-attempt table below still names each
+                    token-priced leg's own key. */}
+                {cost.estimate.price && !cost.estimate.billing && (
                   <>
                     <span className="muted">{t("logs.detail.matchedKey")}</span>
                     <span className="mono log-detail-break">{cost.estimate.price.jawcodeProvider ?? cost.estimate.price.provider}/{cost.estimate.price.modelId}</span>
@@ -1280,15 +1463,23 @@ function LogDetailDialog({
                   </>
                 )}
               </div>
-              {cost.estimateReasons.length > 0 && (
+              {billedReasons.length > 0 && (
                 <ul className="log-detail-notes">
-                  {cost.estimateReasons.map(reason => <li key={reason}>{t(estimateReasonKey(reason))}</li>)}
+                  {billedReasons.map(reason => <li key={reason}>{t(estimateReasonKey(reason))}</li>)}
                 </ul>
               )}
             </>
+          ) : cost?.kind === "partial" ? (
+            <div className="log-detail-grid">
+              <span className="muted">{t("logs.detail.costSubtotal")}</span>
+              <span className="mono">{formatEstimatedUsdValue(cost.subtotalUsd, t, localeTag)}</span>
+              <span className="muted">{t("logs.detail.unavailableReason")}</span>
+              <span>{t("logs.cost.partialMissing", { count: cost.unpricedAttempts })}</span>
+            </div>
           ) : (
             <div className="log-detail-grid">
-              <span className="muted">{t("logs.detail.costTotal")}</span><span className="mono">{t("logs.cost.unavailable")}</span>
+              <span className="muted">{t(unavailableCredit ? "logs.detail.section.costBilled" : "logs.detail.costTotal")}</span>
+              <span className="mono">{t("logs.cost.unavailable")}</span>
               <span className="muted">{t("logs.detail.unavailableReason")}</span>
               <span>{cost?.kind === "unavailable" ? t(metricReasonKey(cost.reason)) : t("logs.detail.reason.usage_missing")}</span>
             </div>
@@ -1311,32 +1502,48 @@ function LogDetailDialog({
                 </tr></thead>
                 <tbody>{detail.attempts.toSorted((a, b) => a.ordinal - b.ordinal).map(attempt => {
                   const attemptCost = attempt.displayMetrics?.cost;
+                  const attemptBilling = attemptCost?.kind === "value" ? attemptCost.estimate.billing : undefined;
                   const decodeRate = attempt.displayMetrics?.decodeTokPerSecond;
                   const decodeRateLabels = decodeRateLabelKeys(decodeRate?.kind === "value" ? decodeRate : {});
-                  const attemptReasoningWire = reasoningWireLabel(attempt);
-                  const matched = attemptCost?.kind === "value" ? attemptCost.estimate.price : undefined;
+                  const attemptReasoning = reasoningEffortDisplay(attempt, t, detail);
+                  // A credit-billed attempt has no token allocation, so its resolved token key
+                  // explains nothing about the amount; only a token-priced leg names one.
+                  const matched = attemptCost?.kind === "value" && !attemptCost.estimate.billing
+                    ? attemptCost.estimate.price
+                    : undefined;
                   const attemptFailure = failureAttributionLabels(attempt, t);
+                  const wireSummary = attemptWireSummary(attempt.wire, t, localeCode);
                   // The derived cause leads, because it is the one value in this row that says
                   // WHY in a vocabulary an operator can act on. `errorCode` stays behind it
                   // rather than being dropped: it is the exact wire code, which is what a bug
                   // report needs.
-                  const reason = attemptFailure.cause
-                    ?? attempt.errorCode
-                    ?? (attempt.recoveryKinds.length
-                      ? attempt.recoveryKinds.map(kind => t(recoveryKindKey(kind))).join(", ")
-                      : undefined)
-                    ?? (attemptCost?.kind === "unavailable" ? t(metricReasonKey(attemptCost.reason)) : t("logs.detail.attempt.completed"));
+                  const recovery = attempt.recoveryKinds.map(kind => t(recoveryKindKey(kind))).join(", ");
+                  const reason = attemptFailure.cause ?? attempt.errorCode
+                    ?? (recovery || attemptCost?.kind !== "unavailable"
+                      ? t("logs.detail.attempt.completed") : t(metricReasonKey(attemptCost.reason)));
                   return (
                     <tr key={`${attempt.ordinal}-${attempt.provider}-${attempt.model}`}>
                       <td className="num mono">{attempt.ordinal}</td>
                       <td>
                         <span>{formatProviderDisplayName(attempt.provider, t)}</span><br />
                         <span className="mono muted log-detail-break">{attempt.model}</span>
+                        {typeof attempt.accountLogLabel === "string" && ACCOUNT_LOG_LABEL_RE.test(attempt.accountLogLabel) && (
+                          <div className="muted text-caption log-detail-break">
+                            {t("logs.detail.attempt.account")} <span className="mono">{attempt.accountLogLabel}</span>
+                          </div>
+                        )}
+                        {attempt.inferenceProvider && (
+                          <div className="muted text-caption log-detail-break">
+                            {t("logs.col.inferenceProvider")} <span className="mono">{attempt.inferenceProvider}</span>
+                          </div>
+                        )}
+                        {attempt.tierOutcome?.jevQuotaPacing && <div className="muted">{quotaPacingLabel(attempt.tierOutcome.jevQuotaPacing, t)}</div>}
+                        {wireSummary && <div className="muted text-caption log-detail-break">{wireSummary}</div>}
                         {(attempt.requestedEffort || attempt.effectiveEffort) && (
                           <>
                             <br />
-                            <span className="mono muted text-caption log-detail-break">
-                              {effortLabel(attempt)}{attemptReasoningWire ? ` (${attemptReasoningWire})` : ""}
+                            <span className="mono muted text-caption log-detail-break" title={attemptReasoning.title}>
+                              {attemptReasoning.label}{attemptReasoning.wire ? ` (${attemptReasoning.wire})` : ""}
                             </span>
                           </>
                         )}
@@ -1362,8 +1569,22 @@ function LogDetailDialog({
                           </span>
                         )}
                       </td>
-                      <td className="num mono">{formatEstimatedUsd(attemptCost, t, localeTag)}</td>
-                      <td className="log-detail-break">{reason}</td>
+                      <td className="num mono">
+                        {formatEstimatedUsd(attemptCost, t, localeTag)}
+                        {attemptBilling?.source === "provider-credits" && (
+                          <span className="logs-stack-end muted text-caption">
+                            {t("logs.detail.creditCharge", {
+                              credits: formatCredits(attemptBilling.providerCredits, localeCode),
+                              price: formatUsdPrecise(attemptBilling.creditPriceUsd),
+                            })}
+                          </span>
+                        )}
+                      </td>
+                      <td className="log-detail-break">
+                        {attempt.status >= 100 && <><span className="mono">{attempt.status}</span>{" · "}</>}
+                        {reason}
+                        {recovery && <div className="muted text-caption">{recovery}</div>}
+                      </td>
                     </tr>
                   );
                 })}</tbody>

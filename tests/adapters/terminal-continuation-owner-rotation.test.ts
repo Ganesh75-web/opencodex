@@ -114,7 +114,7 @@ mock.module("../../src/server/adapter-resolve", () => ({
   },
 }));
 
-const { handleResponses } = await import("../../src/server/responses");
+const { handleOwnedResponses: handleResponses } = await import("../helpers/response-replay-owner");
 
 describe("terminal continuation provider-owner rotation", () => {
   let originalFetch: typeof fetch;
@@ -148,7 +148,7 @@ describe("terminal continuation provider-owner rotation", () => {
     removeTreeWithRetry(testHome);
   });
 
-  test("429 rotation fences inherited state and persists the rotated owner", async () => {
+  test.each([false, true])("continuation 429 rotation obeys the no-retry directive (no-retry %s)", async noRetry => {
     const keyA = "key-alpha-000111222333";
     const keyB = "key-beta-444555666777";
     const config: OcxConfig = {
@@ -158,6 +158,8 @@ describe("terminal continuation provider-owner rotation", () => {
         owned: {
           adapter: "test-terminal-owned",
           baseUrl: "https://owned-terminal.test/v1",
+          // Keep this owned in-memory fetch fixture independent of inherited proxy settings.
+          proxy: "direct",
           authMode: "key",
           apiKey: keyA,
           apiKeyPool: [
@@ -179,7 +181,7 @@ describe("terminal continuation provider-owner rotation", () => {
       if (phase === "rate-limit") {
         return Response.json(
           { error: { message: "rotate" } },
-          { status: 429, headers: { "retry-after": "30" } },
+          { status: 429, headers: { "retry-after": "30", ...(noRetry ? { "x-should-retry": "false" } : {}) } },
         );
       }
       return new Response("", { headers: { "x-test-phase": phase } });
@@ -188,7 +190,7 @@ describe("terminal continuation provider-owner rotation", () => {
     const post = (body: Record<string, unknown>) => handleResponses(
       new Request("http://localhost/v1/responses", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "thread-id": "terminal-key-rotation" },
         body: JSON.stringify(body),
       }),
       config,
@@ -222,7 +224,13 @@ describe("terminal continuation provider-owner rotation", () => {
       }],
     });
     expect(rotated.status).toBe(200);
-    const rotatedJson = await rotated.json() as { id: string };
+    const rotatedJson = await rotated.json() as { id: string; status?: string };
+    if (noRetry) {
+      expect(seenAuthorization).toEqual(Array<string>(3).fill(`Bearer ${keyA}`));
+      expect(rotatedJson.status).toBe("failed");
+      expect(phases).toEqual(["rotated", "follow"]);
+      return;
+    }
     const keyBIdentity = reasoningReplayKeyCredentialIdentity(config.providers.owned!);
     expect(keyBIdentity).toBeDefined();
     expect(keyBIdentity).not.toBe(keyAIdentity);
@@ -256,7 +264,7 @@ describe("terminal continuation provider-owner rotation", () => {
       { key: keyA },
       { key: keyA, continuation: "private-a" },
       { key: keyA, continuation: "private-a" },
-      { key: keyB },
+      { key: keyB, stripReasoning: true },
       { key: keyB, continuation: "private-b" },
     ]);
     expect(phases).toEqual([]);
@@ -287,6 +295,8 @@ describe("terminal continuation provider-owner rotation", () => {
         anthropic: {
           adapter: "test-terminal-owned",
           baseUrl: "https://owned-terminal.test/v1",
+          // Keep this owned in-memory fetch fixture independent of inherited proxy settings.
+          proxy: "direct",
           authMode: "oauth",
           models: ["model"],
         },

@@ -1,7 +1,7 @@
 /** Regression coverage for #7966: integrity scans never run on the serving thread. */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { closeSync, mkdtempSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, ftruncateSync, mkdtempSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,7 +27,12 @@ import {
   withRequestHistoryRead,
 } from "../../src/routing/history/indexer";
 import { HISTORY_META_KEYS, HISTORY_SCHEMA_VERSION } from "../../src/routing/history/schema";
-import { RequestHistoryIntegrityMonitor } from "../../src/routing/history/integrity";
+import {
+  REQUEST_HISTORY_INTEGRITY_CHECK_MAX_TIMEOUT_MS,
+  REQUEST_HISTORY_INTEGRITY_CHECK_TIMEOUT_MS,
+  RequestHistoryIntegrityMonitor,
+  requestHistoryIntegrityCheckTimeoutMs,
+} from "../../src/routing/history/integrity";
 import { isHistoryIndexCorruption } from "../../src/routing/history/sqlite-errors";
 import { computeRoutingAnalytics } from "../../src/routing/analytics";
 import { clearHealthHistoryCacheForTests, healthEvidenceForCandidate } from "../../src/routing/health";
@@ -107,7 +112,7 @@ async function verifyInitial(checks: Check[]): Promise<void> {
   await ready;
 }
 
-function corruptModelIndex(handle: Database, path: string, index = "idx_requests_model"): void {
+function corruptModelIndex(handle: Database, path: string, index = "idx_history_model"): void {
   const { rootpage } = handle.query("SELECT rootpage FROM sqlite_master WHERE name = ?").get(index) as { rootpage: number };
   const { page_size: pageSize } = handle.query("PRAGMA page_size").get() as { page_size: number };
   expect(rootpage).toBeGreaterThan(1);
@@ -127,13 +132,13 @@ function corruptModelIndex(handle: Database, path: string, index = "idx_requests
 function healthQueryIndex(handle: Database): string {
   // prepare + finalize: a query() statement stays cached on the handle and holds a table lock.
   const statement = handle.prepare(
-    "EXPLAIN QUERY PLAN SELECT status FROM requests WHERE provider = ? AND model = ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT ?",
+    "EXPLAIN QUERY PLAN SELECT status FROM history_rows WHERE provider_ref = (SELECT id FROM history_names WHERE value = ?) AND model_ref = (SELECT id FROM history_names WHERE value = ?) AND timestamp >= ? ORDER BY timestamp DESC LIMIT ?",
   );
   let plan: Array<{ detail: string }>;
   try { plan = statement.all("a", "m1", 0, 1) as Array<{ detail: string }>; }
   finally { statement.finalize(); }
   const index = plan.map(row => /USING (?:COVERING )?INDEX (\w+)/.exec(row.detail)?.[1]).find(Boolean);
-  expect(index).toMatch(/^idx_requests_/);
+  expect(index).toMatch(/^idx_history_/);
   return index!;
 }
 
@@ -336,7 +341,7 @@ describe("request-history integrity lifecycle (#7966)", () => {
     }
     expect(requestHistoryDb()).toBe(handle);
     expect(checks).toHaveLength(1);
-    expect(handle.query("SELECT count(*) AS n FROM requests").get()).toEqual({ n: 4 });
+    expect(handle.query("SELECT count(*) AS n FROM history_rows").get()).toEqual({ n: 4 });
     advance(100);
     const retry = openRequestHistoryIndex();
     await until(() => checks.length === 2);
@@ -479,7 +484,7 @@ describe("request-history integrity lifecycle (#7966)", () => {
     await expect(openRequestHistoryIndex()).rejects.toBeInstanceOf(RequestHistoryIndexBusyError);
     expect(spawns).toBe(2);
     expect(requestHistoryDb()).toBe(handle);
-    expect(handle.query("SELECT count(*) AS n FROM requests").get()).toEqual({ n: 4 });
+    expect(handle.query("SELECT count(*) AS n FROM history_rows").get()).toEqual({ n: 4 });
   });
 
   test("the real worker detects an unqueried damaged B-tree and rebuilds from untouched canonical rows", async () => {
@@ -490,9 +495,9 @@ describe("request-history integrity lifecycle (#7966)", () => {
       corruptModelIndex(damaged, path);
       expect(damaged.query("SELECT value FROM schema_meta WHERE key = ?").get(HISTORY_META_KEYS.schemaVersion))
         .toEqual({ value: String(HISTORY_SCHEMA_VERSION) });
-      expect(damaged.query("SELECT request_id FROM requests ORDER BY timestamp DESC, request_id DESC LIMIT 1").get())
+      expect(damaged.query("SELECT request_id FROM history_rows ORDER BY timestamp DESC, byte_offset DESC LIMIT 1").get())
         .toEqual({ request_id: "req-3" });
-      expect(() => damaged.query("SELECT request_id FROM requests INDEXED BY idx_requests_model WHERE model = ?").all("m1"))
+      expect(() => damaged.query("SELECT request_id FROM history_rows INDEXED BY idx_history_model WHERE model_ref = (SELECT id FROM history_names WHERE value = ?)").all("m1"))
         .toThrow();
     } finally { damaged.close(); }
     setRequestHistoryWorkerRebuildMinBytesForTests(0);
@@ -511,7 +516,7 @@ describe("request-history integrity lifecycle (#7966)", () => {
     let reads = 0;
     const rows = await withRequestHistoryRead(handle => {
       reads += 1;
-      return handle.query("SELECT request_id FROM requests INDEXED BY idx_requests_model WHERE model = ? ORDER BY request_id").all("m1");
+      return handle.query("SELECT request_id FROM history_rows INDEXED BY idx_history_model WHERE model_ref = (SELECT id FROM history_names WHERE value = ?) ORDER BY request_id").all("m1");
     });
     expect(reads).toBe(2);
     expect(rows).toEqual([0, 1, 2, 3].map(index => ({ request_id: `req-${index}` })));
@@ -634,6 +639,33 @@ describe("request-history integrity lifecycle (#7966)", () => {
     exits[1]!();
     await next.promise;
     expect(monitor.inspect(replacement, "index.sqlite").state).toBe("ready");
+  });
+
+  test("the check bound floors at 30 s, scales with index size and stays capped", () => {
+    expect(requestHistoryIntegrityCheckTimeoutMs(undefined)).toBe(REQUEST_HISTORY_INTEGRITY_CHECK_TIMEOUT_MS);
+    expect(requestHistoryIntegrityCheckTimeoutMs(0)).toBe(REQUEST_HISTORY_INTEGRITY_CHECK_TIMEOUT_MS);
+    expect(requestHistoryIntegrityCheckTimeoutMs(1024)).toBe(REQUEST_HISTORY_INTEGRITY_CHECK_TIMEOUT_MS);
+    expect(requestHistoryIntegrityCheckTimeoutMs(4 * 1024 * 1024 * 1024)).toBe(128_000);
+    expect(requestHistoryIntegrityCheckTimeoutMs(Number.MAX_SAFE_INTEGER)).toBe(REQUEST_HISTORY_INTEGRITY_CHECK_MAX_TIMEOUT_MS);
+  });
+
+  test("a large index gets a size-scaled check bound instead of the 30 s floor", async () => {
+    const path = join(testDir, "large-index.sqlite");
+    const fd = openSync(path, "w");
+    try { ftruncateSync(fd, 4 * 1024 * 1024 * 1024); } finally { closeSync(fd); }
+    const fires: number[] = [];
+    const monitor = new RequestHistoryIntegrityMonitor({
+      now: () => 0,
+      scheduleTimeout: (_callback: () => void, ms: number) => { fires.push(ms); return () => {}; },
+      createJob: () => ({
+        check: () => new Promise<boolean>(() => {}),
+        dispose: async () => {},
+        afterExit: async (cleanup: () => void) => { cleanup(); },
+      }),
+    });
+    const pending = monitor.inspect({}, path);
+    expect(pending.state).toBe("pending");
+    expect(fires).toEqual([128_000]);
   });
 
   test("a delayed healthy check cannot clear corruption reported by a statement", async () => {

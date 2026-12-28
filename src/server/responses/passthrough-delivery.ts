@@ -1,7 +1,17 @@
+import {
+  bufferedBareErrorPresentation,
+  bufferedErrorDefaults,
+  classifyPlaintextV2SseResponse,
+  replayBufferedSse,
+} from "./passthrough-plaintext-sse";
 import { clientFacingModelText } from "../../lib/error-destination";
+import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
+import { noteRelaySyntheticTail, noteRequestSentValueGuard } from "../request-log-terminal-status";
+import { createSentValueGuard } from "../../lib/outbound-credential-registry";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { markProxyError, rememberProxyErrorMessage, carryProxyError } from "../../lib/client-error-body";
+import { markUndeclaredToolGuardRefusal } from "../../lib/errors";
 import { releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { hasResponseMediaType } from "../../lib/http-response-semantics";
@@ -11,7 +21,7 @@ import { isNativeControlResponse } from "./native-response-control";
 import { guardBufferedComboRequiredTool } from "./combo-required-tool-contract";
 import { createComboRequiredToolStreamGuard } from "./combo-required-tool-stream";
 import { attachResponseToolOwnership } from "./response-tool-ownership";
-import { createOutboundCredentialMask, createTerminalErrorRedactionBlockRewrite } from "./terminal-error-redaction";
+import { createForwardedEvidenceRedaction, createOutboundCredentialMask, createSynthesizedCopyMask, createTerminalErrorRedactionBlockRewrite } from "./terminal-error-redaction";
 import type { ResponsesRequestContext, ResponsesAdmissionState } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import type { ResponsesTransport } from "./request-transport";
@@ -31,9 +41,12 @@ import {
   relayWithAbort,
 } from "../relay";
 import { isUsageDebugEnabled } from "../../usage/debug";
-import { isNonReplayableResponse, isReplayRefusalResponse } from "../../lib/upstream-retry";
-import { sanitizeNonReplayableUpstreamError } from "./non-replayable-error";
-import { teeWithBoundedInspection } from "../inspection-tee";
+import { applyTerminalRefusalClientHeaders, carryReplayRefusal, replayRefusalVerdict, isNonReplayableResponse, isReplayRefusalResponse, isTerminalResetReplacement, markResponseNonReplayable, projectReplayRefusal, replayRefusalBodyVerdict, hasExplicitClientReplayVeto, requireClientReplayVeto } from "../../lib/upstream-retry";
+import { type NativeTerminalReplayHttpEdits, projectNativeTerminalReplayVeto } from "./native-terminal-replay";
+import { markProjectedNativeTerminalResponse, projectResponsesUpstreamRefusal, rewriteNonRetryableFailurePayload, sanitizeNonReplayableUpstreamError } from "./non-replayable-error";
+import { sliceChunks, teeWithBoundedInspection } from "../inspection-tee";
+import { markPacedStream } from "../../lib/paced-stream";
+import { LINK_PACED_SLICE_BYTES, linkTurnPacesReads } from "../link-turn";
 import {
   codexForwardTerminalOutcomeRecorder,
   usesCodexForwardPoolAuth,
@@ -97,7 +110,7 @@ import {
   createResponsesItemIdPayloadRewrite,
   repairResponsesJsonItemIds,
 } from "../responses-item-id-repair";
-import { createResponsesPhaseInferenceBlockRewrite } from "../responses-phase-inference";
+import { createResponsesPhaseInferenceBlockRewrite, providerInfersMessagePhase } from "../responses-phase-inference";
 import {
   payloadRewriteAsBlockRewrite,
   composeSsePayloadRewrites,
@@ -112,7 +125,8 @@ import {
   createGrokResponsesTimestampBlockRewrite,
 } from "../grok-responses-control-frame";
 import { createGrokResponsesSparseTerminalBlockRewrite } from "../grok-responses-snapshot-repair";
-import { isXaiResponsesDestination } from "../../providers/xai-transport";
+import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
+import { isXaiGrokCliResponsesDestination, isXaiResponsesDestination } from "../../providers/xai-transport";
 import {
   createGrokUpstreamEnvelopeEchoBlockRewrite,
   responsesRequestMayReplayToolOutput,
@@ -120,6 +134,7 @@ import {
 } from "../grok-upstream-envelope-echo";
 import {
   createPlaintextV2AgentMessageCallRestoreRewrite,
+  restorePlaintextV2AgentMessageCalls,
   restorePlaintextV2AgentMessageCallsInJsonResult,
   PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE,
 } from "../../responses/plaintext-v2-agent-messages";
@@ -159,7 +174,12 @@ import { registerTurn, unregisterTurn, trackStreamLifetime } from "../lifecycle"
 import { relaySseEagerBounded } from "../relay-eager";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { idleDeadline } from "../../lib/abort";
-import { resolveStallTimeoutMs } from "../../stall-timeout";
+import { explicitStallTimeoutMs, resolveStallTimeoutMs } from "../../stall-timeout";
+import { guardResponseBodyInactivity, isResponseBodyInactivityGuarded } from "../../lib/response-body-inactivity";
+import {
+  createEstimatedUsagePayloadRewrite, ESTIMATED_USAGE_HEADER, estimatedUsageJson, estimatesMissingUsage,
+} from "./estimated-usage";
+import { estimateInputTokens } from "./input-admission";
 import { formatErrorResponse } from "../../bridge";
 import {
   httpStatusFromTerminalError,
@@ -174,212 +194,14 @@ import { restoreRoutedToolSearchCallsInJson } from "../../responses/tool-search-
 import { responsesJsonToSseStream } from "../responses-json-events";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import {
+  BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS,
   bufferedResponsesReadOptions,
   collectBufferedResponsesSse,
+  type BufferedFailedCompletion,
   type BufferedResponsesSseFailure,
   type BufferedResponsesSseResult,
 } from "./buffered-sse-json";
-
-const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
-
-/** Replay retained SSE in small views so the rewrite decoder never receives one 32 MiB chunk. */
-function replayBufferedSse(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  let offset = 0;
-  return new ReadableStream({
-    pull(controller) {
-      if (offset >= bytes.byteLength) {
-        controller.close();
-        return;
-      }
-      const end = Math.min(bytes.byteLength, offset + 64 * 1024);
-      controller.enqueue(bytes.subarray(offset, end));
-      offset = end;
-    },
-  });
-}
-
-const BUFFERED_CONTEXT_ERROR_CODES = new Set([
-  "context_length_exceeded", "context_window_exceeded", "input_too_long",
-]);
-const BUFFERED_QUOTA_ERROR_CODES = new Set([
-  "usage_limit_exceeded", "usage_limit_reached", "rate_limit_exceeded", "insufficient_quota",
-]);
-const BUFFERED_OVERLOAD_ERROR_CODES = new Set(["server_is_overloaded"]);
-
-function bufferedErrorDefaults(status: number): { type: string; code: string } {
-  switch (status) {
-    case 400: return { type: "invalid_request_error", code: "invalid_request_error" };
-    case 401: return { type: "authentication_error", code: "invalid_api_key" };
-    case 403: return { type: "permission_error", code: "permission_denied" };
-    case 429: return { type: "rate_limit_error", code: "rate_limit_exceeded" };
-    case 499: return { type: "client_closed_request", code: "client_closed_request" };
-    case 503: return { type: "server_error", code: "server_is_overloaded" };
-    default: return { type: "upstream_error", code: "upstream_server_error" };
-  }
-}
-
-/** Preserve only explicit, recognized bare-error classes; diagnostic wording never sets status. */
-function bufferedBareErrorPresentation(
-  failure: BufferedResponsesSseFailure,
-  message: string,
-): { status: number; error: { type: string; code: string; message: string } } {
-  if (failure.upstreamRefusalCode !== undefined) {
-    return {
-      status: 400,
-      error: { type: "invalid_request_error", code: failure.upstreamRefusalCode, message },
-    };
-  }
-  const explicitCode = failure.upstreamErrorCode;
-  const status = explicitCode !== undefined
-    ? BUFFERED_CONTEXT_ERROR_CODES.has(explicitCode) ? 400
-      : BUFFERED_QUOTA_ERROR_CODES.has(explicitCode) ? 429
-        : BUFFERED_OVERLOAD_ERROR_CODES.has(explicitCode) ? 503
-        : httpStatusFromTerminalError({ code: explicitCode })
-    : httpStatusFromTerminalError({ type: failure.upstreamErrorType });
-  const defaults = bufferedErrorDefaults(status);
-  if (status === 502) return { status, error: { ...defaults, message } };
-  const explicitType = failure.upstreamErrorType;
-  const typeMatchesStatus = explicitType !== undefined
-    && (httpStatusFromTerminalError({ type: explicitType }) === status
-      || (explicitType === "server_error" && status === 503));
-  return {
-    status,
-    error: {
-      type: typeMatchesStatus ? explicitType! : defaults.type,
-      code: explicitCode ?? defaults.code,
-      message,
-    },
-  };
-}
-
-/** Prefix-probe budget: bounds one silent gap and the whole probe alike. */
-interface PlaintextV2SseProbeOptions {
-  timeoutMs: number;
-  signal?: AbortSignal;
-}
-
-function classifyPlaintextV2SsePrefix(prefix: string): "sse" | "unknown" | "more" {
-  const lastLineEnd = prefix.lastIndexOf("\n");
-  if (lastLineEnd < 0) return "more";
-  for (const rawLine of prefix.slice(0, lastLineEnd + 1).split("\n")) {
-    const line = rawLine.replace(/\r$/, "").trim();
-    if (!line || line.startsWith(":")) continue;
-    if (/^(id|retry):/.test(line)) continue;
-    if (line.startsWith("event:")) {
-      return /^event:\s*(?:response\.[\w.-]+|error)$/.test(line) ? "sse" : "unknown";
-    }
-    if (line.startsWith("data:")) {
-      try {
-        const value = JSON.parse(line.slice(5).trim()) as { type?: unknown };
-        return typeof value.type === "string" && /^(?:response\.[\w.-]+|error)$/.test(value.type)
-          ? "sse" : "unknown";
-      } catch {
-        return "unknown";
-      }
-    }
-    return "unknown";
-  }
-  return "more";
-}
-
-/**
- * Confirm an unlabeled successful body is Responses SSE before alias restoration.
- *
- * The probe waits at most `timeoutMs` for a first recognized event, then hands the body to the
- * client with no deadline of its own: a stall in the prefix is a probe failure, and a stall after
- * it belongs to the delivered stream.
- */
-async function classifyPlaintextV2SseResponse(
-  response: Response,
-  probe: PlaintextV2SseProbeOptions,
-): Promise<Response> {
-  if (!response.body) return response;
-  const reader = response.body.getReader();
-  // A non-conforming stream can throw synchronously from cancel(); neither that nor a
-  // rejected cancel may escape past the probe's own deadline.
-  const cancelReader = (reason?: unknown): void => {
-    try {
-      void reader.cancel(reason).catch(() => undefined);
-    } catch {
-      // Some stream implementations throw synchronously from cancel().
-    }
-  };
-  const unrecognized = (): Response => new Response(null, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
-  });
-  const { timeoutMs, signal } = probe;
-  const stalled = new DOMException("Plaintext V2 SSE prefix probe stalled", "TimeoutError");
-  let rejectProbe: ((reason: unknown) => void) | undefined;
-  const failed = new Promise<never>((_resolve, reject) => { rejectProbe = reject; });
-  // The race below always observes this rejection; this covers a deadline that fires after the
-  // race already settled with a chunk, which would otherwise be an unhandled rejection.
-  void failed.catch(() => undefined);
-  const inactivity = idleDeadline(timeoutMs, () => rejectProbe?.(stalled));
-  // A drip-fed body can restart the inactivity window forever, so the probe also carries one
-  // total budget that starts when the probe begins.
-  const totalTimer = timeoutMs > 0 ? setTimeout(() => rejectProbe?.(stalled), timeoutMs) : undefined;
-  const onAbort = (): void => rejectProbe?.(signal?.reason);
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) onAbort();
-  const decoder = new TextDecoder();
-  const buffered: Uint8Array[] = [];
-  let prefix = "";
-  let inspectedBytes = 0;
-  try {
-    while (inspectedBytes < PLAINTEXT_V2_SSE_PREFIX_LIMIT) {
-      if (signal?.aborted) throw signal.reason;
-      // Armed for every read, so a chunk that arrives restarts the window at the next iteration.
-      inactivity.reset();
-      const read = reader.read();
-      // Observe a late read rejection when the deadline or the client wins the race.
-      void read.catch(() => undefined);
-      const next = await Promise.race([read, failed]);
-      if (signal?.aborted) throw signal.reason;
-      if (next.done) break;
-      buffered.push(next.value);
-      const inspected = next.value.subarray(0, PLAINTEXT_V2_SSE_PREFIX_LIMIT - inspectedBytes);
-      inspectedBytes += inspected.byteLength;
-      prefix += decoder.decode(inspected, { stream: true });
-      const kind = classifyPlaintextV2SsePrefix(prefix);
-      if (kind === "sse") {
-        let bufferedIndex = 0;
-        const body = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            if (bufferedIndex < buffered.length) {
-              controller.enqueue(buffered[bufferedIndex++]!);
-              return;
-            }
-            try {
-              const result = await reader.read();
-              if (result.done) controller.close();
-              else controller.enqueue(result.value);
-            } catch (error) {
-              controller.error(error);
-            }
-          },
-          cancel(reason) { return reader.cancel(reason); },
-        });
-        const headers = new Headers(response.headers);
-        headers.set("content-type", "text/event-stream");
-        return new Response(body, { status: response.status, statusText: response.statusText, headers });
-      }
-      if (kind === "unknown") break;
-    }
-  } catch (error) {
-    // Timeout, client abort, or a failed read fails closed through the unrecognized-body exit,
-    // which the caller already answers as the unsupported-content-type 502.
-    cancelReader(error);
-    return unrecognized();
-  } finally {
-    inactivity.cancel();
-    if (totalTimer !== undefined) clearTimeout(totalTimer);
-    signal?.removeEventListener("abort", onAbort);
-  }
-  cancelReader();
-  return unrecognized();
-}
+import { bufferedResetSelectionStartedAt } from "./passthrough-completion";
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function deliverPassthroughResponse(
@@ -433,13 +255,14 @@ export async function deliverPassthroughResponse(
     | "noteInspectedPayload"
     | "normalizeFunctionCompletionJson"
     | "localUpstream"
+    | "pool401OutcomeSettled"
     | "terminalOutcomeRecorded"
   >,
   dispatchSidecarSend?: AuxiliaryModelSend,
 ): Promise<Response> {
   const { route } = requestState;
   // The proof must belong to the response whose headers are published.
-  const arrivalMainDispatch = liveMainQuotaDispatch(admissionState.authCtx, route.provider);
+  const arrivalMainDispatch = liveMainQuotaDispatch(admissionState.authCtx, route.provider, nativeExchange.upstreamResponse);
   const { logCtx, config, options, req } = requestContext;
   const {
     codexSafetyBufferingOptions,
@@ -464,6 +287,11 @@ export async function deliverPassthroughResponse(
   } = nativeExchange;
   const { commitReasoningReplayServingRoute, recordTerminalOutcomes } = responseEffects;
   const { parsed, subagentQuotaFailureModel, clientRequestedStream, translatorBudget } = requestState;
+  // #7427: opt-in estimated usage for a provider that omits it. Client-facing only; the request log,
+  // spend and quota read the provider's original body.
+  const estimateUsage = estimatesMissingUsage(route.provider, options);
+  let usageInputEstimate: number | undefined;
+  const inputEstimate = (): number => usageInputEstimate ??= estimateInputTokens(parsed, route.modelId, route.provider);
   const { openAiSidecar } = sidecarState;
   const { requestBindings } = transportState;
 
@@ -502,6 +330,16 @@ export async function deliverPassthroughResponse(
     };
     const headers = sanitizePassthroughHeaders(upstreamResponse.headers, passthroughHeaderOptions);
     if (!upstreamResponse.ok) noteUpstreamRequestId(logCtx, headers);
+    // Once the upstream has vetoed replay, by its no-retry header or a body veto, any error that a
+    // local guard or fold makes from that answer carries the veto. A bare 502 would let a Combo or
+    // the client send a turn the upstream may already have run.
+    const holdReplayVeto = (response: Response, bodyVeto = false): Response => {
+      if (bodyVeto || hasExplicitClientReplayVeto(upstreamResponse)) {
+        requireClientReplayVeto(response);
+        applyTerminalRefusalClientHeaders(response.headers);
+      }
+      return response;
+    };
     const resolvedModel = headers.get("openai-model") ?? undefined;
     if (resolvedModel) {
       logCtx.servedModel = resolvedModel;
@@ -564,7 +402,7 @@ export async function deliverPassthroughResponse(
           }
           options.onNativePassthroughTerminal?.(status);
         });
-      } else if (!shouldDeferCodexResetDerivedCooldown(
+      } else if (!nativeExchange.pool401OutcomeSettled && !shouldDeferCodexResetDerivedCooldown(
         upstreamResponse,
         options.deferCodexResetDerivedCooldown,
       ) && !isReplayRefusalResponse(upstreamResponse) && !wasPermanentAccountRefusal(upstreamResponse)) {
@@ -625,8 +463,24 @@ export async function deliverPassthroughResponse(
     // through sanitizePassthroughHeaders) so a redirect to a dead host can never
     // masquerade as a pre-connection failure after the credential was seen.
     // The numeric outcome above already classified it neutral — no streak.
-    if (isNonReplayableResponse(upstreamResponse) && !isReplayRefusalResponse(upstreamResponse) && !wasPermanentAccountRefusal(upstreamResponse)) {
-      return await sanitizeNonReplayableUpstreamError(upstreamResponse, upstream.signal);
+    const terminalReplacement = isTerminalResetReplacement(upstreamResponse);
+    const grokOAuth = isXaiGrokOAuth(route.providerName, route.provider);
+    if (terminalReplacement || (isNonReplayableResponse(upstreamResponse) && !isReplayRefusalResponse(upstreamResponse) && !wasPermanentAccountRefusal(upstreamResponse))) {
+      if (options.comboAttempt) {
+        // Consume the original body once for usage and passive evidence before
+        // sanitizing the client envelope; projected bodies carry no raw counters.
+        const comboCause: Pick<typeof logCtx, "causeHint"> = {};
+        const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth);
+        if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
+        const response = await sanitizeNonReplayableUpstreamError(failure.response, upstream.signal, {
+          terminalReplacement, grokOAuthLogCtx: grokOAuth ? logCtx : undefined,
+        });
+        options.onConsumedComboFailure?.({ ...failure, response });
+        return response;
+      }
+      return await sanitizeNonReplayableUpstreamError(upstreamResponse, upstream.signal, {
+        terminalReplacement, grokOAuthLogCtx: grokOAuth ? logCtx : undefined,
+      });
     }
     if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
       return new Response(upstreamResponse.body, {
@@ -643,10 +497,10 @@ export async function deliverPassthroughResponse(
         // "captures passthrough failed usage from its original bounded body exactly once").
         // Attaching a guard would be a second `.body` access and break that contract for no
         // gain, since the bounded reader owns settlement on this path.
-        // Only the plan-refusal cause is carried to this leg's row (#8352); a throwaway holder
+        // Only the plan or account-policy refusal cause is carried to this leg's row (#8352); a throwaway holder
         // keeps the other diagnostics this path has never recorded off it.
         const comboCause: Pick<typeof logCtx, "causeHint"> = {};
-        const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause);
+        const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth);
         if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
         options.onConsumedComboFailure?.(failure);
         return failure.response;
@@ -654,6 +508,8 @@ export async function deliverPassthroughResponse(
       // The bounded reader owns the original body, deadline, abort settlement, and lock.
       // Unsafe partial data falls back to #452's non-empty status-only JSON.
       const errorText = await readDisplaySafeErrorText(upstreamResponse, upstream.signal, "");
+      const refusal = projectResponsesUpstreamRefusal(upstreamResponse, errorText, grokOAuth ? logCtx : undefined);
+      if (refusal) return refusal;
       if (upstreamResponse.status === 413) {
         if (options.clientModelLabel) projectLocalModelRefusalLog(logCtx, options.clientModelLabel);
         return clientRequestedStream
@@ -735,18 +591,26 @@ export async function deliverPassthroughResponse(
       });
       // Capture the binding that actually served the first leg, after its permitted reselection.
       const webSearchBridgeBinding = requestBindings.get(nativeExchange.request);
+      // #8206: an explicit stallTimeoutSec bounds silence on the native upstream body for every
+      // streaming relay. Unset keeps this relay without a clock; the canonical JSON fold keeps
+      // its own deadlines, and reset selection already guarded the bodies it published.
+      const nativeSseStallMs = canonicalBufferedJson || isResponseBodyInactivityGuarded(upstreamResponse)
+        ? 0 : explicitStallTimeoutMs(config.stallTimeoutSec);
+      const nativeSseBody = nativeSseStallMs > 0
+        ? guardResponseBodyInactivity(upstreamResponse, upstream.signal, nativeSseStallMs, { explicitBudget: true }).response.body!
+        : upstreamResponse.body;
       // Repair must observe the raw first leg before the bridge suppresses an intercepted search
       // lifecycle. Otherwise a provider that leaves that complete call open never arms repair's
       // grace timer, so the bridge cannot execute the search or begin its continuation.
       let passthroughSseBody = terminalRepairPolicy
         ? relayResponsesSseWithTerminalRepair(
-          upstreamResponse.body,
+          nativeSseBody,
           upstream,
           terminalRepairPolicy,
           translatorBudget,
           options.responsesTerminalRepairScheduler, logCtx,
         )
-        : upstreamResponse.body;
+        : nativeSseBody;
       passthroughSseBody = webSearchBridgePlan
         ? createPassthroughWebSearchBridgeStream({
           plan: webSearchBridgePlan,
@@ -778,17 +642,24 @@ export async function deliverPassthroughResponse(
             );
             // The same provider can leave a complete continuation open without a terminal, which
             // stalls the bridge's decide loop exactly like the first leg — so every leg gets the
-            // same repair, not only the intercepted first one.
-            if (!terminalRepairPolicy || !continuation.ok || !continuation.body) return continuation;
+            // same repair and the same explicit silence clock, not only the intercepted first one.
+            if (!continuation.ok || !continuation.body) return continuation;
+            // A continuation is a fresh upstream body: guard it from the explicit budget even when
+            // reset selection already guarded the first leg (and so left nativeSseStallMs at 0).
+            const continuationStallMs = explicitStallTimeoutMs(config.stallTimeoutSec);
+            const guardedContinuation = continuationStallMs > 0
+              ? guardResponseBodyInactivity(continuation, upstream.signal, continuationStallMs, { explicitBudget: true }).response
+              : continuation;
+            if (!terminalRepairPolicy) return guardedContinuation;
             return new Response(
               relayResponsesSseWithTerminalRepair(
-                continuation.body,
+                guardedContinuation.body!,
                 upstream,
                 terminalRepairPolicy,
                 translatorBudget,
                 options.responsesTerminalRepairScheduler, logCtx,
               ),
-              continuation,
+              guardedContinuation,
             );
           },
           execute: createPassthroughWebSearchBridgeExecutor(webSearchBridgePlan, {
@@ -828,8 +699,17 @@ export async function deliverPassthroughResponse(
         && parsed._responseModelId !== parsed.modelId
         ? createResponsesModelPayloadRewrite(parsed._responseModelId)
         : undefined;
-      // Compose opt-in payload rewrites into one parse/stringify pass (image-gen restore first).
+      // Copy a boundary synthesizes from upstream evidence, and the row's copy, also refuse any value
+      // this request sent, decided from its own headers.
+      const repeatsSentValue = createSentValueGuard(nativeExchange.request.headers);
+      noteRequestSentValueGuard(logCtx, repeatsSentValue);
+      const synthesizedCopyMask = createSynthesizedCopyMask(nativeExchange.request.headers, repeatsSentValue);
+      // Compose payload rewrites into one pass.
+      let terminalReplayHttp: NativeTerminalReplayHttpEdits | undefined;
       const payloadRewrites = [
+        (payload: string) => rewriteNonRetryableFailurePayload(payload, options.comboAttempt === true, synthesizedCopyMask,
+          canonicalBufferedJson ? { status: upstreamResponse.status, onProjection: edits => { terminalReplayHttp = edits; } } : undefined,
+          nativeExchange.upstreamResponse, options.inboundWire === "anthropic"),
         rewriteResponsesIncompleteReasonJson,
         createImageGenCallRestoreRewrite(imageGenCallAliases),
         // #3217: a call whose namespace repeats its own name is unroutable in codex-rs.
@@ -867,6 +747,7 @@ export async function deliverPassthroughResponse(
         }, { dispose: () => plaintextInspector.dispose() })
         : undefined;
       const maskCredential = createOutboundCredentialMask(nativeExchange.request.headers);
+      const forwardedEvidenceRedaction = createForwardedEvidenceRedaction(nativeExchange.request.headers, maskCredential);
       const requiredStreamEvidence = { replayUnsafe: !!webSearchBridgePlan };
       const normalizeRequiredToolItem = (item: unknown) => {
         item = restoreImageGenCalls(item, imageGenCallAliases).value;
@@ -874,6 +755,11 @@ export async function deliverPassthroughResponse(
         item = restoreMuseToolNames(item, responseEffects.routedMuseToolNameAliases).value;
         item = restoreRoutedNamespaceCalls(item, responseEffects.routedNamespaceToolAliases).value;
         item = restoreRoutedNamespaceCalls(item, authorizedBareNamespaceToolAliases).value;
+        // Same order as client delivery: flat names first, then request-scoped V2 aliases.
+        if (responseEffects.plaintextV2AgentMessageToolNames.size > 0) {
+          item = restorePlaintextV2AgentMessageCalls(item, responseEffects.plaintextV2AgentMessageToolNames,
+            responseEffects.plaintextV2AgentMessageAliasedToolNames).value;
+        }
         return normalizeDefaultNamespaceInItem(item, declaredWireToolNames, declaredBareWireToolNames).value;
       };
       const requiredStreamGuard = options.comboAttempt && clientRequestedStream === true
@@ -926,7 +812,7 @@ export async function deliverPassthroughResponse(
         snapshotRepairEnabled
           ? createResponsesSnapshotBlockRewrite(nativeExchange.outboundRequestBody, translatorBudget)
           : undefined,
-        route.provider.messagePhaseInference === true
+        providerInfersMessagePhase(route.provider)
           ? createResponsesPhaseInferenceBlockRewrite(translatorBudget)
           : undefined,
         responseEffects.plaintextV2AgentMessageToolNames.size > 0
@@ -951,15 +837,20 @@ export async function deliverPassthroughResponse(
             declaredBareWireToolNames,
             recoverableBareCustomWireToolNames,
             { refuseUndeclared: nativeExchange.undeclaredToolGuardActive,
-              onRefusal: message => rememberProxyErrorMessage(logCtx, message, { status: 502, type: "upstream_error", code: UNDECLARED_TOOL_CALL_ERROR_CODE }) },
+              onRefusal: message => {
+                markUndeclaredToolGuardRefusal(logCtx);
+                rememberProxyErrorMessage(logCtx, message, { status: 502, type: "upstream_error", code: UNDECLARED_TOOL_CALL_ERROR_CODE });
+              } },
           )
           : undefined,
         grokUpstreamEchoEnabled
           ? createGrokUpstreamEnvelopeEchoBlockRewrite(
+            translatorBudget,
             rememberPassthroughResponse ? (response) => {
               if (requiredStreamGuard) requiredStreamGuard.rememberCompleted(response, rememberPassthroughResponseChecked);
               else rememberPassthroughResponseChecked(response);
             } : undefined,
+            { collapseCumulativeDeltas: isXaiGrokCliResponsesDestination(route.provider) },
           )
           : undefined,
         requiredStreamGuard?.blockRewrite,
@@ -969,7 +860,12 @@ export async function deliverPassthroughResponse(
         (!canonicalBufferedJson || !options.comboAttempt) && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)
           ? createHostedImageDisplayRewrite()
           : undefined,
+        // Last, so it sees the response the client receives; never on the canonical JSON fold.
+        estimateUsage && !canonicalBufferedJson
+          ? payloadRewriteAsBlockRewrite(createEstimatedUsagePayloadRewrite(inputEstimate, route.modelId))
+          : undefined,
       ].filter((rewrite): rewrite is NonNullable<typeof rewrite> => rewrite !== undefined);
+      if (estimateUsage && !canonicalBufferedJson) headers.set(ESTIMATED_USAGE_HEADER, "when-missing");
       const clientBlockRewrite = blockRewrites.length > 0
         ? composeSseBlockRewrites(...blockRewrites)
         : undefined;
@@ -977,10 +873,72 @@ export async function deliverPassthroughResponse(
 
       if (canonicalBufferedJson) {
         const signal = options.abortSignal ?? req.signal;
+        // A turn whose head waited on reset selection keeps the deadline that wait already spent.
         const bufferedRead = bufferedResponsesReadOptions(resolveStallTimeoutMs(
           config.stallTimeoutSec,
           { localUpstream: nativeExchange.localUpstream },
-        ));
+        ), BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS, bufferedResetSelectionStartedAt(nativeExchange.upstreamResponse) ?? Date.now());
+        const cancelAfterValidation = (): Response => {
+          responseEffects.responseCompletionCancelled = true;
+          options.onNativePassthroughCancel?.();
+          return clientCancelledResponse();
+        };
+        const reportNativeTerminal = recordTerminalOutcomes
+          ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
+            if (signal.aborted) return;
+            terminalRecorder?.(status, httpStatusOverride);
+            if (status === "failed" || status === "incomplete") {
+              const quotaFailureMessage = [httpStatusOverride, logCtx.terminalHttpStatus]
+                .find(value => value === 429 || value === 402);
+              if (!isFixedCodexAccount(admissionState.authCtx) && quotaFailureMessage !== undefined) {
+                recordSubagentQuotaFailureForThreadSpawn(
+                  req.headers,
+                  subagentQuotaFailureModel,
+                  quotaFailureMessage,
+                  config,
+                  requestState.subagentFallbackAccountId,
+                );
+              }
+            }
+            options.onNativePassthroughTerminal?.(status);
+          }
+          : undefined;
+        const deliverFailedCompletion = ({ payload, error, bare }: BufferedFailedCompletion): Response => {
+          if (signal.aborted) return cancelAfterValidation();
+          if (Date.now() >= bufferedRead.deadlineAt) {
+            return failBufferedTurn("buffered Responses turn exceeded the safe total deadline");
+          }
+          if (bare) logCtx.terminalHttpStatus = bare.terminalStatus;
+          noteInspectedPayload(payload);
+          inspectResponseLogSsePayloadParsed(logCtx, JSON.stringify(payload), payload);
+          const status = logCtx.terminalHttpStatus ?? httpStatusFromTerminalError(error);
+          logCtx.transportPhase = "terminal_sse";
+          logCtx.terminalSource = "upstream";
+          reportNativeTerminal?.("failed", status);
+          const defaults = bufferedErrorDefaults(status);
+          const frame = payload as { incomplete_details?: unknown; response?: { incomplete_details?: unknown } };
+          const sourceVeto = hasExplicitClientReplayVeto(upstreamResponse);
+          const verdict = replayRefusalVerdict(bare?.replayProjection?.fields ?? payload);
+          const projection = (!sourceVeto ? bare?.replayProjection : undefined) ?? projectNativeTerminalReplayVeto(
+            { ...verdict, explicitVeto: verdict.explicitVeto || sourceVeto }, "buffered", error,
+            { root: frame.incomplete_details, response: frame.response?.incomplete_details },
+            status, synthesizedCopyMask,
+          );
+          const clientError = {
+            type: synthesizedCopyMask(error.type ?? defaults.type),
+            code: synthesizedCopyMask(logCtx.terminalErrorCode ?? error.code ?? defaults.code),
+            message: synthesizedCopyMask(error.message ?? "upstream reported a failed completion"),
+          };
+          const failureHeaders = sanitizePassthroughHeaders(headers, passthroughHeaderOptions);
+          failureHeaders.set("content-type", "application/json");
+          projection?.http?.applyHeaders(failureHeaders);
+          const response = markPreinspectedJsonResponse(projection?.http
+            ? markProjectedNativeTerminalResponse(Response.json(projection.fields, { status: projection.http.status, headers: failureHeaders }), projection.http.coded)
+            : formatPassthroughUpstreamError(status, JSON.stringify({ error: clientError }), { headers: failureHeaders }));
+          // The provider already ended the turn before this JSON projection chose an HTTP status.
+          markResponseNonReplayable(response);
+          return response;
+        };
         const failBufferedTurn = (
           message: string,
           failure?: BufferedResponsesSseFailure,
@@ -994,9 +952,9 @@ export async function deliverPassthroughResponse(
           const presentation = rawPresentation === undefined ? undefined : {
             status: rawPresentation.status,
             error: {
-              type: maskCredential(rawPresentation.error.type),
-              code: maskCredential(rawPresentation.error.code),
-              message: maskCredential(rawPresentation.error.message),
+              type: synthesizedCopyMask(rawPresentation.error.type),
+              code: synthesizedCopyMask(rawPresentation.error.code),
+              message: synthesizedCopyMask(rawPresentation.error.message),
             },
           };
           if (upstreamError !== undefined) {
@@ -1034,21 +992,21 @@ export async function deliverPassthroughResponse(
             failureHeaders.delete("content-encoding");
             if (upstreamRefusalCode !== undefined) failureHeaders.delete("retry-after");
             const error = presentation!.error;
-            return formatPassthroughUpstreamError(
+            return holdReplayVeto(formatPassthroughUpstreamError(
               failureStatus,
               JSON.stringify({ error, ...(upstreamRefusalCode === undefined ? {} : { retryable: false }) }),
               {
                 headers: failureHeaders,
                 suppressRetryAfter: upstreamRefusalCode !== undefined,
               },
-            );
+            ));
           }
-          return formatErrorResponse(502, "upstream_error", message);
+          return holdReplayVeto(formatErrorResponse(502, "upstream_error", message));
         };
         let raw: BufferedResponsesSseResult | undefined = await collectBufferedResponsesSse(
           passthroughSseBody,
           upstream,
-          { signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true },
+          { signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true, maskCredential: synthesizedCopyMask },
         );
         if (!raw.ok) {
           if (raw.kind === "aborted" || signal.aborted) {
@@ -1065,6 +1023,7 @@ export async function deliverPassthroughResponse(
                 : "upstream SSE response failed before a valid terminal response";
           return failBufferedTurn(message, raw);
         }
+        if (raw.terminal.failedCompletion) return deliverFailedCompletion(raw.terminal.failedCompletion);
         if (!raw.bytes) return failBufferedTurn("upstream SSE transcript was not retained for rewriting");
         let rawBytes: Uint8Array | undefined = raw.bytes;
         raw = undefined; // Release the raw reconstruction graph before building the client copy.
@@ -1080,7 +1039,7 @@ export async function deliverPassthroughResponse(
           )
           : replayBufferedSse(rawBytes);
         const client = await collectBufferedResponsesSse(bufferedClientBody, upstream, {
-          signal,
+          signal, maskCredential: synthesizedCopyMask,
           read: bufferedRead,
           retainTranscript: false,
         });
@@ -1098,18 +1057,16 @@ export async function deliverPassthroughResponse(
               : "rewritten SSE response did not contain one valid terminal response";
           return failBufferedTurn(message, client);
         }
+        if (client.terminal.failedCompletion) return deliverFailedCompletion(client.terminal.failedCompletion);
         if (Date.now() >= bufferedRead.deadlineAt) {
           return failBufferedTurn("buffered Responses turn exceeded the safe total deadline");
         }
 
-        const cancelAfterValidation = (): Response => {
-          responseEffects.responseCompletionCancelled = true;
-          options.onNativePassthroughCancel?.();
-          return clientCancelledResponse();
-        };
         if (signal.aborted) return cancelAfterValidation();
 
-        const requiredFailure = await requiredToolFailure(JSON.stringify(client.terminal.response));
+        // A clean completion can still carry a body veto; errors made from it below keep that verdict.
+        const terminalBodyVeto = replayRefusalVerdict(client.terminal.response).explicitVeto;
+        const requiredFailure = terminalReplayHttp ? undefined : await requiredToolFailure(JSON.stringify(client.terminal.response));
         if (requiredFailure) {
           const usage = usageFromResponsesPayload(client.terminal.response.usage);
           if (usage && !logCtx.usageFromBridge) {
@@ -1119,7 +1076,7 @@ export async function deliverPassthroughResponse(
             }
             logCtx.usageWireParsed = true;
           }
-          return requiredFailure;
+          return holdReplayVeto(requiredFailure, terminalBodyVeto);
         }
         if (signal.aborted) return cancelAfterValidation();
         let clientJson = JSON.stringify(client.terminal.response);
@@ -1127,7 +1084,9 @@ export async function deliverPassthroughResponse(
           const display = createHostedImageDisplayRewrite();
           try { clientJson = display.json(clientJson); }
           catch (error) {
-            if (error instanceof RangeError) return formatErrorResponse(502, "upstream_error", "hosted image result exceeds local display limits");
+            if (error instanceof RangeError) {
+              return holdReplayVeto(formatErrorResponse(502, "upstream_error", "hosted image result exceeds local display limits"), terminalBodyVeto);
+            }
             throw error;
           } finally { display.dispose?.(); }
         }
@@ -1135,26 +1094,6 @@ export async function deliverPassthroughResponse(
         // Effects intentionally run only after both bounded validations. They inspect the same
         // upstream-facing transcript as the streaming relay and fire once; continuation storage
         // receives the final client-visible response once after all restorations succeeded.
-        const reportNativeTerminal = recordTerminalOutcomes
-          ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
-            if (signal.aborted) return;
-            terminalRecorder?.(status, httpStatusOverride);
-            if (status === "failed" || status === "incomplete") {
-              const quotaFailureMessage = [httpStatusOverride, logCtx.terminalHttpStatus]
-                .find(value => value === 429 || value === 402);
-              if (!isFixedCodexAccount(admissionState.authCtx) && quotaFailureMessage !== undefined) {
-                recordSubagentQuotaFailureForThreadSpawn(
-                  req.headers,
-                  subagentQuotaFailureModel,
-                  quotaFailureMessage,
-                  config,
-                  requestState.subagentFallbackAccountId,
-                );
-              }
-            }
-            options.onNativePassthroughTerminal?.(status);
-          }
-          : undefined;
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
           logCtx,
@@ -1180,22 +1119,29 @@ export async function deliverPassthroughResponse(
           effectInspector.dispose();
         }
         if (signal.aborted) return cancelAfterValidation();
-        commitReasoningReplayServingRoute(nativeExchange.request.headers);
+        if (!terminalReplayHttp) commitReasoningReplayServingRoute(nativeExchange.request.headers);
         rawBytes = undefined;
-        if (client.terminal.status === "completed") {
+        if (!terminalReplayHttp && client.terminal.status === "completed") {
           rememberPassthroughResponseChecked(client.terminal.response);
         }
 
         const jsonHeaders = sanitizePassthroughHeaders(headers, passthroughHeaderOptions);
         jsonHeaders.set("content-type", "application/json");
-        return markPreinspectedJsonResponse(new Response(clientJson, {
-          status: upstreamResponse.status,
-          statusText: upstreamResponse.statusText,
+        terminalReplayHttp?.applyHeaders(jsonHeaders);
+        const snapshot = new Response(clientJson, {
+          status: terminalReplayHttp?.status ?? upstreamResponse.status,
+          statusText: terminalReplayHttp === undefined ? upstreamResponse.statusText : undefined,
           headers: jsonHeaders,
-        }));
+        });
+        if (terminalReplayHttp) markProjectedNativeTerminalResponse(snapshot, terminalReplayHttp.coded);
+        return markPreinspectedJsonResponse(snapshot);
       }
 
       const relayPlatform = relayPlatformForTests ?? process.platform;
+      // Every relayed Remote Link turn reads its upstream only as its client drains (#8601), feature switch or not;
+      // every other request keeps the relays' read-ahead below. Its chunks travel in slices, and the paced mark makes the
+      // tee, the eager relay and every stage after them read one slice at a time as the client asks (src/lib/paced-stream.ts).
+      if (linkTurnPacesReads(logCtx)) passthroughSseBody = markPacedStream(sliceChunks(passthroughSseBody, LINK_PACED_SLICE_BYTES));
       // #864: win32 rewrite traffic must never enter the tee()+JS-pull chain
       // (Bun#32111 JS-sink segfault — text frames pass, the terminal block is
       // lost). The eager single reader applies the same rewrites inline.
@@ -1276,7 +1222,9 @@ export async function deliverPassthroughResponse(
         }, {
           clientGoneSignal: options.abortSignal,
           terminalBoundary: codexSafetyBufferingOptions,
-          maskCredential,
+          maskCredential: synthesizedCopyMask,
+          redactForwardedEvidence: forwardedEvidenceRedaction,
+          onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict),
           ...(inlineEagerRewrite ? { rewriteBudget: translatorBudget } : {}),
           ...(logCtx.upstreamError === undefined ? {} : { upstreamError: logCtx.upstreamError }),
         });
@@ -1371,7 +1319,8 @@ export async function deliverPassthroughResponse(
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },
-        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential },
+        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential: synthesizedCopyMask, redactForwardedEvidence: forwardedEvidenceRedaction,
+          onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict) },
       );
       return markNativePassthroughSseResponse(new Response(clientBody, {
         status: upstreamResponse.status,
@@ -1386,14 +1335,64 @@ export async function deliverPassthroughResponse(
       // streaming terminal event is unreliable are deliberately answered with bounded JSON.
       // Oversize and stall deadlines both fail closed; a partial body is never parsed.
       const bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS);
+      // A failed bounded read still carries the upstream's own no-retry verdict.
       if (bounded.oversized) {
-        return formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit");
+        return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit"));
       }
       if (bounded.truncated) {
-        return formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing");
+        return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing"));
       }
       const text = bounded.text;
       inspectResponseLogJson(logCtx, text);
+      const { refusalCode, explicitVeto } = replayRefusalBodyVerdict(text);
+      if (refusalCode) return carryReplayRefusal(upstreamResponse, projectReplayRefusal(refusalCode, explicitVeto || hasExplicitClientReplayVeto(upstreamResponse)));
+      // An explicit veto without a refusal code, in the body or as the upstream's no-retry header,
+      // takes the buffered SSE terminal projection: fixed error text, no upstream detail, no-retry
+      // headers and a non-replayable mark. It returns before the required-tool guard, whose
+      // replayable 502 would hand the turn to the next Combo target, and before any continuation
+      // state is written.
+      const sourceVeto = explicitVeto || hasExplicitClientReplayVeto(upstreamResponse);
+      // A clean completion keeps its body, but any error a local guard makes from it still
+      // carries the upstream's no-retry verdict, so a Combo cannot send the turn elsewhere.
+      const holdSourceVeto = (response: Response): Response => holdReplayVeto(response, explicitVeto);
+      if (sourceVeto) {
+        let vetoHttp: NativeTerminalReplayHttpEdits | undefined;
+        let vetoed: unknown;
+        try {
+          const terminal = JSON.parse(text) as { status?: unknown };
+          const terminalType = terminal.status === "failed" ? "response.failed"
+            : terminal.status === "incomplete" ? "response.incomplete" : "response.completed";
+          const projected = rewriteNonRetryableFailurePayload(
+            JSON.stringify({ type: terminalType, response: terminal }), options.comboAttempt === true,
+            createSynthesizedCopyMask(nativeExchange.request.headers, createSentValueGuard(nativeExchange.request.headers)),
+            { status: upstreamResponse.status, onProjection: edits => { vetoHttp = edits; } },
+            nativeExchange.upstreamResponse, options.inboundWire === "anthropic",
+          );
+          if (vetoHttp) vetoed = (JSON.parse(projected) as { response?: unknown }).response;
+        } catch { /* non-JSON despite content-type: the ordinary path below answers it */ }
+        if (vetoHttp && vetoed !== undefined) {
+          const vetoHeaders = new Headers(headers);
+          // #875: a client that asked for SSE behind a bounded JSON upstream needs a terminal
+          // event, not a 2xx JSON body. An HTTP error status already ends its turn as JSON.
+          if (vetoHttp.status < 400 && clientRequestedStream === true
+            && options.inboundTransport !== "websocket"
+            && route.staticPolicy.model.responsesUpstreamStreaming === false
+            && route.provider.adapter === "openai-responses"
+            && vetoed !== null && typeof vetoed === "object" && !Array.isArray(vetoed)) {
+            vetoHeaders.set("content-type", "text/event-stream");
+            vetoHeaders.set("cache-control", "no-store");
+            vetoHttp.applyHeaders(vetoHeaders);
+            return markProjectedNativeTerminalResponse(new Response(
+              responsesJsonToSseStream(vetoed as Record<string, unknown>), { status: vetoHttp.status, headers: vetoHeaders },
+            ), vetoHttp.coded);
+          }
+          vetoHeaders.set("content-type", "application/json");
+          vetoHttp.applyHeaders(vetoHeaders);
+          return markPreinspectedJsonResponse(markProjectedNativeTerminalResponse(
+            new Response(JSON.stringify(vetoed), { status: vetoHttp.status, headers: vetoHeaders }), vetoHttp.coded,
+          ));
+        }
+      }
       let plaintextV2RestoreFailed = false;
       let clientJson = (() => {
         const restoredNamespace = restoreRoutedNamespaceCallsInJson(
@@ -1432,10 +1431,16 @@ export async function deliverPassthroughResponse(
         return rewriteResponsesIncompleteReasonJson(modelRewritten);
       })();
       if (plaintextV2RestoreFailed) {
-        return formatErrorResponse(502, "upstream_error", PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE);
+        return holdSourceVeto(formatErrorResponse(502, "upstream_error", PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE));
       }
       if (grokUpstreamEchoEnabled) {
-        clientJson = stripGrokUpstreamEnvelopeEchoFromResponsesJson(clientJson);
+        try { clientJson = stripGrokUpstreamEnvelopeEchoFromResponsesJson(clientJson); }
+        catch (error) {
+          if (!isTranslatorBudgetExceededError(error)) throw error;
+          return holdSourceVeto(markProxyError(formatErrorResponse(502, "upstream_error", "upstream translation buffer exceeded the safe limit", {
+            code: "translation_buffer_limit", classified: true,
+          })));
+        }
       }
       // Both response formats use this body, before a refused turn can enter continuation state.
       if (nativeExchange.undeclaredToolGuardActive) {
@@ -1454,9 +1459,14 @@ export async function deliverPassthroughResponse(
           }
         })();
         if (undeclared !== undefined) {
-          return markProxyError(formatErrorResponse(502, "upstream_error", undeclaredToolCallMessage(), {
+          // Mirror the SSE refusal path's provenance: the buffered JSON branch never runs the
+          // block rewrite, so without this mark `consumeComboFailure` cannot grant the hop and
+          // a healthy combo target would take a cooldown it must not (#9163).
+          markUndeclaredToolGuardRefusal(logCtx);
+          rememberProxyErrorMessage(logCtx, undeclaredToolCallMessage(), { status: 502, type: "upstream_error", code: UNDECLARED_TOOL_CALL_ERROR_CODE });
+          return holdSourceVeto(markProxyError(formatErrorResponse(502, "upstream_error", undeclaredToolCallMessage(), {
             code: UNDECLARED_TOOL_CALL_ERROR_CODE,
-          }));
+          })));
         }
       }
       // Same split as the SSE rewrite: normalization applies whenever a declared name exists,
@@ -1469,7 +1479,7 @@ export async function deliverPassthroughResponse(
         );
       }
       const requiredFailure = await requiredToolFailure(clientJson);
-      if (requiredFailure) return requiredFailure;
+      if (requiredFailure) return holdSourceVeto(requiredFailure);
       commitReasoningReplayServingRoute(nativeExchange.request.headers);
       try {
         rememberPassthroughResponseChecked(
@@ -1482,10 +1492,19 @@ export async function deliverPassthroughResponse(
           clientJson = imageDisplay.json(clientJson);
         } catch (error) {
           if (error instanceof RangeError) {
-            return formatErrorResponse(502, "upstream_error", "hosted image result exceeds local display limits");
+            return holdSourceVeto(formatErrorResponse(502, "upstream_error", "hosted image result exceeds local display limits"));
           }
           throw error;
         } finally { imageDisplay.dispose?.(); }
+      }
+      if (estimateUsage && upstreamResponse.ok) {
+        const estimated = estimatedUsageJson(clientJson, inputEstimate(), route.modelId);
+        if (estimated !== undefined) {
+          clientJson = estimated;
+          headers.set(ESTIMATED_USAGE_HEADER, "true");
+          // The request-log finalizer parses the delivered body again; keep the estimate out of it.
+          logCtx.clientResponseUsage = "estimated";
+        }
       }
       // #875: the transport-neutral reliability policy forced a bounded JSON
       // upstream for a client that asked for SSE. Reframe the completed JSON
@@ -1520,15 +1539,15 @@ export async function deliverPassthroughResponse(
             stream = responsesJsonToSseStream(completed);
           } catch (error) {
             if (error instanceof RangeError) {
-              return formatErrorResponse(
+              return holdSourceVeto(formatErrorResponse(
                 502,
                 "upstream_error",
                 "upstream JSON response exceeded the synthesized SSE item limit",
-              );
+              ));
             }
             throw error;
           }
-          const sseHeaders = sanitizePassthroughHeaders(headers, passthroughHeaderOptions);
+          const sseHeaders = new Headers(headers);
           sseHeaders.set("content-type", "text/event-stream");
           sseHeaders.set("cache-control", "no-store");
           return new Response(stream, {
@@ -1563,7 +1582,7 @@ export async function deliverPassthroughResponse(
     }
     if (responseEffects.plaintextV2AgentMessageToolNames.size > 0) {
       try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already closed */ }
-      return formatErrorResponse(502, "upstream_error", "plaintext V2 agent-message response used an unsupported content type");
+      return holdReplayVeto(formatErrorResponse(502, "upstream_error", "plaintext V2 agent-message response used an unsupported content type"));
     }
     // An unclassified passthrough body is relayed directly and has no bounded completion observer;
     // use the same non-error-status success boundary as SSE instead of retaining per-stream state.

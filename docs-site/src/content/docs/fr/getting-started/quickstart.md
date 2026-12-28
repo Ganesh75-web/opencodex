@@ -13,7 +13,7 @@ ocx init
 
 `ocx init` vous accompagne dans les étapes suivantes :
 
-1. **Choix d’un fournisseur** — sélectionnez l’un des 107 préréglages intégrés au registre, ou `custom` pour saisir une
+1. **Choix d’un fournisseur** — sélectionnez l’un des 128 préréglages intégrés sélectionnables, ou `custom` pour saisir une
    URL de base et un adaptateur.
 2. **Clé API** — collez une clé ou référencez une variable d’environnement telle que `${ANTHROPIC_API_KEY}`.
 3. **Modèle par défaut** — pour les fournisseurs clés, locaux et personnalisés, acceptez le préréglage ou saisissez un identifiant de modèle.
@@ -34,10 +34,19 @@ annoncent une fenêtre de contexte utilisable de 372 000 jetons ; Cursor con
 
 ## 2. Démarrez le proxy
 
+Exécutez une seule de ces alternatives ; le proxy reste au premier plan :
+
 ```bash
 ocx start            # utilise le port 10100 par défaut
+```
+
+Autre possibilité : choisissez un autre port :
+
+```bash
 ocx start --port 8080
 ```
+
+Gardez ce terminal ouvert. Exécutez les commandes suivantes de statut et de tableau de bord dans un second terminal avec le même `OPENCODEX_HOME`.
 
 Au démarrage, opencodex :
 
@@ -46,10 +55,7 @@ Au démarrage, opencodex :
   le catalogue de modèles de Codex**,
 - écoute sur `http://localhost:<port>/v1`.
 
-Si le port demandé est occupé, `ocx start` s’arrête et indique ce qui l’occupe : exécutez d’abord
-`ocx stop` si un processus opencodex y répond, ou démarrez sur un port libre avec
-`ocx start --port <port>`. La commande ne change jamais de port d’elle-même : auparavant, ce
-comportement laissait deux proxys en cours d’exécution et redirigeait Codex vers le plus récent.
+Une instance opencodex active avec le même `OPENCODEX_HOME` empêche un second démarrage, même sur un port libre. Arrêtez cette instance avec `ocx stop` ou choisissez un autre `OPENCODEX_HOME`. Une instance sœur sert les requêtes directes sur son port, mais ne modifie pas le routage partagé de Codex, Grok ou Claude. Si un processus sans rapport occupe le port, `ocx start` le signale ; choisissez un port libre avec `ocx start --port <port>`. La commande ne change jamais de port automatiquement.
 
 Vérifiez-le :
 
@@ -117,7 +123,7 @@ Les fichiers de configuration et les délais de prise d’effet sont décrits da
 
 Une nouvelle configuration propose cinq modèles natifs dans le sélecteur de sous-agents de Codex : `gpt-5.5`,
 `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` et `gpt-6-astra`. Ouvrez `ocx gui` pour remplacer ou
-réorganiser jusqu’à cinq modèles natifs ou routés. Le tableau de bord peut également définir un modèle de sous-agent
+réorganiser jusqu’à 16 modèles natifs ou routés. Le tableau de bord peut également définir un modèle de sous-agent
 préféré et un effort de raisonnement. Consultez [Interface des sous-agents](/fr/guides/sub-agent-surface/)
 pour choisir v1, base ou v2 et comprendre quand s’appliquent les instructions, les valeurs natives par défaut et les replis.
 

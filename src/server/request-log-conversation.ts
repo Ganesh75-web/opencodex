@@ -2,98 +2,25 @@
  * Best-effort chat/session correlation for Logs / usage.jsonl (#330).
  * Opaque ids only — never persist raw emails or Claude Desktop system-hash fallbacks.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import type { OcxConfig } from "../types";
+import { resolveContextPrincipal, type DataPlaneAdmission } from "./auth-cors";
+import { principalScopedSessionId, safeCallerSessionId } from "./caller-session-identity";
+import {
+  claudeSessionUserId, LOG_CONVERSATION_ID_LEN, logConversationLookupKeys,
+  normalizeLogConversationId, sanitizeConversationIdInput,
+} from "../usage/log-conversation-id";
 
-/** Reject absurdly long client strings before hashing (DoS / JSONL bloat). */
-export const LOG_CONVERSATION_ID_INPUT_MAX = 4096;
-/** Persisted / filterable form is always a 32-char hex digest. */
-export const LOG_CONVERSATION_ID_LEN = 32;
+export {
+  claudeSessionUserId, LOG_CONVERSATION_ID_INPUT_MAX, LOG_CONVERSATION_ID_LEN,
+  logConversationQueryCandidates, normalizeLogConversationId, unwrapLogConversationQuery,
+} from "../usage/log-conversation-id";
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function sanitizeConversationIdInput(raw: string | undefined | null): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  // Reject control characters that would break JSONL / UI paste.
-  if (hasControlChars(trimmed)) return undefined;
-  if (trimmed.length > LOG_CONVERSATION_ID_INPUT_MAX) return undefined;
-  return trimmed;
-}
-
-/**
- * Cap / sanitize a correlation id for persistence.
- * Always hashes so client-controlled headers cannot land emails or short secrets in usage.jsonl.
- */
-export function normalizeLogConversationId(raw: string | undefined | null): string | undefined {
-  const trimmed = sanitizeConversationIdInput(raw);
-  if (!trimmed) return undefined;
-  return createHash("sha256").update(trimmed).digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
-}
-
-const CODEX_THREAD_LINK_PREFIX = "codex://threads/";
-/** Real thread links stay well under this bound; larger pastes skip unwrapping so per-row matching stays cheap. */
-const LOG_CONVERSATION_LINK_MAX = 512;
-
-/**
- * Unwrap a pasted `codex://threads/<id>` deep link to the bare thread id. Codex's
- * "copy session link" clipboard carries that URI form while clients send the bare id
- * on the wire, so Logs search accepts either paste without changing what is persisted.
- * Query/fragment metadata (e.g. `?hostId=…`) belongs to the link, not the id, and is
- * dropped. The scan is a bounded linear walk — no ambiguous regex — because this runs
- * per log row on every filter evaluation.
- */
-export function unwrapLogConversationQuery(query: string): string {
-  const trimmed = query.trim();
-  if (
-    trimmed.length > LOG_CONVERSATION_LINK_MAX ||
-    trimmed.length <= CODEX_THREAD_LINK_PREFIX.length ||
-    !trimmed.toLowerCase().startsWith(CODEX_THREAD_LINK_PREFIX)
-  ) {
-    return trimmed;
-  }
-  const rest = trimmed.slice(CODEX_THREAD_LINK_PREFIX.length);
-  const metaIndex = rest.search(/[?#]/);
-  const segment = (metaIndex === -1 ? rest : rest.slice(0, metaIndex)).replace(/\/+$/, "");
-  // A thread id is a single path segment; deeper paths or embedded whitespace keep the
-  // whole paste as the query, so foreign `codex://` URIs still fail to match.
-  return segment !== "" && !/[/\s]/.test(segment) ? segment : trimmed;
-}
-
-/**
- * The candidate ids a conversation query may legitimately match. Unwrapping a pasted
- * `codex://threads/<id>` link must add a match path, not replace one: a client can
- * literally send a `codex://threads/…` session id, which is hashed whole for storage,
- * so the untouched paste stays a candidate too.
- */
-export function logConversationQueryCandidates(query: string): string[] {
-  const trimmed = query.trim();
-  const unwrapped = unwrapLogConversationQuery(trimmed);
-  // A pasted Claude Code metadata.user_id is stored without its per-turn `tk`.
-  const session = trimmed.length > LOG_CONVERSATION_ID_INPUT_MAX ? trimmed : claudeSessionUserId(trimmed);
-  return [...new Set([unwrapped, trimmed, session])];
-}
-
-/**
- * Filter match: accept either the persisted digest or the original preimage
- * (so pasting from Logs detail or the client-facing session id both work).
- */
-export function matchesLogConversationId(
-  stored: string | undefined,
-  query: string | undefined | null,
-): boolean {
-  if (!stored) return false;
-  for (const candidate of logConversationQueryCandidates(typeof query === "string" ? query : "")) {
-    if (!candidate) continue;
-    if (stored === candidate) return true;
-    const hashed = normalizeLogConversationId(candidate);
-    if (hashed !== undefined && stored === hashed) return true;
+/** Match live rows using the same lookup keys as the history index. */
+export function matchesLogConversationId(stored: string | undefined, query: string | undefined | null): boolean {
+  if (!stored || typeof query !== "string") return false;
+  for (const key of logConversationLookupKeys(query)) {
+    if (stored === key) return true;
   }
   return false;
 }
@@ -130,6 +57,42 @@ export function sessionLaneIdFromRequest(headers: Headers): string | undefined {
   return specific ?? parent;
 }
 
+/**
+ * The affinity lane a request binds under, derived once so every entry path agrees.
+ *
+ * `sessionLaneIdFromRequest` first (explicit thread/session/parent identity), then the
+ * explicit `x-opencode-session` header the Claude-Go handoff and
+ * `getOrAllocateRequestSessionLane` already treat as lane identity, then the log
+ * conversation id — except the Hermes digest, which is log correlation only and must
+ * never affect lanes or routing (#330). This expression used to be inlined at four
+ * entry paths and drifted: three of the four missed the `x-opencode-session` fallback
+ * until PR #7738 aligned them.
+ *
+ * Scope authenticated lanes to the admitted principal with a process-local HMAC. A translated
+ * request carries the principal captured before its caller credential was stripped. Loopback
+ * without a recognized credential retains the existing local lane; an authenticated admission
+ * without a principal cannot bind. The distinct prefix prevents local lanes from colliding.
+ */
+const AFFINITY_SCOPE_KEY = randomBytes(32);
+
+export function affinityLaneFromRequest(
+  req: Request,
+  slot: LogConversationSlot,
+  config: OcxConfig,
+  admission?: DataPlaneAdmission,
+  capturedPrincipal?: Readonly<{ clientPrincipalId: string | undefined }>,
+): string | undefined {
+  const lane = sessionLaneIdFromRequest(req.headers)
+    ?? normalizeLogConversationId(req.headers.get("x-opencode-session"))
+    ?? (slot.conversationIdIsHermesFallback ? undefined : normalizeLogConversationId(slot.conversationId));
+  if (!lane) return undefined;
+  const principal = capturedPrincipal ? capturedPrincipal.clientPrincipalId : resolveContextPrincipal(req, config, admission);
+  if (principal) return `principal:${createHmac("sha256", AFFINITY_SCOPE_KEY).update(JSON.stringify([principal, lane])).digest("hex")}`;
+  // An authenticated admission with no identity must not join any other caller's lane.
+  if (admission && admission.kind !== "loopback") return undefined;
+  return lane;
+}
+
 function firstSanitizedConversationId(
   ...values: Array<string | null | undefined>
 ): string | undefined {
@@ -143,7 +106,11 @@ function firstSanitizedConversationId(
 /**
  * Conversation namespace for reasoning replay. Unlike the persisted log id, this stays the raw
  * sanitized identity so mixed headers that carry the same conversation still hit one serving
- * record. Do not hash, and do not prefer session_id over a true per-conversation thread/Cursor
+ * record. The request's own thread-id precedes the parent routing identity: a child agent sends
+ * both, and letting it resolve to the parent's record lets a successful child route overwrite
+ * the parent's serving provenance, which strips the parent's replayed thinking signatures on its
+ * next turn (#8632). The parent header stays the fallback for callers that only carry it.
+ * Do not hash, and do not prefer session_id over a true per-conversation thread/Cursor
  * identity: session_id can be synthesized from a shared prompt_cache_key.
  */
 export function reasoningReplayConversationIdFromResponsesRequest(input: {
@@ -153,8 +120,8 @@ export function reasoningReplayConversationIdFromResponsesRequest(input: {
   sessionIdHeader?: string | null;
 }): string | undefined {
   return firstSanitizedConversationId(
-    input.clientThreadId,
     input.threadIdHeader,
+    input.clientThreadId,
     input.cursorConversationId,
     input.sessionIdHeader,
   );
@@ -172,6 +139,33 @@ export function conversationIdFromResponsesRequest(input: {
       ?? input.threadIdHeader
       ?? input.cursorConversationId,
   );
+}
+
+/**
+ * A Responses caller that names its conversation only through the body `prompt_cache_key`
+ * (Oh My Pi, for one) sends no session header, so its turns bound no affinity lane and reached
+ * the ChatGPT Codex backend without the `session_id` it keys prefix reuse on (#9137). The body is
+ * read after ingress, so the key is promoted onto the request's own headers there. Any session
+ * header the caller sent, `x-session-id` included, wins, and authenticated callers are scoped to
+ * their principal exactly as an `x-session-id` is.
+ */
+export function promotePromptCacheKeySession(
+  headers: Headers,
+  body: unknown,
+  admission: DataPlaneAdmission | undefined,
+): string | undefined {
+  if (!admission || !body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  if (["session_id", "session-id", "thread-id", "x-session-id"].some(name => headers.has(name))) return undefined;
+  const key = (body as { prompt_cache_key?: unknown }).prompt_cache_key;
+  const conversation = typeof key === "string" ? safeCallerSessionId(key) : undefined;
+  const sessionId = conversation ? principalScopedSessionId(conversation, admission) : undefined;
+  if (!sessionId) return undefined;
+  try {
+    headers.set("session_id", sessionId);
+  } catch {
+    return undefined;
+  }
+  return sessionId;
 }
 
 /**
@@ -224,23 +218,6 @@ export function fillHermesLogConversationFallback(slot: LogConversationSlot, hea
 }
 
 /**
- * Remote Claude Code adds a per-turn attribution token (`tk`) to its metadata.user_id JSON
- * blob. Drop it, as Claude Code itself does, so every turn of one session keeps one identity.
- * Any other user_id, including one that is nothing but `tk`, is returned unchanged.
- */
-export function claudeSessionUserId(userId: string): string {
-  if (!userId.trimStart().startsWith("{")) return userId;
-  try {
-    const parsed: unknown = JSON.parse(userId);
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && "tk" in parsed) {
-      const { tk: _tk, ...rest } = parsed as Record<string, unknown>;
-      if (Object.keys(rest).length > 0) return JSON.stringify(rest);
-    }
-  } catch { /* not JSON */ }
-  return userId;
-}
-
-/**
  * Claude Code metadata.user_id only — never the system-hash Desktop fallback.
  * Hashes the session's user_id once (same opacity goal as inbound prompt_cache_key).
  */
@@ -248,8 +225,8 @@ export function conversationIdFromClaudeMetadata(
   metadata: { user_id?: unknown } | null | undefined,
 ): string | undefined {
   if (!metadata || typeof metadata.user_id !== "string") return undefined;
-  // Too long to persist: skip parsing a blob normalizeLogConversationId rejects anyway.
-  if (metadata.user_id.trim().length > LOG_CONVERSATION_ID_INPUT_MAX) return undefined;
+  // No length guard before stripping tk: an oversized tk still leaves a valid session id,
+  // which also gates Claude routing identity (claude-messages.ts claudeNativeSessionId).
   return normalizeLogConversationId(claudeSessionUserId(metadata.user_id));
 }
 

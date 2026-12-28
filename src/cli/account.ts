@@ -1,8 +1,12 @@
 /** `ocx account` — list and switch provider credentials (issue #180). */
 import { apiKeyQuotaText, quotaUnknownReasonText } from "./account-key-quota";
 import { redactSecretArgs } from "./secret-args";
+import { cellWidth, padCell } from "./table-cells";
 import { emptyAccountNextAction, recoveryAccountLabel } from "./account-next-actions";
 import { loadConfig } from "../config";
+import { codexUsageLimitResetAt } from "../codex/account-credit-use";
+import { isThirtyDayOnlyCodexPlan } from "../codex/plan";
+import { hasNonEmptyOverageAfterLimit, resetAtToMs, type StoredAccountQuota } from "../codex/quota-types";
 import { explainCodexUseOutcome, reportCodexAccountTargetError, resolveCodexUseTarget } from "./account-target";
 import { providerCodexAccountMode } from "../providers/registry";
 import type { OcxConfig } from "../types";
@@ -21,7 +25,7 @@ import {
   cmdRoutes,
   cmdStrategy,
 } from "./account-extended";
-import { accountClassificationConfig, apiError, apiJson, classifyAccount, fetchRows, proxyUnreachable, resolveBaseUrl, type AccountDeps, type AccountRow, type AccountType, type ApiResult }
+import { accountClassificationConfig, apiError, apiJson, cachedStatusQuota, classifyAccount, fetchRows, proxyUnreachable, resolveBaseUrl, type AccountDeps, type AccountRow, type AccountType, type ApiResult }
   from "./account-api";
 
 export { classifyAccount } from "./account-api";
@@ -45,8 +49,10 @@ const MAIN_CODEX_ID = "__main__";
 const REPLACEMENT_STYLE_OAUTH = new Set<string>();
 
 const ACCOUNT_USAGE = `Usage:
+  ocx account agy list | add <name> | use <name|default>
   ocx account list [provider] [--json] [--all] [--quota [--refresh]]
   ocx account history openai <pool-account-id> [--limit <1-200>] [--json]
+  ocx account history openai --pool-windows [--json]
   ocx account current <provider> [--json]
   ocx account use <provider> <account-or-key-id|alias|main|auto> [--json]
   ocx account clear <provider> [--json]
@@ -60,11 +66,12 @@ const ACCOUNT_USAGE = `Usage:
   ocx account resume <provider> <account-id|alias|main> [--if-healthy] [--json]
   ocx account reset-affinity <anthropic|anthropic2> [--json]
   ocx account pause-exhausted <provider> [--json]
-  ocx account strategy <provider> [<quota|round-robin|fill-first|least-loaded|reset-first>] [--json]
+  ocx account strategy <provider> [<quota|round-robin|fill-first|reset-near-weighted|least-loaded|reset-first|preserve-long-quota>] [--json]
   ocx account sticky <provider> [<1-100>] [--json]
   ocx account routes <anthropic|anthropic2> [--file <json-file>|--clear] [--json]
   ocx account remove <provider> <account-or-key-id|alias|main> --yes [--json]
   ocx account clear-cooldown <provider> <account-id|alias|main> [--json]
+  ocx account probe google-antigravity [<account-id|alias>] [--json]
   ocx account add-key <provider> [--label <label>] [--json]
   ocx account import <provider> --format <format> (--file <path>|--stdin) [--json]
   ocx account import-orca --source <orca-data-directory> --registry <orca-data.json> [--apply] [--json]
@@ -76,9 +83,12 @@ const ACCOUNT_USAGE = `Usage:
   ocx account anthropic-reset-grants [ID] [--provider anthropic|anthropic2] [--json]
   ocx account code <provider> [--flow <flow-id>] [--json]   (reads the code from stdin)
   ocx account cancel <provider> [--flow <flow-id>] [--json] (--flow required for codex)
-  ocx account reset-credits <account-id|main> [--consume --yes] [--json]
-  ocx account grok-reset-coupons [<account-id>] [--consume --yes] [--token-id <token-id>] [--json]
+  ocx account reset-credits <account-id|main> [--confirm-account] [--json]
+  ocx account grok-reset-coupons [<account-id>] [--json]
   ocx account main <doctor|list|register|add|reauth|switch|recover> ...
+
+Reset credits and coupons: inspect here; redeem in the OCX dashboard.
+The legacy --consume --yes flags cannot authorize redemption.
 
 List and switch provider accounts and API-key pools (masked output only).
 'main' selects the Codex App login for the openai account pool; 'auto' clears the
@@ -115,7 +125,75 @@ function displayId(id: string): string {
   return id === MAIN_CODEX_ID ? MAIN_ALIAS : id;
 }
 
-function statusText(row: AccountRow): string {
+type QuotaWindowState = "none" | "window_full" | "unavailable";
+
+function hasValidReset(resetAt: number | undefined): resetAt is number {
+  return typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > 0;
+}
+
+function classifyStandardWindow(percent: number | undefined, resetAt: number | undefined, now: number): QuotaWindowState {
+  if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 100) return "none";
+  if (hasValidReset(resetAt)) {
+    return resetAtToMs(resetAt) > now ? "unavailable" : "none";
+  }
+  return "window_full";
+}
+
+/**
+ * Display-only status for standard quota windows on CLI rows.
+ * - Codex rows reuse routing's `codexUsageLimitResetAt` for current-window availability,
+ *   limiting the 30-day-only (`go`/`free`) weekly exclusion strictly to Codex plans.
+ * - Non-Codex OAuth rows inspect only standard windows (5-hour, weekly, monthly), ignoring
+ *   vendor-specific `customWindows` so per-model or per-pool readings never mislabel the row.
+ * - A 100% reading whose reset has already passed is ignored; a 100% reading without enough
+ *   time evidence to prove current blocking degrades to `window_full` (`quota-window-full`).
+ */
+function rowQuotaWindowState(row: AccountRow, now: number): QuotaWindowState {
+  const quota = row.quota ?? cachedStatusQuota(row);
+  if (row.type === "api-key" || row.quotaUnavailable || !quota) return "none";
+  if (hasNonEmptyOverageAfterLimit({
+    creditsAfterLimit: row.creditsAfterLimit,
+    credits: row.credits,
+    quotaCredits: quota.credits,
+    creditsUsd: quota.creditsUsd,
+  })) return "none";
+
+  const shortPercent = quota.fiveHourPercent ?? quota.shortPercent;
+  const shortResetAt = quota.fiveHourResetAt ?? quota.shortResetAt;
+
+  if (row.type === "codex") {
+    const codexQuota: StoredAccountQuota = {
+      ...(typeof shortPercent === "number" ? { shortPercent } : {}),
+      ...(typeof shortResetAt === "number" ? { shortResetAt } : {}),
+      ...(typeof quota.shortObservedAt === "number" ? { shortObservedAt: quota.shortObservedAt } : {}),
+      ...(typeof quota.weeklyPercent === "number" ? { weeklyPercent: quota.weeklyPercent } : {}),
+      ...(typeof quota.weeklyResetAt === "number" ? { weeklyResetAt: quota.weeklyResetAt } : {}),
+      ...(typeof quota.monthlyPercent === "number" ? { monthlyPercent: quota.monthlyPercent } : {}),
+      ...(typeof quota.monthlyResetAt === "number" ? { monthlyResetAt: quota.monthlyResetAt } : {}),
+      updatedAt: quota.updatedAt ?? now,
+    };
+    if (codexUsageLimitResetAt(codexQuota, row.plan, now) !== undefined) return "unavailable";
+    const governing: Array<[number | undefined, number | undefined]> = isThirtyDayOnlyCodexPlan(row.plan)
+      ? [[shortPercent, shortResetAt], [quota.monthlyPercent, quota.monthlyResetAt]]
+      : [[shortPercent, shortResetAt], [quota.weeklyPercent, quota.weeklyResetAt], [quota.monthlyPercent, quota.monthlyResetAt]];
+    return governing.some(([percent, resetAt]) => classifyStandardWindow(percent, resetAt, now) === "window_full")
+      ? "window_full"
+      : "none";
+  }
+
+  // Non-Codex OAuth rows never apply Codex's go/free 30-day-only rule and never promote
+  // vendor-specific `customWindows` into an account-wide unavailability claim.
+  const states = [
+    classifyStandardWindow(shortPercent, shortResetAt, now),
+    classifyStandardWindow(quota.weeklyPercent, quota.weeklyResetAt, now),
+    classifyStandardWindow(quota.monthlyPercent, quota.monthlyResetAt, now),
+  ];
+  if (states.includes("unavailable")) return "unavailable";
+  if (states.includes("window_full")) return "window_full";
+  return "none";
+}
+
+function statusText(row: AccountRow, now: number): string {
   const parts: string[] = [];
   // `paused` leads, and does NOT replace `selected`. A paused-but-selected account is the
   // state an operator most needs named -- requests route to it while the pool believes it is
@@ -123,13 +201,20 @@ function statusText(row: AccountRow): string {
   if (row.paused) parts.push(row.pauseDetails ? `paused(${row.pauseDetails.reason})` : "paused");
   if (row.active) parts.push(row.type === "codex" ? "selected" : "active");
   if (row.needsReauth && !(row.provider === "kiro" && row.skipReason === "needs_reauth")) {
-    parts.push(row.needsReauthReason === "verify_account" ? "needs-reauth(verify)" : "needs-reauth");
+    parts.push(row.needsReauthCause === "tos_violation" ? "needs-reauth(tos)"
+      : row.needsReauthReason === "verify_account" ? "needs-reauth(verify)" : "needs-reauth");
   }
   // A paused Kiro row already says "paused"; repeating it as a skip reason adds nothing.
   if (row.provider === "kiro" && row.autoSelectable === false && !(row.paused && row.skipReason === "paused"))
     parts.push(row.skipReason ? `not-auto-selected(${row.skipReason})` : "not-auto-selected");
   if (row.validationPending) parts.push("validation-pending");
   if (row.health && row.health !== "Healthy" && !row.needsReauth && !row.validationPending) parts.push(row.health.toLowerCase());
+  const healthLower = row.health?.toLowerCase();
+  if (row.skipReason !== "quota_exhausted" && !healthLower?.includes("quota")) {
+    const quotaState = rowQuotaWindowState(row, now);
+    if (quotaState === "unavailable") parts.push("unavailable(quota-exhausted)");
+    else if (quotaState === "window_full") parts.push("quota-window-full");
+  }
   if (row.creditsAfterLimit === true) parts.push("paid-credits: on");
   if (row.selectionExcludedReason === "plan_excluded") {
     parts.push(`not-auto-selected(plan=${row.selectionExcludedPlan ?? row.plan ?? "unknown"})`);
@@ -161,10 +246,12 @@ function quotaText(row: AccountRow): string {
   // Kiro bills a monthly allowance and reports no shorter window, so without this arm a
   // perfectly healthy Kiro account prints "-" and reads as broken.
   if (typeof quota.monthlyPercent === "number") parts.push(`mo ${Math.round(quota.monthlyPercent)}%`);
+  // #8574: the stored weekly reading follows whichever of two live windows came last; say so.
+  if (row.weeklyQuotaConflicts?.length) parts.push("(weekly windows conflict)");
   return parts.length > 0 ? parts.join(" ") : "-";
 }
 
-export function formatAccountTable(rows: AccountRow[], withQuota = false): string {
+export function formatAccountTable(rows: AccountRow[], withQuota = false, now = Date.now()): string {
   const header = ["PROVIDER", "TYPE", "ID", "PLAN/LABEL", "PRIORITY", "STATUS"];
   if (withQuota) header.push("QUOTA");
   const data = rows.map(r => {
@@ -175,13 +262,13 @@ export function formatAccountTable(rows: AccountRow[], withQuota = false): strin
       displayId(r.id),
       r.type === "api-key" ? keyLabel ?? "-" : r.label ?? "-",
       priorityText(r),
-      statusText(r),
+      statusText(r, now),
     ];
     if (withQuota) cols.push(quotaText(r));
     return cols;
   });
-  const widths = header.map((h, i) => Math.max(h.length, ...data.map(d => d[i]!.length)));
-  const line = (cols: string[]) => cols.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd();
+  const widths = header.map((h, i) => Math.max(h.length, ...data.map(d => cellWidth(d[i]!))));
+  const line = (cols: string[]) => cols.map((c, i) => padCell(c, widths[i]!)).join("  ").trimEnd();
   const actions = rows.flatMap(row => row.healthAction ? [`${row.provider} ${recoveryAccountLabel(row.id, displayId(row.id))}: ${row.health?.toLowerCase() ?? "needs attention"}. Next: ${row.healthAction}`] : []);
   return [line(header), ...data.map(line), ...actions].join("\n");
 }
@@ -498,8 +585,13 @@ export async function cmdAccount(args: string[], deps: AccountDeps = {}): Promis
     if (sub === "routes") return await cmdRoutes(rest, deps);
     if (sub === "remove") return await cmdRemove(rest, deps);
     if (sub === "clear-cooldown") return await cmdClearCooldown(rest, deps);
+    if (sub === "probe") {
+      const { cmdAccountProbe } = await import("./account-probe");
+      return await cmdAccountProbe(rest, deps);
+    }
     if (sub === "add-key") return await cmdAddKey(rest, deps);
     if (sub === "import") return await cmdImport(rest, deps);
+    if (sub === "agy") return (await import("./account-agy")).cmdAgyAccount(rest);
     if (sub === "import-orca") {
       const { cmdOrcaImport } = await import("./account-orca-import");
       return await cmdOrcaImport(rest);

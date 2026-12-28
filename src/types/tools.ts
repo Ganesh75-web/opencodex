@@ -87,6 +87,32 @@ const CODE_MODE_HELPER_TOOL_NAMES = [
   "update_goal",
 ] as const;
 
+const GOAL_HELPER_NAMES = ["create_goal", "get_goal", "update_goal"] as const;
+
+/**
+ * Bare goal helper, or the same helper under Codex's goals namespace.
+ *
+ * Codex 0.173 registers get_goal, create_goal, and update_goal at the root.
+ * Codex 0.179 puts them in the goals namespace, so code mode exposes
+ * tools.goals__get_goal, and the dotted wire spelling is goals.get_goal.
+ * Routed models echo either form instead of the declared exec.
+ */
+export function codeModeGoalHelperBase(name: string): (typeof GOAL_HELPER_NAMES)[number] | undefined {
+  const bare = name.startsWith("default.") ? name.slice("default.".length) : name;
+  if ((GOAL_HELPER_NAMES as readonly string[]).includes(bare)) {
+    return bare as (typeof GOAL_HELPER_NAMES)[number];
+  }
+  const namespaced = bare.startsWith("goals.")
+    ? bare.slice("goals.".length)
+    : bare.startsWith("goals__")
+      ? bare.slice("goals__".length)
+      : undefined;
+  if (namespaced !== undefined && (GOAL_HELPER_NAMES as readonly string[]).includes(namespaced)) {
+    return namespaced as (typeof GOAL_HELPER_NAMES)[number];
+  }
+  return undefined;
+}
+
 /**
  * The one declared name that turns nested-helper normalization on. Declaring it is not just a
  * name: it also decides whether an emitted helper name is accepted as that shell tool, so callers
@@ -202,6 +228,7 @@ export function normalizeDeclaredToolName(
       bare.length > 0
       && declared.has(CODE_MODE_EXEC_TOOL_NAME)
       && ((CODE_MODE_HELPER_TOOL_NAMES as readonly string[]).includes(bare)
+        || (!bare.startsWith("default.") && codeModeGoalHelperBase(bare) !== undefined)
         || (declaredCustom?.has(CODE_MODE_EXEC_TOOL_NAME) && isCodeModeMcpDirectName(bare)))
       && !declared.has("default." + bare)
       && !declared.has("default__" + bare)
@@ -218,7 +245,11 @@ export function normalizeDeclaredToolName(
   if ((LEGACY_SHELL_BRIDGE_TOOL_NAMES as readonly string[]).some(legacy => declared.has(legacy))) {
     return candidate;
   }
-  if ((CODE_MODE_HELPER_TOOL_NAMES as readonly string[]).includes(candidate)) {
+  if ((CODE_MODE_HELPER_TOOL_NAMES as readonly string[]).includes(candidate)
+    // The default wrapper may be removed only by the guarded normalization above.
+    || (!candidate.startsWith("default.") && codeModeGoalHelperBase(candidate) !== undefined
+      && !declared.has("goals__" + codeModeGoalHelperBase(candidate))
+      && !declared.has("goals." + codeModeGoalHelperBase(candidate)))) {
     return CODE_MODE_EXEC_TOOL_NAME;
   }
   // A direct `mcp__<server>__<tool>` call names a nested host tool the code-mode catalog
@@ -367,7 +398,10 @@ function toolAllowedByChoiceFromIndex(
   return false;
 }
 
-export function resolveToolChoiceWireName(tools: readonly Pick<OcxTool, "namespace" | "name">[] | undefined, name: string): string {
+export function resolveToolChoiceWireName(
+  tools: readonly ToolIdentity[] | undefined, name: string, choice?: OcxToolChoice,
+): string {
+  if (isQualifiedToolChoiceName(choice, name)) return name;
   const candidates = toolChoiceCandidates(tools, name);
   if (candidates.length === 1) {
     const match = candidates[0];
@@ -390,15 +424,24 @@ export function modelInList(list: string[] | undefined, modelId: string): boolea
   return colon > 0 && list.includes(modelId.slice(0, colon));
 }
 
+interface QualifiedToolChoices {
+  /** Canonical wire names already resolved from explicit namespace and name coordinates. */
+  qualifiedToolNames?: readonly string[];
+}
+
 export type OcxToolChoice =
   | "auto"
   | "none"
   | "required"
-  | { name: string }
-  | { allowedTools: string[]; mode: "auto" | "required" };
+  | ({ name: string } & QualifiedToolChoices)
+  | ({ allowedTools: string[]; mode: "auto" | "required" } & QualifiedToolChoices);
 
-export function isAllowedToolChoice(value: OcxToolChoice | undefined): value is { allowedTools: string[]; mode: "auto" | "required" } {
+export function isAllowedToolChoice(value: OcxToolChoice | undefined): value is Extract<OcxToolChoice, { allowedTools: string[] }> {
   return typeof value === "object" && value !== null && "allowedTools" in value;
+}
+
+export function isQualifiedToolChoiceName(choice: OcxToolChoice | undefined, name: string): boolean {
+  return typeof choice === "object" && choice.qualifiedToolNames?.includes(name) === true;
 }
 
 export function requiresToolCall(choice: OcxToolChoice | undefined): boolean {
@@ -417,9 +460,14 @@ export function toolChoiceToolPredicate(
   if (choice === "none") return () => false;
   if (isAllowedToolChoice(choice)) {
     const allowed = new Set(choice.allowedTools);
+    const qualified = new Set<string>();
+    for (const name of choice.qualifiedToolNames ?? []) {
+      if (allowed.delete(name)) qualified.add(name);
+    }
     const resolver = createToolChoiceResolver(tools);
-    return tool => resolver.allows(tool, allowed);
+    return tool => qualified.has(namespacedToolName(tool.namespace, tool.name)) || resolver.allows(tool, allowed);
   }
+  if (isQualifiedToolChoiceName(choice, choice.name)) return tool => namespacedToolName(tool.namespace, tool.name) === choice.name;
   if (!tools) return tool => toolChoiceAliases(tool).includes(choice.name);
   const resolver = createToolChoiceResolver(tools);
   return tool => resolver.selects(tool, choice.name);

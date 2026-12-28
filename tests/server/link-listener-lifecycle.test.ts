@@ -7,6 +7,7 @@ import type { OcxConfig } from "../../src/types";
 import { createLinkListenerLifecycle, linkListenerOwnsTarget } from "../../src/server/index/link-listener";
 import { createOptionalListenerSet } from "../../src/server/index/optional-listeners";
 import { emptyLinkStore, type LinkStore } from "../../src/link/store";
+import { fetchBoundLinkRelay } from "../../src/client/link-relay-transport";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const LINK_ID = "link-key";
@@ -88,6 +89,41 @@ describe("hub-link listener lifecycle", () => {
       expect(listeners.status().state).toBe("listening");
       expect(supervisorStarts).toBe(1);
       expect(current.value.listenerPort).toBe(listeners.status().port);
+    } finally {
+      await listeners.stop();
+    }
+  });
+
+  test("a disabled or expired link key proves no link session, like a deleted key", async () => {
+    tempHome = mkdtempSync(join(tmpdir(), "ocx-link-inactive-key-"));
+    const current = { value: store() };
+    const secret = "ocx_data_" + "l".repeat(40);
+    const cfg = { port: 0, providers: {}, defaultProvider: "test", claudeCode: { enabled: false },
+      apiKeys: [{ id: LINK_ID, name: "link", key: secret, createdAt: "2026-09-25T00:00:00.000Z" }] } as OcxConfig;
+    const listeners = createOptionalListenerSet({
+      storePath: join(tempHome, "links.json"),
+      readStore: () => current.value,
+      writeStore: (_path, next) => { current.value = next; },
+      warn: () => {},
+    });
+    listeners.linkSupervisor().start = () => {};
+    listeners.linkSupervisor().stop = async () => {};
+    listeners.start({ config: cfg, publicPort: 0, maxRequestBodySize: 1024, dispatch: async () => new Response("relayed") });
+    const port = listeners.status().port!;
+    const relay = async () => (await fetchBoundLinkRelay(
+      { tunnelPort: port, admissionKey: secret, apiKeyId: LINK_ID, linkId: current.value.links[0]!.id },
+      `http://127.0.0.1:${port}/v1/models`, {},
+    )).text();
+    const key = cfg.apiKeys![0]!;
+    try {
+      expect(await relay()).toBe("relayed");
+      key.disabled = true;
+      await expect(relay()).rejects.toThrow();
+      delete key.disabled;
+      key.expiresAt = new Date(Date.now() - 1).toISOString();
+      await expect(relay()).rejects.toThrow();
+      key.expiresAt = new Date(Date.now() + 60_000).toISOString();
+      expect(await relay()).toBe("relayed");
     } finally {
       await listeners.stop();
     }
@@ -342,6 +378,83 @@ describe("hub-link listener lifecycle", () => {
     lifecycle.start(context());
     await lifecycle.ensureStarted();
     expect((options as { idleTimeout?: number } | undefined)?.idleTimeout).toBe(255);
+    await lifecycle.stop();
+  });
+
+  test("a failed startup capture of the Children's route defaults is retried until it succeeds", async () => {
+    tempHome = mkdtempSync(join(tmpdir(), "ocx-link-capture-retry-"));
+    const current = { value: store() };
+    const warnings: string[] = [];
+    let attempts = 0;
+    const lifecycle = makeLifecycle(current, {
+      warn: message => warnings.push(message),
+      writeStore: (_path, next) => { current.value = next; },
+      serve: served => { const actual = Bun.serve(served); servers.push(actual); return actual; },
+      captureRetryDelayMs: () => 1,
+      captureRouteDefaults: () => { attempts += 1; if (attempts < 3) throw new Error("config lock busy"); },
+    });
+    lifecycle.start(context());
+    // The listener still serves while the capture is owed.
+    expect(lifecycle.status().state).toBe("listening");
+    expect(attempts).toBe(1);
+    for (let i = 0; i < 100 && attempts < 3; i += 1) await Bun.sleep(5);
+    expect(attempts).toBe(3);
+    expect(warnings.filter(message => message.includes("route defaults were not captured"))).toHaveLength(1);
+    await Bun.sleep(20);
+    expect(attempts).toBe(3);
+    await lifecycle.stop();
+  });
+
+  test("a stopped listener stops retrying an owed capture", async () => {
+    tempHome = mkdtempSync(join(tmpdir(), "ocx-link-capture-stop-"));
+    let attempts = 0;
+    const lifecycle = makeLifecycle({ value: store() }, {
+      warn: () => {},
+      serve: () => { throw new Error("fixture listener stops here"); },
+      captureRetryDelayMs: () => 5,
+      captureRouteDefaults: () => { attempts += 1; throw new Error("config lock busy"); },
+    });
+    lifecycle.start(context());
+    await lifecycle.stop();
+    await Bun.sleep(30);
+    expect(attempts).toBe(1);
+  });
+
+  test("a bound listener cancels the owed capture retry when it closes", async () => {
+    tempHome = mkdtempSync(join(tmpdir(), "ocx-link-capture-bound-close-"));
+    const current = { value: store() };
+    let attempts = 0;
+    const lifecycle = makeLifecycle(current, {
+      warn: () => {},
+      writeStore: (_path, next) => { current.value = next; },
+      serve: served => { const actual = Bun.serve(served); servers.push(actual); return actual; },
+      captureRetryDelayMs: () => 5,
+      captureRouteDefaults: () => { attempts += 1; throw new Error("config lock busy"); },
+    });
+    lifecycle.start(context());
+    // The bind succeeded, so this is the bound-listener retry path, not the bind-failure path.
+    expect(lifecycle.status().state).toBe("listening");
+    expect(attempts).toBe(1);
+    await lifecycle.close();
+    expect(lifecycle.status()).toEqual({ state: "off", port: null, reason: null });
+    await Bun.sleep(30);
+    expect(attempts).toBe(1);
+    await lifecycle.stop();
+  });
+
+  test("a closed listener cancels the owed capture's retry timer like stop", async () => {
+    tempHome = mkdtempSync(join(tmpdir(), "ocx-link-capture-close-"));
+    let attempts = 0;
+    const lifecycle = makeLifecycle({ value: store() }, {
+      warn: () => {},
+      serve: () => { throw new Error("fixture listener stops here"); },
+      captureRetryDelayMs: () => 5,
+      captureRouteDefaults: () => { attempts += 1; throw new Error("config lock busy"); },
+    });
+    lifecycle.start(context());
+    await lifecycle.close();
+    await Bun.sleep(30);
+    expect(attempts).toBe(1);
     await lifecycle.stop();
   });
 });

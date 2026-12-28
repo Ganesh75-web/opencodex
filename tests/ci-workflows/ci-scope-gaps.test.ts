@@ -88,10 +88,10 @@ describe("an edit to the setup action alone", () => {
   });
 });
 
-// Keep runtime and test-runner role selection distinct even when package.json pins both to 1.4.4.
+// Keep runtime and test-runner role selection distinct even when package.json pins both to 1.5.0.
 // Check the active setup at each test command, so a later role switch cannot evade the guard.
 const runsBunTests = (step: Step): boolean =>
-  /\bbun\s+test\b|\bbun\s+run\s+test(?::changed)?(?:\s|$)|\bbun\s+(?:run\s+)?scripts\/test\.ts\b|scripts\/ci\/run-(?:bun|changed)-tests?(?:-batches)?\.sh/.test(
+  /\bbun\s+test\b|\bbun\s+run\s+test(?::changed)?(?:\s|$)|\bbun\s+(?:run\s+)?scripts\/test\.ts\b|scripts\/ci\/run-(?:bun|changed|named)-tests?(?:-batches)?\.sh/.test(
     (step.run ?? "").split("\n").filter(line => !line.trimStart().startsWith("#")).join("\n"),
   );
 const workflowJobs = new Map(readdirSync(repoPath(".github", "workflows"))
@@ -104,7 +104,7 @@ const workflowJobs = new Map(readdirSync(repoPath(".github", "workflows"))
 describe("CI Bun roles", () => {
   test("recognizes direct tests, both suite wrappers, and keeps Swift tests on runtime", () => {
     for (const run of ["bun test --isolate tests", "bun run test", "bun run test:changed",
-      "bun scripts/test.ts", "bun run scripts/test.ts", "bash scripts/ci/run-bun-test-batches.sh 1/4"]) {
+      "bun scripts/test.ts", "bun run scripts/test.ts", "bash scripts/ci/run-bun-test-batches.sh 1/4", "bash scripts/ci/run-named-tests.sh"]) {
       expect(runsBunTests({ run })).toBeTrue();
     }
     expect(runsBunTests({ run: "bun run test:macos" })).toBeFalse();
@@ -117,7 +117,7 @@ describe("CI Bun roles", () => {
     expect(testing).toEqual(expect.arrayContaining([
       "ci.yml/api-usage", "ci.yml/gates", "ci.yml/macos-control", "ci.yml/platform-macos",
       "ci.yml/platform-windows", "ci.yml/storage-policy", "ci.yml/test",
-      "dev-version-bump.yml/open-bump-pr",
+      "dev-version-bump.yml/open-bump-pr", "windows-files.yml/windows-files",
     ]));
   });
 
@@ -237,6 +237,22 @@ describe("an edit to the remote-workspace helper alone", () => {
     expect(script).toContain("cargo clippy --locked");
     expect(script).toContain("cargo test --locked");
     expect(script).toContain("cargo fmt");
+  });
+});
+
+describe("an edit to ocx-child or its conformance fixture alone", () => {
+  test("selects the remote-helper job, whose Linux-only step formats, lints and tests the crate", () => {
+    for (const path of ["native/ocx-child/src/cli.rs", "tests/fixtures/link/ocx-child-conformance.json"]) {
+      expect(`${path}:${filtersMatching(path).includes("remote_helper")}`).toBe(`${path}:true`);
+    }
+    // The crate alone starts no full suite (the fixture, under tests/, already selects it, as on dev).
+    expect(matches(filters.ci, "native/ocx-child/src/cli.rs")).toBe(false);
+    const step = (jobs["remote-helper"]?.steps ?? []).find(s => (s.run ?? "").includes("native/ocx-child/Cargo.toml"));
+    expect(step?.if).toBe("runner.os == 'Linux'");
+    expect(step?.run).toContain("cargo fmt --manifest-path native/ocx-child/Cargo.toml --check");
+    expect(step?.run).toContain("cargo clippy --locked --manifest-path native/ocx-child/Cargo.toml --all-targets -- -D warnings");
+    expect(step?.run).toContain("cargo test --locked --manifest-path native/ocx-child/Cargo.toml");
+    expect(Object.entries(jobs).filter(([, job]) => scriptOf(job).includes("native/ocx-child/Cargo.toml")).map(([name]) => name)).toEqual(["remote-helper"]);
   });
 });
 

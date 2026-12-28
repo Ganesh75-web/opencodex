@@ -13,6 +13,56 @@ Routing turns the model id sent by a client into one concrete provider and upstr
 | `combos?` | `Record<string, OcxComboConfig>` | `{}` | Virtual `combo/<id>` models built from ordered provider/model targets. |
 | `routingProfiles?` | `Record<string, OcxRoutingProfileConfig>` | `{}` | Virtual `policy/<id>` models that select among an explicit candidate allowlist using hard capability requirements and deterministic scoring. |
 
+### Routed compaction protection
+
+`compactionProtection` is an optional, default-off policy for non-OpenAI-operated
+Responses routes. It bounds older retained user text in the outbound model input
+and stops repeated rapid automatic compactions for the same task:
+
+```json
+{
+  "compactionProtection": {
+    "sourceModels": ["gateway/model-id"],
+    "historyMaxTokens": 12000,
+    "maxRapidCompactions": 3
+  }
+}
+```
+
+`sourceModels` requires exact resolved `provider/model` selectors or `provider/*`.
+`historyMaxTokens` is an integer from 256 through 100000; `maxRapidCompactions`
+is an integer from 1 through 10, default 3. Malformed hand edits disable only this
+block with a warning; configuration writes reject them. Other routes stay unchanged.
+History-budget eligibility is independent of lane identity. Rapid-compaction
+refusal additionally requires an affinity lane: `thread-id`, `session_id` /
+`session-id`, or `x-codex-parent-thread-id` (parent qualifies a child when both
+exist), then `x-opencode-session`, then a usable conversation-id fallback.
+Log-only Hermes fallback digests do not establish a lane. Authenticated requests
+must also have an admitted principal. Without a usable lane, the history budget
+still applies but rapid compactions are not refused by this guard.
+
+The history budget keeps whole older text-only user requests newest-first before
+the latest readable checkpoint. It always preserves the latest original request
+before that checkpoint, the checkpoint itself, later input, rules/context wrappers,
+attachments and tool items. Omitted text is replaced by a notice. This is a
+heuristic **history budget, not a total context cap**: protected input may exceed it.
+The original session and canonical continuation replay are not edited or deleted.
+Eligibility comes from original user items before tool-output repair; repaired
+tool results cannot become removable requests or displace the protected task.
+
+With the default rapid limit, a fourth automatic compaction is refused locally
+when the same task compacts less than ten minutes apart with fewer than eight
+accepted ordinary requests between compactions. HTTP acceptance is not proof of
+task progress. The response is HTTP 400 with code `compaction_loop_detected`, not
+a context-overflow error; do not retry the unchanged automatic request. Review
+the budget, then send a new instruction in the same conversation or run one manual
+`/compact`. A new task, explicit new turn, manual compaction, eight accepted ordinary
+requests, or the ten-minute gap resets the chain. Guard state is process-local,
+bounded to 1024 lanes with a 30-minute TTL, and clears on restart.
+Task identity includes multimodal user messages and recognized external-task
+envelopes; it is not restricted to text-only history eligible for removal. The
+first explicit turn ID also starts a new chain after requests without turn IDs.
+
 ### Model alias discovery
 
 Set `preferModelAliasIds: true` to publish configured or enabled built-in model aliases
@@ -87,7 +137,7 @@ account removal or policy change); until then the notifier is bounded by a five-
 opencodex resolves the requested model in this order:
 
 1. A configured `policy/<id>` or routing-profile alias, executing the policy evaluator and routing
-   the selected candidate. An unresolved `policy/<id>` falls through to the later rules.
+   the selected candidate. An unknown reserved `policy/<id>` fails before later rules.
 2. A configured `<account-selector>/<native-openai-model>` namespace, routed through exactly the
    mapped stored Codex account. An invalid or unavailable exact target fails closed.
 3. A canonical `combo/<id>` or configured combo alias. Canonical ids win before alias matching.
@@ -136,6 +186,48 @@ Redirected routes record `blocked-model-redirect`; omitting the setting leaves r
 }
 ```
 
+### Denied models
+
+`deniedModels` is an optional top-level array of model selectors this proxy refuses to route, unset
+by default. It is the permission boundary that `disabledModels` is not: `disabledModels` decides
+which rows a client's picker and catalog show, and a client that already knows an id — a Codex
+profile pin, an agent config, a wrapper script, a hand-written request — keeps routing after the row
+disappears from the list. A denied model instead fails closed.
+
+The check runs after alias, combo, policy and `blockedModelRedirects` resolution, at the point a
+route becomes concrete, so every path that produces a route is covered: an explicit
+`provider/model` selector, the one-slash slug a catalog row prints, a provider alias, a combo child,
+a policy candidate, a sub-agent fallback and a compact or helper call. A refusal is a `403` with
+wire type `model_denied` and the requested selector echoed back; it is deliberately not a `404`,
+which would invite a client to retry another spelling of the same denied destination.
+
+A denied model is never rewritten into a permitted one. Configure `blockedModelRedirects` when a
+substitution is what you want: it is evaluated first, so a redirect target that is itself denied
+still fails closed.
+
+Inside a Combo, a denied member is treated like a disabled provider: it is skipped during selection
+and an eligible sibling still serves the turn. The `403` above is reserved for a ladder with no
+permitted destination left, so a combo whose every member is denied answers `model_denied` rather
+than `combo_unavailable` — an availability refusal would read as a transient outage and invite a
+retry at the destination the policy refused.
+
+Entries are matched against the resolved destination, in either routed spelling:
+
+- `provider/model` — the raw provider-qualified selector.
+- `provider/encoded-model` — the Codex-facing one-slash slug, so a value copied out of a catalog or
+  picker matches the same destination.
+- a bare id — a native, slash-free model id, denied on any provider. A bare entry never matches the
+  model half of a routed destination, so `gemini-3.8-flash` does not silently deny
+  `vertex/google/gemini-3.8-flash`.
+
+Malformed lists are ignored with a warning on load and rejected on configuration writes.
+
+```json
+{
+  "deniedModels": ["command-code/google/gemini-3.8-flash", "claude-haiku-5-5"]
+}
+```
+
 ## Exact Codex account selectors
 
 `codexAccountNamespaces` maps a public selector such as `side` to one stored Codex account. A
@@ -174,18 +266,20 @@ namespace, and cannot use reserved bare native families such as `gpt-*`, `o1-*`,
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `targets` | `{ provider: string; model: string; weight?: number; lastResort?: boolean; metered?: boolean }[]` | required | Ordered concrete routes. `weight` is 1–10000 and defaults to `1`. `lastResort` marks an emergency-only target; see `cooldownWaitPolicy`. `metered: true` requires key consent or loopback-only combo consent; see [consent](/guides/combos/#metered-fallback-consent). |
+| `targets` | `{ provider: string; model: string; weight?: number; lastResort?: boolean; metered?: boolean; modelProfile?: string; costTier?: "low" \| "medium" \| "high" }[]` | required | Ordered concrete routes. `provider` may name a configured `codexAccountNamespaces` selector to bind a target to one stored Codex account; see [Codex account namespace targets](/guides/combos/#codex-account-namespace-targets). `weight` is 1–10000 and defaults to `1`. `lastResort` marks an emergency-only target; see `cooldownWaitPolicy`. `metered: true` requires key consent or loopback-only combo consent; see [consent](/guides/combos/#metered-fallback-consent). Optional JEV metadata: `modelProfile` is a validated note of up to 512 characters that becomes a trusted `instructions.model_profiles` entry for TypeSafe and System One when `decisionTrustModelProfiles` is true and no built-in profile exists; Decisions uses the resolved profile in choice descriptions and the model backend appends it to option descriptions when enabled; `costTier` is an operator-assigned relative resource-cost tier (API `null` clears) used only as decision evidence. See [Operator model profiles and cost tiers for JEV](/guides/combos/#operator-model-profiles-and-cost-tiers-for-jev). |
 | `allowMeteredTargets?` | `boolean` | `false` | Operator consent for local callers on a loopback-only proxy. A non-loopback listener disables this flag; configured-key and linked callers still need key consent. |
 | `strategy?` | `"failover" \| "round-robin" \| "random" \| "least-used" \| "reset-window" \| "jev"` | `"failover"` | Selection strategy. Target order is failover priority; weights shape round-robin and random draws; least-used follows recorded successes; reset-window follows the soonest quota reset; JEV makes one bounded decision for the initial eligible target and effort, then uses ordinary ordered fallback. |
 | `stickyLimit?` | `number` | `1` | Successful requests retained in one round-robin batch. Range 1–100. Applies only to round-robin. |
-| `cooldownMs?` | `number` | unset → upstream fallback (5 s for request-rate 429 codes `1302`/`1305`, otherwise 60 s) | Range 1–600000. When set, applies whenever no usable upstream `Retry-After` or Codex reset signal exists, including request-rate 429s; when unset, uses the upstream fallback. Upstream signals take precedence. An explicit upstream `Retry-After` is capped at 24 hours; reset-derived, configured, and fallback cooldowns are capped at 10 minutes. |
+| `cooldownMs?` | `number` | unset → 5 s for request-rate 429 codes `1302`/`1305`; 10 min for a spent usage window or provider-wide credential/billing failure; otherwise 60 s | Range 1–600000. When set, applies whenever no usable upstream `Retry-After` or Codex reset signal exists, including request-rate 429s; when unset, uses the upstream fallback. Upstream signals take precedence. An explicit upstream `Retry-After` is capped at 24 hours; reset-derived, configured, and fallback cooldowns are capped at 10 minutes. |
 | `waitForCooldownMs?` | `number` | `0` | Maximum wait for the earliest eligible cooling target on each selection attempt. Range 0–600000; an abort cancels the wait. A single-target combo with a nonzero wait holds the request up to this ceiling and retries the same target instead of failing immediately; if no target was ever dispatched the wait ends in `combo_unavailable`, otherwise the last upstream failure is returned. |
 | `cooldownWaitPolicy?` | `"before-last-resort"` | unset | Defers targets marked `lastResort`: they are used only when no normal target is available, for every strategy. `waitForCooldownMs` only adds the wait for a cooling normal target, so at its `0` default nothing waits and the last resort is used as soon as no normal target is available. The deferral and the ordinary wait share one `waitForCooldownMs` budget per selection attempt. Only that exact string opts in; `lastResort` is inert without it. |
 | `defaultEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max" \| "ultra" \| null` | unset | `defaultEffort` fills an absent `reasoning.effort` in fallback mode, or overrides valid caller effort in explicit force mode when the combo has a non-null default and the selected target has a known, nonempty supported ladder. If the target supports the configured value, it is retained; otherwise the highest supported rung at or below it is used, or the lowest supported rung when none is lower. Unknown or empty ladders omit the default. |
 | `defaultEffortMode?` | `"fallback" \| "force"` | `"fallback"` | Preserves caller precedence by default. Explicit force requires a valid non-null default, respects target capability and can increase cost and latency. `reasoningEffortMode` remains independent. |
-| `reasoningEffortMode?` | `"strict" \| "adaptive"` | `"strict"` | `"strict"` intersects all known target ladders, including empty ones; `"adaptive"` excludes empty ladders. Unknown ladders are catalog wildcards in both modes. At dispatch, explicit empty ladders remove effort/thinking controls in both modes; unknown ladders do so only in adaptive. `reasoning.summary` is preserved. Known nonempty targets retain their effort resolution, and target selection/order is unchanged. |
-| `jevEffortMode?` | `"decide" \| "client"` | `"decide"` | JEV only. `"decide"` applies the decision's effort to the first child, overriding the caller. `"client"` keeps the decision's target and leaves effort to ordinary Combo policy: caller effort, the target ladder, and `defaultEffort`/`defaultEffortMode` (`"force"` still overrides the caller). Only `"client"` is stored. See [Shared limits, state, and statistics](/guides/combos/#shared-limits-state-and-statistics). |
-| `imageInput?` | `"auto" \| "disabled"` | `"auto"` | `"auto"` publishes image only when every target supports images; `"disabled"` forces text-only (drops image from published modalities and rejects image-bearing requests before dispatch). |
+| `reasoningEffortMode?` | `"strict" \| "adaptive"` | `"strict"` | `"strict"` intersects all known target ladders, including empty ones; `"adaptive"` excludes empty ladders, then publishes the intersection or union of the remaining ladders according to `capabilityPolicy`. Unknown ladders are catalog wildcards in both modes. At dispatch, explicit empty ladders remove effort/thinking controls in both modes; unknown ladders do so only in adaptive. `reasoning.summary` is preserved. Union with adaptive effort maps unsupported caller effort to the highest supported rung at or below it, or to the lowest rung when the request is below the entire ladder. |
+| `jevEffortMode?` | `"decide" \| "client"` | `"decide"` | JEV only. `"decide"` applies the decision's effort to the first child and to that turn's tool-call continuations while the target still offers it, overriding the caller. The Combo advertises no reasoning effort levels in this mode, so the Codex model picker hides the effort control. `"client"` keeps the decision's target, advertises the ordinary Combo ladder, and applies ordinary Combo effort policy, including `defaultEffort` and `defaultEffortMode` (`"force"` still overrides the caller). Only `"client"` is stored. See [Shared limits, state, and statistics](/guides/combos/#shared-limits-state-and-statistics). |
+| `capabilityPolicy?` | `"intersection" \| "union"` | `"intersection"` | `"intersection"` publishes shared capabilities and the minimum target context window. `"union"` publishes combined capabilities and the minimum window. Union omits video. Both policies bound input and auto-compaction limits to the published window. Both publish the minimum `maxOutputTokens` only when every target declares a positive limit. |
+| `onUnservable?` | `"degrade" \| "reject"` | `"degrade"` | Union only. `"degrade"` can omit images or try the largest compatible window. `"reject"` returns HTTP 400 in those cases. Both settings reject audio when no target accepts it. |
+| `imageInput?` | `"auto" \| "disabled"` | `"auto"` | `"auto"` publishes image when all targets support it under `"intersection"` or any target supports it under `"union"`. `"disabled"` drops image support and rejects image requests before dispatch. |
 | `alias?` | `string` | — | Optional public model id in place of the canonical picker slug. |
 | `nativeAlias?` | `boolean` | `false` | Let a currently supported bare native id take precedence only for that unqualified id. Bare `gpt-5.6-*` ids use Codex Pool/Direct credentials. Account-qualified routes remain distinct. Provider-qualified routes such as `openai-apikey/gpt-5.6-*` use their configured API-key route and never fall through to the native alias. |
 | `displayName?` | `string` | — | Display-only catalog label, required and non-empty for a native alias. |
@@ -194,12 +288,20 @@ namespace, and cannot use reserved bare native families such as `gpt-*`, `o1-*`,
 | `decisionTimeoutMs?` | `number` | `4000` | `strategy: "jev"` only. Decision deadline before failing open, 1000–120000 ms. |
 | `decisionQuotaSignals?` | `boolean` | `false` | JEV only. Explicit `true` sends loaded advisory quota evidence to the selected backend; never changes hard eligibility or account selection. |
 | `decisionQuotaTiers?` | `{ moderate?: number; limited?: number; nearlyExhausted?: number }` | `{ limited: 70, nearlyExhausted: 90 }` | JEV only. Partial overrides merge with defaults; finite 0–100 values must be strictly ascending. `moderate` is absent unless explicit. Does not enable signals by itself. |
-| `sessionPin?` | `{ ttlMs: number }` | off | JEV only. Keeps an explicit client session on the target JEV chose for it while the session stays active; `ttlMs` is the idle window, 60000–86400000. `null` clears. See [Session pin for JEV](/guides/combos/#session-pin-for-jev). |
+| `decisionTrustModelProfiles?` | `boolean` | `false` | JEV only. Explicit `true` uses each target's `modelProfile` note as its trusted `instructions.model_profiles` entry on TypeSafe and System One when no built-in profile exists; built-in profiles stay authoritative. Decisions uses the resolved profile in choice descriptions instead of the raw note, and the model backend appends it to option descriptions, only when enabled. Never changes eligibility or effort allowlists; unset or false adds no trusted-profile expansion, while configured cost tiers still affect the payload. |
+| `sessionPin?` | `{ ttlMs: number, effort?: "pinned" \| "per-turn" }` | off | JEV only. Keeps an explicit client session on the target JEV chose while the session stays active. `ttlMs` is the idle window, 60000–86400000. `effort: "per-turn"` asks JEV to choose effort on reused turns with multiple efforts available. `jevEffortMode: "client"` skips that decision. `null` clears. See [Session pin for JEV](/guides/combos/#session-pin-for-jev). |
 
 Quota settings, privacy and unknown-pool semantics are described in
-[Advisory quota signals for JEV](/guides/combos/#advisory-quota-signals-for-jev).
-Omitted settings survive JEV API updates/rename; `null` clears, `false` disables signals without
-clearing tiers, and switching to another strategy removes both settings.
+[Advisory quota signals for JEV](/guides/combos/#advisory-quota-signals-for-jev). Trusted profile
+notes and relative cost tiers are described in
+[Operator model profiles and cost tiers for JEV](/guides/combos/#operator-model-profiles-and-cost-tiers-for-jev).
+Omitted settings survive JEV API updates/rename; `null` clears, `false` disables signals or profile
+trust without clearing tiers, and switching to another strategy removes JEV-only settings. Target
+`costTier` metadata stays with the target.
+When switching strategies through the API, omit JEV-only fields. Nullable fields can instead be
+cleared, for example with `decisionTrustModelProfiles: null`; sending that field as `true` is rejected.
+When resending a target, include its `modelProfile` to preserve the note; omitting it removes the
+note, and `modelProfile: null` is a validation error.
 
 ```json
 {
@@ -263,7 +365,8 @@ Ollama's `tev1` (Ollama 0.35+, `POST /v1/systemone`, no API key):
 }
 ```
 
-The row's `baseUrl` is the full decision endpoint and must end in `/systemone`; its model is
+The row's `baseUrl` is the full decision endpoint. Local plain-HTTP endpoints must end in
+`/systemone`; HTTPS endpoints may use their configured path, including `/v1/decisions`. Its model is
 `defaultModel`, else `models[0]` (a row with neither fails open without a request). Loopback needs
 the row's own explicit `allowPrivateNetwork: true`, and plain `http:` is accepted only for `localhost`
 or a loopback/RFC 1918/ULA address literal reached without a proxy. Only the row's own `apiKey` is
@@ -379,17 +482,17 @@ candidate ineligible. Per-request route-decision traces are recorded when a poli
 ### Catalog eligibility
 
 A combo remains directly routable even when it cannot be listed. `ocx sync`, `/v1/models`, and the
-Codex picker list it only when every target exposes capabilities that can be intersected:
+Codex picker require the following evidence to list it:
 
 - a positive `contextWindow`, from live metadata, registry hints, provider
   `modelContextWindows` / `contextWindow`, a known positive `maxInputTokens` on the member row,
   or — when the provider is known and enabled but every source still omits a window — a
   conservative 128,000-token fallback (clamped by `providerContextCaps` when set); and
 - a non-empty `inputModalities` intersection, treating an omitted member value as `["text"]`.
+  A combo with `capabilityPolicy: "union"` requires a non-empty published union, excluding video. See [Union capabilities](/guides/combos/#union-capabilities-capabilitypolicy).
 
-A target on a disabled provider (even with a complete discovery row), on an unknown provider with
-no discovery row, or targets with disjoint modalities, removes the combo from the catalog. Sync
-emits a summary warning and the dashboard marks it **Needs attention**. Add context metadata,
+A target on a disabled provider (even with a complete discovery row) or on an unknown provider
+with no discovery row removes the combo from the catalog. Intersection combos also require at least one shared modality. Sync emits a summary warning and the dashboard marks it **Needs attention**. Add context metadata,
 align modalities, or target models with discoverable compatible capabilities.
 
 ## Request history and routing analytics
@@ -440,6 +543,20 @@ release the file before replacing it. Validation and recovery never rewrite the
 canonical ledger. The initial check still takes time proportional to index size;
 later background checks run only when the index is used.
 
+### Disk space
+
+The index stores where each request is in `usage.jsonl`, not a copy of it. In a
+test with 3.4 million requests it took 1 GB, compared with 16 GB in the previous
+format. After an update, OpenCodex removes an index in the old format and builds
+the new one the next time request history is used. It also removes an index that
+nothing has read for 30 days.
+
+An index is only removed while `usage.jsonl` still holds everything it was built
+from. Otherwise the old file is kept, renamed to for example
+`routing-history-v3.sqlite` when a new index is built. OpenCodex does not read
+that file again, but it may hold the only copy of requests that are missing from
+`usage.jsonl`. Delete it only if you do not need them, or back it up first.
+
 ## Migration
 
 `routingProfiles` is optional and additive: existing config files load
@@ -448,7 +565,8 @@ The history index is disposable - deleting `routing-history.sqlite` triggers
 an automatic rebuild from `usage.jsonl` on the next query; `ocx logs
 rebuild-index` forces one. Once `usage.jsonl` reaches 1 MiB, a rebuild runs on
 a worker thread, so the proxy keeps serving requests while it runs. Until it
-finishes, history queries wait for it and routing profiles treat historical
-health as unknown evidence (the profile's `unknownEvidence.health` policy
-applies). Nothing in this system auto-tunes weights, budgets, or candidate
+finishes, routing profiles treat historical health as unknown evidence (the
+profile's `unknownEvidence.health` policy applies). History queries wait up to
+5 seconds for it. After that they return HTTP 503 with the code
+`request_history_building` and the percentage read so far. Nothing in this system auto-tunes weights, budgets, or candidate
 sets.

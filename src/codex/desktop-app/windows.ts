@@ -2,18 +2,21 @@
  * Windows adapter for the Codex desktop-app restart.
  *
  * Moved from `desktop-app-restart.ts`. Behaviour is the Appx/CIM/taskkill path
- * that already shipped: runtime package discovery, current-user GetOwner
- * scoping, CloseMainWindow then taskkill /T /F, relaunch through the discovered
- * AUMID. The shape is DesktopAppAdapter so the ladder, not this file, owns
- * PID-reuse re-verification and the fail-closed sequencing.
+ * that already shipped: runtime package discovery, current-user owner scoping
+ * (token SID, GetOwner fallback), CloseMainWindow then taskkill /T /F, relaunch
+ * through the discovered AUMID. The shape is DesktopAppAdapter so the ladder, not
+ * this file, owns PID-reuse re-verification and the fail-closed sequencing.
  *
  * Measured (devlog/_fin/260913_cross_platform_desktop_app_restart/001_platform_topology.md §3):
  * OpenAI.Codex MSIX, ChatGPT.exe, InstallLocation under WindowsApps.
  */
 import { execFileSync } from "node:child_process";
 import { sep, win32 } from "node:path";
+import { quotePowerShell } from "../../lib/powershell-quote.mjs";
 import { resolveTrustedWindowsPowerShellExe, resolveTrustedWindowsTaskkillExe } from "../../lib/windows-elevation";
 import { activateWindowsCodexCompatibility, assertWindowsCompatibilityContext, captureWindowsCompatibilityContext } from "../desktop-compatibility/windows-package-command";
+import { READ_WINDOWS_DESKTOP_PAYLOAD, windowsDesktopPayloadEnv } from "./windows-command-payload";
+import { WINDOWS_TOKEN_SID_POWERSHELL, WINDOWS_TOKEN_TYPE_POWERSHELL } from "../app-server-processes";
 import {
   isUnderRoot,
   type DesktopAppAdapter,
@@ -84,7 +87,7 @@ function discoverPackage(exec: DesktopExec): DesktopAppInstall | null {
  * location AND owned by the current user. The install location alone is not
  * enough: an MSIX package under `WindowsApps` is shared, so on a multi-user
  * machine another account's Codex desktop matches the same path. The app-server
- * collector already pays for `GetOwner` for exactly this reason.
+ * collector scopes by owner for exactly this reason.
  *
  * `CreationDate` is captured so a PID can be re-verified before it is signalled;
  * a graceful-close window is long enough for Windows to recycle a PID.
@@ -93,37 +96,50 @@ function discoverPackage(exec: DesktopExec): DesktopAppInstall | null {
  * rather than by PowerShell's `StartsWith`, which is a prefix test and would
  * admit a sibling `OpenAI.Codex-evil` directory.
  */
-function listPackageProcesses(exec: DesktopExec, install: DesktopAppInstall): DesktopProcess[] | null {
-  const literal = install.root.replace(/'/g, "''");
-  const script = [
+export const WINDOWS_PACKAGE_PROCESS_SCRIPT = [
+    "$ErrorActionPreference='Stop'",
+    READ_WINDOWS_DESKTOP_PAYLOAD,
+    "$root = $payload.root.Replace('/', '\\')",
     "$ErrorActionPreference='SilentlyContinue'",
-    `$root = '${literal}'.Replace('/', '\\')`,
-    "$me = ([Security.Principal.WindowsIdentity]::GetCurrent()).Name",
+    "$id = [Security.Principal.WindowsIdentity]::GetCurrent()",
+    "$me = $id.Name",
+    "$mySid = $id.User.Value",
+    // Token SID first, GetOwner only when it cannot be read: one GetOwner per Electron
+    // process (a dozen here) outran PROBE_TIMEOUT_MS, so the list came back null.
+    WINDOWS_TOKEN_TYPE_POWERSHELL,
     "Get-CimInstance Win32_Process -Filter \"Name='ChatGPT.exe'\" |",
     "  Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Replace('/', '\\').StartsWith($root, 'OrdinalIgnoreCase') } |",
     "  ForEach-Object {",
-    "    $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner",
-    "    if ($o -and $o.ReturnValue -eq 0 -and $o.User) {",
-    "      $owner = if ($o.Domain) { \"$($o.Domain)\\$($o.User)\" } else { $o.User }",
-    "      if ($owner -ieq $me) {",
-    "        $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine))",
-    "        \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToString('o')) $($_.ExecutablePath)`t$encoded\"",
-    "      }",
+    WINDOWS_TOKEN_SID_POWERSHELL,
+    "    $owner = $null",
+    "    if ($reused) { return }",
+    "    if ($sid) { if ($sid -eq $mySid) { $owner = $me } } else {",
+    "      $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner",
+    "      if ($o -and $o.ReturnValue -eq 0 -and $o.User) { $owner = if ($o.Domain) { \"$($o.Domain)\\$($o.User)\" } else { $o.User } }",
+    "    }",
+    "    if ($owner -and $owner -ieq $me) {",
+    "      $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine))",
+    "      \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToString('o')) $($_.ExecutablePath)`t$encoded\"",
     "    }",
     "  }",
-  // Statements must be newline-separated. Joining with a space concatenates
-  // `$ErrorActionPreference='SilentlyContinue' $root = '...'` into one malformed statement,
-  // which PowerShell rejects — so the probe threw and every caller read "not running" (#2557).
+  // Newlines separate PowerShell statements (#2557).
   ].join("\n");
+
+function listPackageProcesses(exec: DesktopExec, install: DesktopAppInstall): DesktopProcess[] | null {
   let stdout: string;
   try {
-    stdout = exec(resolveTrustedWindowsPowerShellExe(), ["-NoProfile", "-NonInteractive", "-Command", script], POWERSHELL_PROBE_OPTIONS);
+    stdout = exec(resolveTrustedWindowsPowerShellExe(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PACKAGE_PROCESS_SCRIPT],
+      { ...POWERSHELL_PROBE_OPTIONS, env: windowsDesktopPayloadEnv({ root: install.root }) });
   } catch {
     // A probe that could not run is NOT proof the app is absent. Returning [] here made a
     // failed enumeration indistinguishable from "no targets", so the CLI reported the app as
     // not running and skipped a restart the user had explicitly asked for.
     return null;
   }
+  return parseWindowsPackageProcesses(stdout, install);
+}
+
+export function parseWindowsPackageProcesses(stdout: string, install: DesktopAppInstall): DesktopProcess[] {
   const processes: DesktopProcess[] = [];
   for (const line of stdout.split(/\r?\n/)) {
     const parsed = parseProcessLine(line, install.root);
@@ -225,14 +241,15 @@ export const windowsDesktopAppAdapter: DesktopAppAdapter = {
     exec(resolveTrustedWindowsTaskkillExe(), ["/PID", String(root.pid), "/T", "/F"], POWERSHELL_PROBE_OPTIONS);
   },
 
-  captureRelaunchContext(_exec, _install, processes): Record<string, string> {
-    return captureWindowsCompatibilityContext(processes);
+  captureRelaunchContext(_exec, install, processes): Record<string, string> {
+    return captureWindowsCompatibilityContext(processes, install);
   },
 
   relaunch(exec, install, context): void {
     if (context.codexCompatibilityPacUrl) {
-      assertWindowsCompatibilityContext(context);
-      activateWindowsCodexCompatibility(exec, install, context.codexCompatibilityPacUrl);
+      const launch = assertWindowsCompatibilityContext(context, install);
+      try { activateWindowsCodexCompatibility(exec, launch.build, launch.pacUrl); }
+      catch (error) { launch.fence(); throw error; }
       return;
     }
     // Throws on failure so the ladder reports relaunch_failed. The old code
@@ -240,7 +257,7 @@ export const windowsDesktopAppAdapter: DesktopAppAdapter = {
     // and it was the relaunch that failed.
     exec(resolveTrustedWindowsPowerShellExe(), [
       "-NoProfile", "-NonInteractive", "-Command",
-      `Start-Process 'shell:AppsFolder\\${install.relaunch}'`,
+      "Start-Process " + quotePowerShell("shell:AppsFolder\\" + install.relaunch),
     ], POWERSHELL_PROBE_OPTIONS);
   },
 };
@@ -249,4 +266,5 @@ export const windowsDefaultExec: DesktopExec = (file, args, options) => execFile
   encoding: "utf-8",
   timeout: options?.timeout ?? PROBE_TIMEOUT_MS,
   windowsHide: options?.windowsHide ?? true,
+  env: options?.env,
 });

@@ -7,6 +7,8 @@ import { LanguageProvider } from "../src/i18n/provider";
 import { en } from "../src/i18n/en";
 import { clearClientResourceStoresForTests } from "../src/client-resource";
 import Usage from "../src/pages/Usage";
+import { tokenTotalOrUnknown, dayDetail } from "../src/components/v2-usage/usage-model";
+import { chooseOption, selectTrigger } from "./helpers/custom-select";
 
 const globals = ["document", "window", "navigator", "localStorage", "sessionStorage", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"] as const;
 const originalFetch = globalThis.fetch;
@@ -91,6 +93,125 @@ function report(gate: RequestGate, marker: string, date = "2020-09-15") {
   };
 }
 
+test("classifier selector follows transport rather than topology and clears stage on relay transition", async () => {
+  await mount();
+  const selector = '[role="combobox"][aria-label="Classifier stage"]';
+  expect(container.querySelector(selector)).not.toBeNull();
+  const render = async (transport: "direct" | "relay", topology: "hub" | "link") => {
+    await act(async () => { root!.render(<LanguageProvider><Usage apiBase={apiBase} connected topology={topology} apiKeyId="machine" transport={transport} /></LanguageProvider>); });
+  };
+  await render("direct", "hub");
+  expect(container.querySelector(selector)).not.toBeNull();
+  await chooseOption(selectTrigger(container, selector), "stage1");
+  expect(new URL(requests[requests.length - 1]!.url).searchParams.get("classifierStage")).toBe("stage1");
+  await render("relay", "hub");
+  expect(container.querySelector(selector)).toBeNull();
+  expect(new URL(requests[requests.length - 1]!.url).searchParams.has("classifierStage")).toBe(false);
+  await render("relay", "link");
+  expect(container.querySelector(selector)).toBeNull();
+  await render("direct", "hub");
+  expect(container.querySelector(selector)).not.toBeNull();
+  expect(new URL(requests[requests.length - 1]!.url).searchParams.has("classifierStage")).toBe(false);
+});
+
+test("classifier stage selection requests the seven-day report and rejects a stale stage", async () => {
+  await mount();
+  await respond(0, "ordinary-model");
+  const sevenDays = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.getAttribute("aria-label") === "7d")!;
+  await act(async () => { sevenDays.click(); });
+  const select = selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]');
+  await chooseOption(select, "stage1");
+  const latest = requests[requests.length - 1]!;
+  expect(new URL(latest.url).searchParams.get("range")).toBe("7d");
+  expect(new URL(latest.url).searchParams.get("classifierStage")).toBe("stage1");
+  const stale = report(latest, "stale-model");
+  await act(async () => { latest.resolve(Response.json({ ...stale, filter: { classifierStage: "stage2" } })); });
+  expect(container.textContent).not.toContain("stale-model");
+});
+
+test("zero token totals require a measured request across summary and row consumers", () => {
+  const row = { requests: 1, totalTokens: 0, measuredRequests: 0 };
+  expect(tokenTotalOrUnknown(row)).toBeUndefined();
+  expect(tokenTotalOrUnknown({ ...row, measuredRequests: 1 })).toBe(0);
+  expect(tokenTotalOrUnknown({ requests: 1, totalTokens: 12 })).toBe(12);
+  expect(tokenTotalOrUnknown({ requests: 1, totalTokens: 0 })).toBeUndefined();
+  expect(dayDetail({ ...row, date: "2020-09-15" }, "en", (key, vars) => `${key} ${vars?.tokens}`)).toContain("usageV2.dayModelUnavailable");
+});
+
+test("unfiltered legacy cache total remains visible without coverage", async () => {
+  await mount();
+  const data = report(requests[0], "legacy-cache");
+  await act(async () => { requests[0].resolve(Response.json({ ...data, summary: { ...data.summary, cacheReadInputTokens: 600 } })); });
+  const fact = [...container.querySelectorAll(".usage-fact")].find(item => item.textContent?.includes("Cache reads"));
+  expect(fact?.textContent).toContain("600");
+  expect(fact?.textContent).not.toContain(" / 1 requests");
+});
+
+test("classifier cache reads with incomplete observed coverage are unavailable", async () => {
+  await mount();
+  const select = selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]');
+  await chooseOption(select, "all");
+  const gate = requests[requests.length - 1]!;
+  const data = report(gate, "cache-model");
+  await act(async () => { gate.resolve(Response.json({ ...data, filter: { classifierStage: "all" }, summary: { ...data.summary, requests: 2, cacheReadInputTokens: 800, cacheObservedRequests: 1, nonReadInputRequests: 1 } })); });
+  const fact = [...container.querySelectorAll(".usage-fact")].find(item => item.textContent?.includes("Cache reads"));
+  expect(fact?.textContent).toContain("—");
+  expect(fact?.textContent).toContain("1 / 2 requests");
+  expect(fact?.textContent).not.toContain("800");
+});
+
+test("classifier cache reads require complete retry coverage and preserve measured zero", async () => {
+  await mount();
+  const select = selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]');
+  await chooseOption(select, "stage1");
+  const gate = requests[requests.length - 1]!;
+  const data = report(gate, "retry-model");
+  await act(async () => { gate.resolve(Response.json({ ...data, filter: { classifierStage: "stage1" }, summary: { ...data.summary, cacheReadInputTokens: 80, cacheObservedRequests: 1, nonReadInputRequests: 0 } })); });
+  const fact = () => [...container.querySelectorAll(".usage-fact")].find(item => item.textContent?.includes("Cache reads"))?.textContent;
+  expect(fact()).toContain("—");
+  expect(fact()).toContain("0 / 1 requests");
+  expect(fact()).not.toContain("80");
+  await chooseOption(select, "stage2");
+  const next = requests[requests.length - 1]!;
+  await act(async () => { next.resolve(Response.json({ ...report(next, "zero-model"), filter: { classifierStage: "stage2" }, summary: { ...data.summary, cacheReadInputTokens: 0, cacheObservedRequests: 1, nonReadInputRequests: 1 } })); });
+  expect(fact()).toContain("0 (1 / 1 requests)");
+});
+
+test("classifier totals hide incomplete input output breakdown and retain measured zero", async () => {
+  await mount();
+  const select = selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]');
+  await chooseOption(select, "stage1");
+  const gate = requests[requests.length - 1]!;
+  const data = report(gate, "classifier-model");
+  await act(async () => { gate.resolve(Response.json({ ...data, filter: { classifierStage: "stage1" }, summary: { ...data.summary, inputTokens: 0, outputTokens: 0, breakdownRequests: 0 } })); });
+  expect(container.textContent).not.toContain("In 0 · Out 0");
+  expect(container.textContent).toContain("0 / 1 requests");
+  await chooseOption(select, "stage2");
+  const next = requests[requests.length - 1]!;
+  await act(async () => { next.resolve(Response.json({ ...report(next, "zero-model"), filter: { classifierStage: "stage2" }, summary: { ...data.summary, inputTokens: 0, outputTokens: 0, breakdownRequests: 1 } })); });
+  expect(container.textContent).toContain("In 0 · Out 0");
+});
+
+test("unknown classifier metrics do not appear as measured zero", async () => {
+  await mount();
+  const data = report(requests[0], "model");
+  await act(async () => { requests[0].resolve(Response.json({ ...data, summary: { ...data.summary, nonReadInputTokens: 0, nonReadInputRequests: 0, cacheObservedRequests: 0, durationMs: 0, durationSamples: 0 } })); });
+  const facts = [...container.querySelectorAll(".usage-fact")];
+  expect(facts.find(fact => fact.textContent?.includes("Non-read input"))?.textContent).toContain("—");
+  expect(facts.find(fact => fact.textContent?.includes("Average duration"))?.textContent).toContain("—");
+  expect(facts.find(fact => fact.textContent?.includes("Cache reads"))?.textContent).toContain("—");
+});
+
+test("classifier report displays non-read input and latency with sample coverage", async () => {
+  await mount();
+  const data = report(requests[0], "model");
+  await act(async () => { requests[0].resolve(Response.json({ ...data, summary: { ...data.summary, nonReadInputTokens: 200, nonReadInputRequests: 1, durationMs: 1200, durationSamples: 1 } })); });
+  expect(container.textContent).toContain("Non-read input");
+  expect(container.textContent).toContain("200");
+  expect(container.textContent).toContain("1,200 ms");
+  expect(container.textContent).toContain("1 / 1");
+});
+
 test("Usage model table renders cache breakdown and marks unavailable telemetry", async () => {
   await mount();
   const data = report(requests[0], "cache-model");
@@ -133,23 +254,23 @@ test("Usage model table renders cache breakdown and marks unavailable telemetry"
   expect(table).not.toBeNull();
   // Header labels come from the catalog the page renders, so a copy change stays a
   // one-place edit and this case keeps asserting the column ORDER it cares about --
-  // identity, then the three comparison figures, then the per-request detail with the
-  // five cache columns last.
+  // identity, the three comparison figures, then the per-request detail with the cache column
+  // last. Seven columns fit a 1500px window; each secondary figure is a second line in its cell.
   expect([...table!.querySelectorAll("thead th")].map(cell => cell.textContent?.trim())).toEqual([
-    "logs.col.model", "logs.col.provider", "usage.col.share", "usage.col.tokens",
-    "usage.col.apiListPrice", "usage.col.requests", "usage.col.measured",
-    "usage.col.inputTokens", "usage.col.outputTokens", "usage.col.tokPerSec", "usage.col.cacheHits",
-    "usage.col.cacheWrites", "usage.col.cacheHitRate",
-  ].map(key => en[key as keyof typeof en]));
+    en["logs.col.model"], en["usage.col.tokens"], en["usage.col.apiListPrice"], en["usage.col.requests"],
+    "Input / output", en["usage.col.tokPerSec"], en["usage.col.cacheHitRate"],
+  ]);
   const rows = table!.querySelectorAll("tbody tr");
   expect(rows).toHaveLength(3);
-  const cells = (row: Element) => [...row.querySelectorAll("td")].map(cell => cell.textContent?.trim());
-  // The hit-rate cell carries the rate and, when coverage is partial or absent, the same
-  // sentence twice over: a `title` for a pointer and an `sr-only` span for everyone else.
-  const hitRateCell = (row: Element) => row.querySelectorAll("td")[12]!;
+  const cell = (row: Element, index: number) => row.querySelectorAll("td")[index]!;
+  // The hit-rate cell carries the rate, the read/write detail and, when coverage is partial or
+  // absent, the same sentence twice over: a `title` for a pointer and an `sr-only` span for everyone else.
+  const hitRateCell = (row: Element) => cell(row, 6);
   const hitRate = (row: Element) => hitRateCell(row).querySelector(".usage-hit-rate")?.textContent?.trim();
+  const cacheDetail = (row: Element) => hitRateCell(row).querySelector(".usage-cell-sub")?.textContent?.trim();
   const coverageNote = (row: Element) => hitRateCell(row).querySelector(".sr-only")?.textContent ?? null;
-  expect(cells(rows[0]!).slice(7, 12)).toEqual(["1000", "120", "—", "600", "100"]);
+  expect(cell(rows[0]!, 4).textContent?.trim()).toBe("1000 / 120");
+  expect(cacheDetail(rows[0]!)).toBe("read 600 · write 100");
   expect(hitRate(rows[0]!)).toBe("60%");
   // A row whose cache detail covers its whole input needs no coverage caveat.
   expect(hitRateCell(rows[0]!).getAttribute("title")).toBeNull();
@@ -157,12 +278,12 @@ test("Usage model table renders cache breakdown and marks unavailable telemetry"
   // Half this row's input never reported cache detail. The rate is still an average over the
   // half that did, so it is reported with its coverage rather than withheld.
   const partialNote = en["usage.cacheHitRate.partial"].replace("{measured}", "500").replace("{total}", "1000");
-  expect(cells(rows[1]!).slice(10, 12)).toEqual(["450", "0"]);
+  expect(cacheDetail(rows[1]!)).toBe("read 450 · write 0");
   expect(hitRate(rows[1]!)).toBe("90%");
   expect(hitRateCell(rows[1]!).getAttribute("title")).toBe(partialNote);
   expect(coverageNote(rows[1]!)).toBe(partialNote);
   // Nothing in this row reported cache detail at all, which is the one case with no basis.
-  expect(cells(rows[2]!).slice(10, 12)).toEqual(["—", "—"]);
+  expect(cacheDetail(rows[2]!)).toBe("read — · write —");
   expect(hitRate(rows[2]!)).toBe("—");
   expect(hitRateCell(rows[2]!).getAttribute("title")).toBe(en["usage.cacheHitRate.unmeasured"]);
   expect(coverageNote(rows[2]!)).toBe(en["usage.cacheHitRate.unmeasured"]);

@@ -58,33 +58,6 @@ import { inheritTrustedHubManagementRequest, isAllowedManagementOrigin, jsonResp
 import { applySystemEnvToggle } from "./system-env";
 
 import type { ManagementApiDeps } from "./management/context";
-import { handleConfigRoutes } from "./management/config-routes";
-import { handleNativeReasoningRetentionRoutes } from "./management/native-reasoning-retention-routes";
-import { handleLogsUsageRoutes } from "./management/logs-usage-routes";
-import { handleStorageLogGuardRoutes } from "./management/storage-log-guard-routes";
-import { handleRequestHistoryRoutes } from "./management/request-history-routes";
-import { handleRoutingAnalyticsRoutes } from "./management/routing-analytics-routes";
-import { handleMetricsRoutes } from "./management/metrics-routes";
-import { handleProviderRoutes } from "./management/provider-routes";
-import { handleModelRoutes } from "./management/model-routes";
-import { handleClaudeInterceptRoutes } from "./management/claude-intercept-routes";
-import { handleAgentSettingsRoutes } from "./management/agent-settings-routes";
-import { handleOauthAccountRoutes } from "./management/oauth-account-routes";
-import { handleComboRoutes } from "./management/combo-routes";
-import { handleDecisionRoutes } from "./management/decision-routes";
-import { handleSystemRoutes } from "./management/system-routes";
-import { handleSidebarRoutes } from "./management/sidebar-routes";
-import { handleUsageTimelineRoutes } from "./management/usage-timeline-routes";
-import { handleCompanionRoutes } from "./management/companion-routes";
-import { handleCodexPromptRoutes } from "./management/codex-prompt-routes";
-import { handleIntegrationRoutes } from "./management/integration-routes";
-import { handleNativeIntegrationRoutes } from "./management/native-integration-routes";
-import { handleClaudeDesktopPickerRoutes } from "./management/claude-desktop-picker-routes";
-import { handleDesktopCompatibilityRoutes } from "./management/desktop-compatibility-routes";
-import { handleDesktopCompatibilityRuntimeRoutes } from "./management/desktop-compatibility-runtime-routes";
-import { handleDesktopCompatibilitySettingsRoutes } from "./management/desktop-compatibility-settings-routes";
-import { handleCodexCliUpdateRoutes } from "./management/codex-cli-update-routes";
-import { handleCursorIntegrationRoutes } from "./management/cursor-integration-routes";
 import type { ManagementContext } from "./management/context";
 import type { ManagementPrincipal, ManagementSessionControl } from "./management-auth";
 import type { ManagementRequestIngress } from "./management/context";
@@ -176,6 +149,19 @@ async function handleFallbackRoutesOnDemand(ctx: ManagementContext): Promise<Res
   return handleFallbackRoutes(ctx);
 }
 
+/** Lazy: per-account OAuth diagnostics read routing state the account list does not need. */
+async function handleAccountDiagnosticsRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/oauth/accounts/diagnostics", false)) return null;
+  const { handleAccountDiagnosticsRoutes } = await import("./management/account-diagnostics-routes");
+  return handleAccountDiagnosticsRoutes(ctx);
+}
+
+async function handleRouteToRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/route-to")) return null;
+  const { handleRouteToRoutes } = await import("./management/route-to-routes");
+  return handleRouteToRoutes(ctx);
+}
+
 /**
  * Lazy like the Lab and routing-profile handlers, and for the same recorded reason: this file is
  * mounted for every dashboard request, so a static import would put the workflow-budget ledger
@@ -242,6 +228,34 @@ async function handleTelemetryRoutesOnDemand(ctx: ManagementContext): Promise<Re
   if (!pathInManagementNamespace(ctx.url.pathname, "/api/telemetry")) return null;
   const { handleTelemetryRoutes } = await import("./management/telemetry-routes");
   return handleTelemetryRoutes(ctx);
+}
+
+/** Lazy: Antigravity CLI named-account listing, selection, login launch and removal. */
+async function handleAgyAccountRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/antigravity-acp/accounts", false)) return null;
+  const { handleAgyAccountRoutes } = await import("./management/agy-account-routes");
+  return handleAgyAccountRoutes(ctx);
+}
+
+/** Lazy: the Connections projections read Codex and Claude state no other request needs. */
+async function handleConnectionStatusRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/connections", false)) return null;
+  const { handleConnectionStatusRoutes } = await import("./management/connection-status-routes");
+  return handleConnectionStatusRoutes(ctx);
+}
+
+/** Lazy: opt-in Session Inspector routes stay off unrelated management requests. */
+async function handleSessionInspectorRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/session-inspector")) return null;
+  const { handleSessionInspectorRoutes } = await import("./management/session-inspector-routes");
+  return handleSessionInspectorRoutes(ctx);
+}
+
+/** Lazy: SSH reverse-tunnel management for host-less remote Claude 1P targets. */
+async function handleClaudeRemoteRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/claude-remote")) return null;
+  const { handleClaudeRemoteRoutes } = await import("./management/claude-remote-routes");
+  return handleClaudeRemoteRoutes(ctx);
 }
 
 export async function handleManagementAPI(
@@ -363,48 +377,55 @@ export async function handleManagementAPI(
   }
   let routed: Response | null | undefined;
   try {
-    routed = await handleClaudeInterceptRoutes(ctx)
+    const routes = await import("./management/route-handlers");
+    routed = await routes.handleClaudeInterceptRoutes(ctx)
+    ??     (await handleClaudeRemoteRoutesOnDemand(ctx))
     ??     handleSessionRoutes(ctx)
     ??     (await handleLinkRoutesOnDemand(ctx))
     ??     (await handleRemoteWorkspaceRoutesOnDemand(ctx))
-    ??     (await handleConfigRoutes(ctx))
-    ??     (await handleNativeReasoningRetentionRoutes(ctx))
-    ??     (await handleStorageLogGuardRoutes(ctx))
-    ??     (await handleLogsUsageRoutes(ctx))
-    ??     (await handleRequestHistoryRoutes(ctx))
+    ??     (await routes.handleConfigRoutes(ctx))
+    ??     (await routes.handleNativeReasoningRetentionRoutes(ctx))
+    ??     (await routes.handleStorageLogGuardRoutes(ctx))
+    ??     (await routes.handleLogsUsageRoutes(ctx))
+    ??     (await handleSessionInspectorRoutesOnDemand(ctx))
+    ??     (await routes.handleRequestHistoryRoutes(ctx))
     ??     (await handleQuotaResetRoutesOnDemand(ctx))
     ??     (await handleLowQuotaRoutesOnDemand(ctx))
     ??     (await handleQuotaPoolRoutesOnDemand(ctx))
     ??     (await handleFallbackRoutesOnDemand(ctx))
+    ??     (await handleAccountDiagnosticsRoutesOnDemand(ctx))
+    ??     (await handleRouteToRoutesOnDemand(ctx))
     ??     (await handleWorkflowBudgetRoutesOnDemand(ctx))
     ??     (await handleCodexAgentRoleRoutesOnDemand(ctx))
     ??     (await handleProtocolRoutesOnDemand(ctx))
     ??     (await handleGrokCouponRoutesOnDemand(ctx))
     ??     (await handleAnthropicResetGrantRoutesOnDemand(ctx))
-    ??     handleMetricsRoutes(ctx)
-    ??     (await handleRoutingAnalyticsRoutes(ctx))
+    ??     routes.handleMetricsRoutes(ctx)
+    ??     (await routes.handleRoutingAnalyticsRoutes(ctx))
     ??     (await handleRoutingProfileRoutesOnDemand(ctx))
-    ??     (await handleProviderRoutes(ctx))
-    ??     (await handleModelRoutes(ctx))
-    ??     (await handleIntegrationRoutes(ctx))
-    ??     (await handleNativeIntegrationRoutes(ctx))
-    ??     (await handleCursorIntegrationRoutes(ctx))
-    ??     (await handleClaudeDesktopPickerRoutes(ctx))
-    ??     (await handleDesktopCompatibilityRoutes(ctx))
-    ??     (await handleDesktopCompatibilityRuntimeRoutes(ctx))
-    ??     (await handleDesktopCompatibilitySettingsRoutes(ctx))
-    ??     (await handleCodexCliUpdateRoutes(ctx))
-    ??     (await handleAgentSettingsRoutes(ctx))
-    ??     (await handleCodexPromptRoutes(ctx))
-    ??     (await handleOauthAccountRoutes(ctx))
-    ??     (await handleDecisionRoutes(ctx))
-    ??     (await handleComboRoutes(ctx))
-    ??     (await handleSystemRoutes(ctx))
+    ??     (await handleAgyAccountRoutesOnDemand(ctx))
+    ??     (await routes.handleProviderRoutes(ctx))
+    ??     (await routes.handleModelRoutes(ctx))
+    ??     (await routes.handleIntegrationRoutes(ctx))
+    ??     (await routes.handleNativeIntegrationRoutes(ctx))
+    ??     (await handleConnectionStatusRoutesOnDemand(ctx))
+    ??     (await routes.handleCursorIntegrationRoutes(ctx))
+    ??     (await routes.handleClaudeDesktopPickerRoutes(ctx))
+    ??     (await routes.handleDesktopCompatibilityRoutes(ctx))
+    ??     (await routes.handleDesktopCompatibilityRuntimeRoutes(ctx))
+    ??     (await routes.handleDesktopCompatibilitySettingsRoutes(ctx))
+    ??     (await routes.handleCodexCliUpdateRoutes(ctx))
+    ??     (await routes.handleAgentSettingsRoutes(ctx))
+    ??     (await routes.handleCodexPromptRoutes(ctx))
+    ??     (await routes.handleOauthAccountRoutes(ctx))
+    ??     (await routes.handleDecisionRoutes(ctx))
+    ??     (await routes.handleComboRoutes(ctx))
+    ??     (await routes.handleSystemRoutes(ctx))
     ??     (await handleLabRoutesOnDemand(ctx))
       ?? (await handleTelemetryRoutesOnDemand(ctx))
-      ?? (await handleUsageTimelineRoutes(ctx))
-      ?? (await handleCompanionRoutes(ctx))
-      ?? (await handleSidebarRoutes(ctx));
+      ?? (await routes.handleUsageTimelineRoutes(ctx))
+      ?? (await routes.handleCompanionRoutes(ctx))
+      ?? (await routes.handleSidebarRoutes(ctx));
   } catch (error) {
     const tooLarge = managementBodyTooLargeResponse(error, req, config);
     if (tooLarge) return tooLarge;
@@ -450,7 +471,12 @@ export async function handleManagementAPI(
     // touched and point at its tray, whose Stop it honours (#3008 refuses an undone stop the same way).
     const desktopRefusal = desktopSupervisedStopRefusal(principal);
     if (desktopRefusal) return jsonResponse(desktopRefusal, 409, req, config);
-    const holdsReceipt = deferralHonored(url, deferralMatchesReceipt);
+    // Only a receipt for the port this listener is actually bound to defers its teardown (#8416);
+    // before it serves there is no such port, and no receipt is honoured.
+    const { boundServerPort } = await import("./lifecycle");
+    const servedPort = boundServerPort();
+    const ownsThisReceipt = (nonce: string | null) => deferralMatchesReceipt(nonce, servedPort);
+    const holdsReceipt = deferralHonored(url, ownsThisReceipt);
     // A sibling never runs under a service manager, and the installed service is the live
     // owner's: asking the manager to stop from here would refuse, or boot the owner's job out.
     const sibling = siblingOfLivePort() !== null;
@@ -495,7 +521,9 @@ export async function handleManagementAPI(
       }
       let serviceStop: import("../service").ServiceStopOutcome;
       try {
-        serviceStop = sibling ? "absent" : stopServiceIfInstalledDetailed();
+        // #7771: on Windows the route skips Part A for a receipt that records it, caps it at
+        // 6 s for one that does not, and sweeps a deleted task's stray wrapper in 4 s.
+        serviceStop = sibling ? "absent" : await (await import("./stop-service-route")).routeServiceStop(url, holdsReceipt);
       } catch (err) {
         if (isServiceOwnershipError(err)) {
           // The installed service belongs to another CODEX_HOME/OPENCODEX_HOME: it would respawn
@@ -515,11 +543,10 @@ export async function handleManagementAPI(
         }, 409, req, config);
       }
       if (serviceStop === "state-unknown") {
-        // Same case, same remedy as the pre-check: the query is what needs fixing.
         return jsonResponse({
           success: false,
           code: "service_state_unknown",
-          message: "The Windows Task Scheduler state could not be read, so this proxy cannot tell whether a wrapper would respawn it. Shared client config was left alone. Run `ocx service status` to see the query error, repair Task Scheduler access, then retry.",
+          message: "The Windows service or process state could not be verified, so the stop could not be confirmed. Shared client config was left alone.",
         }, 409, req, config);
       }
       // The pre-check above already refused the respawnable case without a receipt, so
@@ -528,7 +555,7 @@ export async function handleManagementAPI(
       // syncCleanup skips this when OCX_SERVICE is set (so a crash/respawn keeps the fence),
       // which is exactly why an intentional stop has to do it here — unless the caller is
       // `ocx stop`, which does it itself once the proxy is proven down.
-      const teardown = await performStopTeardown(url, { ownsReceipt: deferralMatchesReceipt });
+      const teardown = await performStopTeardown(url, { ownsReceipt: ownsThisReceipt });
       if (teardown.sharedTeardown === "refused") return jsonResponse(teardown, 409, req, config);
       noteExplicitShutdownRequested(); // Accepted stops and signals remain irreversible.
       setTimeout(async () => {
@@ -564,9 +591,10 @@ export async function handleManagementAPI(
     const { ConfigMutationLockError } = await import("../config");
     const { CodexCredentialRefreshLockTimeoutError } = await import("../codex/account-store");
     try {
-      // Remembered sessions retain admin-token consent authority for account refresh.
-      return await handleCodexAuthAPI(req, url, config, convergeCodexCatalog, ctx.guiSessionIssuance === "remembered-admin" ? "admin-token" : principal);
+      return await handleCodexAuthAPI(req, url, config, convergeCodexCatalog, principal, ctx.guiSessionIssuance);
     } catch (error) {
+      const tooLarge = managementBodyTooLargeResponse(error, req, config);
+      if (tooLarge) return tooLarge;
       // Credential writers remap ConfigMutationLockError to CodexCredentialRefreshLockTimeoutError;
       // treat both as the same retryable busy response.
       if (error instanceof ConfigMutationLockError || error instanceof CodexCredentialRefreshLockTimeoutError) {
