@@ -61,6 +61,32 @@ describe("observed Claude Code identity", () => {
     expect(built.droppedBetas).toBe(false);
     expect(JSON.parse(built.body).output_config).toEqual(output_config);
   });
+  test("T3 Code identity keeps the betas its deferred tools and system messages depend on", () => {
+    const userAgent = "claude-cli/2.1.358 (external, t3-code, agent-sdk/0.3.326)";
+    const clientIdentity = captureAnthropicClientIdentity(new Headers({ ...observed, "User-Agent": userAgent }));
+    const betas = ["context-management-2025-06-27", "per-turn-control-2026-07-01", "mid-conversation-tool-changes-2026-07-01",
+      "inline-tools-2026-09-15", "advisor-tool-2026-03-01", "advanced-tool-use-2025-11-20", "effort-2025-11-24"];
+    const native = {
+      ...body,
+      messages: [...body.messages, { role: "system", content: [{ type: "text", text: "fixture" }], output_config: { effort: "high" } }],
+      tools: [{ name: "Lookup", description: "fixture", input_schema: { type: "object" }, defer_loading: true }],
+      context_management: { edits: [{ type: "clear_tool_uses_20250919" }] },
+    };
+    const built = buildAnthropicMessagesPassthroughRequest(provider, "m", native, undefined,
+      { clientIdentity, callerAnthropicBeta: betas.join(",") });
+    expect(new Headers(built.headers).get("user-agent")).toBe(userAgent);
+    for (const beta of betas) expect(built.headers["anthropic-beta"].split(",")).toContain(beta);
+    expect(built.droppedBetas).toBe(false);
+    const sent = JSON.parse(built.body);
+    expect(sent.tools).toEqual(native.tools);
+    expect(sent.messages).toEqual(native.messages);
+    expect(sent.context_management).toEqual(native.context_management);
+    for (const name of ["X-App", "X-Claude-Code-Session-Id", "X-Stainless-Lang", "X-Stainless-Runtime"]) {
+      const headers = new Headers({ ...observed, "User-Agent": userAgent });
+      headers.delete(name);
+      expect(captureAnthropicClientIdentity(headers)).toBeUndefined();
+    }
+  });
   test("TypeScript Agent SDK still requires every identity header", () => {
     for (const name of ["User-Agent", "X-App", "X-Claude-Code-Session-Id", "X-Stainless-Lang", "X-Stainless-Runtime"]) {
       const headers = new Headers({ ...observed, "User-Agent": "claude-cli/2.1.296 (external, sdk-ts)" });
