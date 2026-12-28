@@ -239,7 +239,7 @@ test.skipIf(process.platform !== "win32")("Windows discovery selects Desktop bef
     if (expected === managed) rmSync(join(prefix, "current"));
     else rmSync(expected);
   }
-});
+}, SPAWN_BUDGET_MS);
 
 test("encoded Windows commands enforce argument and HTTP boundaries before launch", () => {
   expect(() => windowsNativeArgv("x", ["\0"])).toThrow();

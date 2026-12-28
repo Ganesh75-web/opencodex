@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnClientLinkTunnel } from "../../src/client/link-tunnel";
 import { buildTunnelArgv } from "../../src/link/ssh-argv";
-import { createSshCaptureOpener, startSshCapture, stopSshCapture, sshCaptureDir } from "../../src/link/ssh-capture";
+import {
+  createSshCaptureOpener, defaultSshCaptureOpener, startSshCapture, stopSshCapture, sshCaptureDir, type SshCaptureOpenerWithFlush,
+} from "../../src/link/ssh-capture";
 import { createSshRunner, type SshChild, type SshRunner, type SshTunnelOptions } from "../../src/link/ssh-runner";
 import type { LinkStore } from "../../src/link/store";
 import { createLinkSupervisor } from "../../src/link/supervisor";
@@ -155,10 +157,11 @@ describe("Home -R tunnel and SSH capture", () => {
     } finally {
       await supervisor.stop();
     }
+    // The default opener is per directory; wait for its async writer, which may not have created
+    // the file yet.
+    await (defaultSshCaptureOpener(linkDirectory) as SshCaptureOpenerWithFlush).flush();
     const dir = sshCaptureDir(linkDirectory);
     const file = readdirSync(dir).find(name => name.endsWith(".jsonl"))!;
-    // The default opener is per directory; give its async writer a moment.
-    for (let wait = 0; wait < 50 && !readFileSync(join(dir, file), "utf8").includes("auth.denied"); wait++) await Bun.sleep(10);
     const stored = readFileSync(join(dir, file), "utf8");
     expect(stored).toContain("\"event\":\"auth.denied\"");
     expect(stored).toContain("\"tunnel\":\"home\"");
